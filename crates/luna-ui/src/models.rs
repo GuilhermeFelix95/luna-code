@@ -1,112 +1,87 @@
-//! Descoberta dos modelos atuais instalados em cada CLI (sem listas obsoletas fixas).
+//! Tipos de modelos e erros tipados de CLI vindos do daemon (`models.list`, `session.*`).
 
-use std::{collections::HashMap, fs, path::PathBuf, process::Command};
+use luna_ipc::client::{CallError, RpcError};
+use luna_protocol::api::{error_code, ModelInfo};
+use serde_json::Value;
 
-pub fn fallback_models(cli: &str) -> Vec<String> {
-    match cli {
-        "claude" => vec!["sonnet", "opus", "haiku", "sonnet[1m]", "opus[1m]"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        "codex" => vec!["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        "opencode" => vec!["opencode/beam-free", "opencode/deepseek-v4.1-flash-free"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        "gemini" => vec!["gemini-2.5-pro", "gemini-2.5-flash"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        _ => vec!["sonnet".into()],
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliErrorInfo {
+    pub code: Option<i64>,
+    pub message: String,
+    pub program: Option<String>,
+    pub hint: Option<String>,
 }
 
-/// Descobre os modelos reais de cada CLI instalada (executado na thread de fundo).
-pub fn discover_all() -> HashMap<String, Vec<String>> {
-    let mut map = HashMap::new();
-    map.insert("claude".into(), fallback_models("claude"));
-    map.insert("codex".into(), discover_codex().unwrap_or_else(|| fallback_models("codex")));
-    map.insert("opencode".into(), discover_opencode().unwrap_or_else(|| fallback_models("opencode")));
-    map.insert("gemini".into(), fallback_models("gemini"));
-    map
-}
-
-fn home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE").map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME").map(PathBuf::from)
-    }
-}
-
-fn discover_codex() -> Option<Vec<String>> {
-    let path = home_dir()?.join(".codex").join("models_cache.json");
-    let raw = fs::read_to_string(path).ok()?;
-    parse_codex_cache(&raw)
-}
-
-pub fn parse_codex_cache(raw: &str) -> Option<Vec<String>> {
-    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let arr = v.get("models")?.as_array()?;
-    let slugs: Vec<String> = arr
-        .iter()
-        .filter_map(|m| m.get("slug").and_then(|s| s.as_str()).map(String::from))
-        .collect();
-    (!slugs.is_empty()).then_some(slugs)
-}
-
-fn discover_opencode() -> Option<Vec<String>> {
-    let program = resolve_opencode();
-    let mut cmd = Command::new(program);
-    cmd.arg("models");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let models: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && l.contains('/'))
-        .map(String::from)
-        .collect();
-    (!models.is_empty()).then_some(models)
-}
-
-fn resolve_opencode() -> PathBuf {
-    if let Some(paths) = std::env::var_os("PATH") {
-        let exts: &[&str] = if cfg!(windows) { &["exe", "cmd", "bat"] } else { &[""] };
-        for dir in std::env::split_paths(&paths) {
-            for ext in exts {
-                let name = if ext.is_empty() { "opencode".into() } else { format!("opencode.{ext}") };
-                let cand = dir.join(name);
-                if cand.is_file() {
-                    return cand;
-                }
-            }
+impl CliErrorInfo {
+    pub fn from_call_error(err: &CallError) -> Self {
+        match err {
+            CallError::Rpc(RpcError { code, message, data }) => Self::from_rpc(*code, message.clone(), data),
+            other => Self { code: None, message: other.to_string(), program: None, hint: None },
         }
     }
-    PathBuf::from("opencode")
+
+    pub fn from_rpc(code: i64, message: String, data: &Value) -> Self {
+        let program = data.get("program").and_then(|v| v.as_str()).map(String::from);
+        let hint = data.get("hint").and_then(|v| v.as_str()).map(String::from);
+        Self { code: Some(code), message, program, hint }
+    }
+
+    pub fn is_not_installed(&self) -> bool {
+        self.code == Some(error_code::CLI_NOT_INSTALLED)
+    }
+
+    pub fn is_not_authenticated(&self) -> bool {
+        self.code == Some(error_code::CLI_NOT_AUTHENTICATED)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ModelsState {
+    Loading,
+    Ready(Vec<ModelInfo>),
+    Error(CliErrorInfo),
+}
+
+impl ModelsState {
+    pub fn is_not_installed(&self) -> bool {
+        matches!(self, Self::Error(e) if e.is_not_installed())
+    }
+
+    pub fn models(&self) -> &[ModelInfo] {
+        match self {
+            Self::Ready(v) => v,
+            _ => &[],
+        }
+    }
+
+    pub fn find_model<'a>(&'a self, id_or_name: Option<&str>) -> Option<&'a ModelInfo> {
+        let list = self.models();
+        if let Some(target) = id_or_name {
+            if let Some(m) = list.iter().find(|m| m.id == target || m.name == target) {
+                return Some(m);
+            }
+        }
+        list.iter().find(|m| m.default).or_else(|| list.first())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn extrai_slugs_do_cache_do_codex() {
-        let raw = r#"{"models":[{"slug":"gpt-6.2-sol"},{"slug":"gpt-6.2-astra"}]}"#;
-        assert_eq!(parse_codex_cache(raw), Some(vec!["gpt-6.2-sol".into(), "gpt-6.2-astra".into()]));
+    fn extrai_program_e_hint_de_erro_rpc() {
+        let err = CliErrorInfo::from_rpc(error_code::CLI_NOT_INSTALLED, "missing".into(), &json!({"program": "agy"}));
+        assert!(err.is_not_installed());
+        assert_eq!(err.program.as_deref(), Some("agy"));
+
+        let auth = CliErrorInfo::from_rpc(
+            error_code::CLI_NOT_AUTHENTICATED,
+            "auth".into(),
+            &json!({"hint": "claude auth login"}),
+        );
+        assert!(auth.is_not_authenticated());
+        assert_eq!(auth.hint.as_deref(), Some("claude auth login"));
     }
 }
