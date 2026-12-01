@@ -16,7 +16,7 @@ use luna_protocol::{
         SubscribeParams, WorkspaceCloseParams, WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceOpenParams,
         WorkspaceResult, WorkspaceState, WorkspaceUpdateParams,
     },
-    Event, PROTOCOL_VERSION,
+    Event, Role, PROTOCOL_VERSION,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -798,6 +798,11 @@ impl Core {
             s.abort_turn();
             return Err(RpcFailure::adapter_failed(e.to_string(), vec![]));
         }
+        s.push(Event::MessageFinal {
+            id: format!("user-{}", s.info().last_seq + 1),
+            role: Role::User,
+            text: p.text,
+        });
         Ok(())
     }
 

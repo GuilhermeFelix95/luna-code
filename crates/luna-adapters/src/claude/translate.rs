@@ -231,7 +231,14 @@ impl Translator {
                 .unwrap_or_default(),
             "result" => {
                 let is_error = v["is_error"] == true;
-                let error = is_error.then(|| v["result"].as_str().map(str::to_string).unwrap_or_else(|| s(&v["subtype"])));
+                let error = is_error.then(|| {
+                    v["result"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| v["errors"].as_array().and_then(|a| a.first()).and_then(|e| e.as_str()))
+                        .map(str::to_string)
+                        .unwrap_or_else(|| s(&v["subtype"]))
+                });
                 vec![Event::TurnFinished { ok: !is_error, error }, Event::Status { state: State::Idle, detail: None }]
             }
             _ => vec![raw(v)],

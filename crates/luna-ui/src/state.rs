@@ -133,7 +133,13 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
                         info.title = Some(auto);
                     }
                 }
-                if !items.iter().any(|m| m.kind == ItemKind::User && m.text == text) {
+                if let Some(last) = items.last_mut()
+                    && last.kind == ItemKind::User
+                    && last.text == text
+                    && last.id.starts_with("local-user-")
+                {
+                    last.id = id;
+                } else if !items.iter().any(|m| m.id == id) {
                     items.push(ChatItem {
                         id,
                         kind: ItemKind::User,
