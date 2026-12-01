@@ -63,6 +63,13 @@ pub struct HelloResult {
 pub struct SessionCreateParams {
     pub cli: String,
     pub cwd: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// `"ask"` (padrao) ou `"allow_all"`.
+    #[serde(default)]
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -198,7 +205,7 @@ mod tests {
     fn todos_os_tipos_fazem_ida_e_volta() {
         volta(HelloParams { client_name: "x".into(), client_version: "1".into(), protocol_version: 1 });
         volta(HelloResult { protocol_version: 1, daemon_version: "0.1".into(), pid: 7, sessions: 2 });
-        volta(SessionCreateParams { cli: "opencode".into(), cwd: "C:\\p".into() });
+        volta(SessionCreateParams { cli: "opencode".into(), cwd: "C:\\p".into(), model: None, effort: None, permission_mode: None });
         volta(SessionResumeParams { cli: "opencode".into(), cwd: "/p".into(), session_ref: "ses".into() });
         volta(SessionCreated { session_id: "s1".into(), session_ref: "ses".into(), cli: "gemini".into(), cwd: "/p".into() });
         volta(SessionListResult {

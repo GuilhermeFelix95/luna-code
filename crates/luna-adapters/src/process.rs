@@ -33,6 +33,19 @@ pub fn resolve_command(name: &str) -> PathBuf {
     resolve_in(name, &dirs, exts).unwrap_or_else(|| PathBuf::from(name))
 }
 
+/// Cria `tokio::process::Command` sem abrir janela de console no Windows (quando o daemon roda
+/// sem console via `spawn_detached`, filhos criados sem `CREATE_NO_WINDOW` abrem uma janela preta).
+pub(crate) fn command(program: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = &mut cmd;
+    cmd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

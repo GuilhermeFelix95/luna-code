@@ -13,8 +13,12 @@ path = "src/main.rs"
 [dependencies]
 luna-protocol.workspace = true
 luna-ipc.workspace = true
-# O `gpui` entra aqui (e SOMENTE aqui) quando a UI for migrada de spikes/spike-ui.
-# Nenhum outro crate pode depender dele: o daemon precisa continuar headless e leve.
+gpui.workspace = true
+async-channel.workspace = true
+unicode-segmentation.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [lints]
 workspace = true

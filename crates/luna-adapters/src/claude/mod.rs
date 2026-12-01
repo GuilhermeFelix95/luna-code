@@ -1,0 +1,255 @@
+//! Adaptador do Claude Code: lanca `claude` em `stream-json` nos dois sentidos, como o Agent SDK
+//! faz, e traduz para o contrato do Luna. Permissoes por `--permission-prompt-tool stdio`.
+//!
+//! Este modulo so faz a E/S. Toda a traducao esta em [`translate::Translator`] (sem E/S, testavel).
+
+mod translate;
+
+pub use translate::{LineOutcome, PermissionReply, Translator};
+
+use crate::{process::{command, resolve_command}, record::Recorder, Adapter, Error, Result};
+use luna_protocol::{Decision, Event, State};
+use serde_json::{json, Value};
+use std::{
+    collections::hash_map::RandomState,
+    hash::{BuildHasher, Hasher},
+    path::PathBuf,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout},
+    sync::{mpsc, Mutex as AsyncMutex},
+};
+
+const CLI: &str = "claude";
+
+#[derive(Debug, Clone)]
+pub struct ClaudeOptions {
+    /// Executavel (ex.: "claude"); resolvido no PATH, inclusive atalhos `.cmd` do npm no Windows.
+    pub command: String,
+    pub cwd: PathBuf,
+    /// `default` | `acceptEdits` | `plan` | `dontAsk` | `bypassPermissions`
+    pub permission_mode: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Grava as linhas trocadas com a CLI neste arquivo (para criar fixtures; ver `Recorder`).
+    pub record_to: Option<PathBuf>,
+}
+
+impl ClaudeOptions {
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            command: CLI.into(),
+            cwd: cwd.into(),
+            permission_mode: "default".into(),
+            model: None,
+            effort: None,
+            record_to: None,
+        }
+    }
+}
+
+pub struct ClaudeAdapter {
+    opts: ClaudeOptions,
+    translator: Arc<Mutex<Translator>>,
+    tx: mpsc::Sender<Event>,
+    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    recorder: Option<Arc<Recorder>>,
+    child: Option<Child>,
+    next_req: AtomicU64,
+}
+
+fn lock(t: &Mutex<Translator>) -> std::sync::MutexGuard<'_, Translator> {
+    t.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn emit(tx: &mpsc::Sender<Event>, events: Vec<Event>) {
+    for ev in events {
+        let _ = tx.send(ev).await;
+    }
+}
+
+/// Gera um UUID v4 valido a partir de entropia do SO (`RandomState`) + contador atomico.
+fn new_uuid_v4() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut b = [0u8; 16];
+    let hi = RandomState::new().build_hasher().finish() ^ SEQ.fetch_add(1, Ordering::Relaxed);
+    let lo = RandomState::new().build_hasher().finish();
+    b[..8].copy_from_slice(&hi.to_be_bytes());
+    b[8..].copy_from_slice(&lo.to_be_bytes());
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+impl ClaudeAdapter {
+    /// Cria o adaptador (a CLI e lancada em `start` ou `resume`, que recebem `--session-id` / `--resume`).
+    pub fn new(opts: ClaudeOptions) -> (Self, mpsc::Receiver<Event>) {
+        let (tx, rx) = mpsc::channel(1024);
+        (
+            Self {
+                opts,
+                translator: Arc::new(Mutex::new(Translator::new())),
+                tx,
+                stdin: Arc::new(AsyncMutex::new(None)),
+                recorder: None,
+                child: None,
+                next_req: AtomicU64::new(1),
+            },
+            rx,
+        )
+    }
+
+    async fn launch(&mut self, session_args: [&str; 2]) -> Result<()> {
+        if self.child.is_some() {
+            return Err(Error::State("sessao do claude ja iniciada".into()));
+        }
+        let recorder = self.opts.record_to.as_deref().map(Recorder::create).transpose()?.map(Arc::new);
+        let program = resolve_command(&self.opts.command);
+        let mut cmd = command(&program);
+        cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json"])
+            .args(["--include-partial-messages", "--permission-prompt-tool", "stdio"])
+            .args(["--permission-mode", &self.opts.permission_mode])
+            .args(session_args);
+        if let Some(m) = &self.opts.model {
+            cmd.args(["--model", m]);
+        }
+        if let Some(e) = &self.opts.effort {
+            cmd.args(["--effort", e]);
+        }
+        let mut child = cmd
+            .current_dir(&self.opts.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|source| Error::Spawn { command: program.display().to_string(), source })?;
+        let stdin = child.stdin.take().ok_or_else(|| Error::Protocol("sem stdin".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| Error::Protocol("sem stdout".into()))?;
+        let stderr = child.stderr.take().ok_or_else(|| Error::Protocol("sem stderr".into()))?;
+
+        self.recorder = recorder.clone();
+        *self.stdin.lock().await = Some(stdin);
+        tokio::spawn(read_loop(
+            stdout,
+            self.stdin.clone(),
+            self.translator.clone(),
+            self.tx.clone(),
+            recorder,
+        ));
+        tokio::spawn(stderr_loop(stderr, self.tx.clone()));
+        self.child = Some(child);
+        Ok(())
+    }
+
+    async fn send(&self, v: &Value) -> Result<()> {
+        send_to(&self.stdin, self.recorder.as_deref(), v).await
+    }
+
+    async fn announce(&self, session_ref: &str) {
+        emit(
+            &self.tx,
+            vec![Event::SessionStarted {
+                cli: CLI.into(),
+                session_ref: session_ref.into(),
+                cwd: self.opts.cwd.display().to_string(),
+            }],
+        )
+        .await;
+    }
+}
+
+async fn send_to(stdin: &AsyncMutex<Option<ChildStdin>>, recorder: Option<&Recorder>, v: &Value) -> Result<()> {
+    if let Some(r) = recorder {
+        r.record_out(v);
+    }
+    let mut line = serde_json::to_vec(v).map_err(|e| Error::Protocol(e.to_string()))?;
+    line.push(b'\n');
+    let mut g = stdin.lock().await;
+    let stdin = g.as_mut().ok_or_else(|| Error::State("processo do claude nao iniciado".into()))?;
+    stdin.write_all(&line).await?;
+    stdin.flush().await?;
+    Ok(())
+}
+
+impl Adapter for ClaudeAdapter {
+    async fn start(&mut self) -> Result<String> {
+        let id = new_uuid_v4();
+        self.launch(["--session-id", &id]).await?;
+        self.announce(&id).await;
+        Ok(id)
+    }
+
+    async fn resume(&mut self, session_ref: &str) -> Result<String> {
+        self.launch(["--resume", session_ref]).await?;
+        self.announce(session_ref).await;
+        Ok(session_ref.to_string())
+    }
+
+    async fn prompt(&mut self, text: &str) -> Result<()> {
+        self.send(&json!({ "type": "user", "message": { "role": "user", "content": text }, "parent_tool_use_id": null }))
+            .await?;
+        let events = lock(&self.translator).begin_turn();
+        emit(&self.tx, events).await;
+        Ok(())
+    }
+
+    async fn respond_permission(&mut self, id: &str, decision: Decision) -> Result<()> {
+        let reply = lock(&self.translator).respond_permission(id, decision)?;
+        self.send(&reply.payload).await?;
+        emit(&self.tx, reply.events).await;
+        Ok(())
+    }
+
+    async fn interrupt(&mut self) -> Result<()> {
+        let id = format!("req-{}", self.next_req.fetch_add(1, Ordering::Relaxed));
+        self.send(&json!({ "type": "control_request", "request_id": id, "request": { "subtype": "interrupt" } }))
+            .await
+    }
+
+    async fn close(&mut self) {
+        if let Some(c) = self.child.as_mut() {
+            let _ = c.kill().await;
+        }
+    }
+}
+
+async fn read_loop(
+    stdout: ChildStdout,
+    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    translator: Arc<Mutex<Translator>>,
+    tx: mpsc::Sender<Event>,
+    recorder: Option<Arc<Recorder>>,
+) {
+    let mut lines = BufReader::new(stdout).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(r) = &recorder {
+            r.record_in(&line);
+        }
+        let outcome = lock(&translator).on_line(&line);
+        emit(&tx, outcome.events).await;
+        if let Some(reply) = outcome.reply {
+            let _ = send_to(&stdin, recorder.as_deref(), &reply).await;
+        }
+    }
+    emit(&tx, vec![Event::Status { state: State::Error, detail: Some("o processo da CLI encerrou".into()) }]).await;
+}
+
+async fn stderr_loop(stderr: ChildStderr, tx: mpsc::Sender<Event>) {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        emit(&tx, vec![Event::Raw { cli: CLI.into(), payload: json!({ "stderr": line }) }]).await;
+    }
+}

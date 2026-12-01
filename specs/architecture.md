@@ -38,7 +38,7 @@ Regras (verificadas por `crates/luna-core/tests/architecture.rs`):
 | `spikes/spike/src/rpc.rs` (`classify`, `id_key`) | `luna-protocol::jsonrpc` | migrado |
 | `spikes/spike/src/rpc.rs` (`Rpc`, cliente) | `luna-adapters::rpc` | migrado (interno) |
 | `spikes/spike/src/acp.rs` | `luna-adapters::acp` (OpenCode e Gemini) | migrado. Tradutor sem E/S (`Translator`) separado da E/S; 3 sessões reais do OpenCode 1.19.6 reproduzidas em teste; validado ao vivo no Windows. **Gemini não testado** (CLI não instalada) |
-| `spikes/spike/src/{claude,codex}.rs` | `luna-adapters` | pendente |
+| `spikes/spike/src/{claude,codex}.rs` | `luna-adapters::{claude, codex}` | migrado. Tradutores sem E/S (`Translator`) separados da E/S e integrados em `AnyAdapter` e `DefaultFactory`. Testes unitarios com payloads sinteticos; falta gravar fixtures reais de sessoes ao vivo |
 | `spikes/spike/src/ipc.rs` | `luna-ipc` | migrado. Windows: 9 testes passando. Unix (socket): implementado e compila para Linux e macOS (`cargo check` e `clippy`), **execução ainda não verificada** (precisa do CI em Linux e macOS) |
 | `spikes/spike/src/{daemon,client}.rs` | `luna-core`, `luna-cli`, `luna-ipc::client` | migrado e **validado ao vivo** (Windows) com o OpenCode: `luna run` cria a sessão, outro `luna run --session` a continua e lembra do contexto, permissão aprovada e negada. Comandos: `daemon`, `status`, `shutdown`, `run`. Falta: persistência em SQLite, `workspace.*` e `history.search` |
 | `spikes/spike-ui/src/{main,bin/connected}.rs`, `text_input.rs` | `luna-ui` | pendente (manter NOTICE) |

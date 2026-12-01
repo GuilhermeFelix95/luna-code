@@ -101,7 +101,8 @@ fn as_lines(events: &[Event]) -> String {
     events.iter().map(|e| serde_json::to_string(e).unwrap() + "\n").collect()
 }
 
-/// Confere (ou regenera) a referencia `<nome>.events.jsonl`.
+/// Confere (ou regenera) a referencia `<nome>.events.jsonl`. Compara `Event` deserializado para
+/// nao depender da ordem de chaves em `Value` (o `gpui` no workspace ativa `preserve_order` no `serde_json`).
 fn check_golden(name: &str, events: &[Event]) {
     let path = dir().join(format!("{name}.events.jsonl"));
     let atual = as_lines(events);
@@ -109,8 +110,13 @@ fn check_golden(name: &str, events: &[Event]) {
         fs::write(&path, &atual).unwrap();
         return;
     }
-    let esperado = fs::read_to_string(&path).unwrap_or_else(|_| panic!("falta {}; gere com UPDATE_GOLDEN=1", path.display()));
-    assert_eq!(atual.replace("\r\n", "\n"), esperado.replace("\r\n", "\n"), "eventos de {name} mudaram (UPDATE_GOLDEN=1 para regenerar, depois revise)");
+    let esperado_str = fs::read_to_string(&path).unwrap_or_else(|_| panic!("falta {}; gere com UPDATE_GOLDEN=1", path.display()));
+    let esperado: Vec<Event> = esperado_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("linha invalida no golden"))
+        .collect();
+    assert_eq!(events, esperado.as_slice(), "eventos de {name} mudaram (UPDATE_GOLDEN=1 para regenerar, depois revise)");
 }
 
 fn count(events: &[Event], f: impl Fn(&Event) -> bool) -> usize {

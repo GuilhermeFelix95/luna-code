@@ -159,7 +159,18 @@ impl Client {
     }
 
     pub async fn session_create(&self, cli: &str, cwd: &str) -> Result<SessionCreated, CallError> {
-        self.call(method::SESSION_CREATE, &SessionCreateParams { cli: cli.into(), cwd: cwd.into() }).await
+        self.session_create_with(SessionCreateParams {
+            cli: cli.into(),
+            cwd: cwd.into(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+        })
+        .await
+    }
+
+    pub async fn session_create_with(&self, params: SessionCreateParams) -> Result<SessionCreated, CallError> {
+        self.call(method::SESSION_CREATE, &params).await
     }
 
     pub async fn session_resume(&self, cli: &str, cwd: &str, session_ref: &str) -> Result<SessionCreated, CallError> {
