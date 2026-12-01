@@ -58,6 +58,8 @@ Achados:
 - O `tool_started` do OpenCode chega com `input` vazio (os dados vêm depois); o ID de permissão é um inteiro pequeno (`0`), então o ADE deve prefixar com o id da sessão.
 - Negar uma permissão encerra o turno sem mensagem final do assistente.
 - Config de projeto (`opencode.jsonc` no cwd) é respeitada: modelo e permissões.
+- **Pedido ao cliente não anunciado (visto na migração, gravação real):** com `clientCapabilities: {}`, o OpenCode ainda envia `fs/write_text_file` ao cliente. O Luna responde "método não encontrado" (-32601) e a ferramenta conclui por outro caminho (o agente escreve direto). Funciona, mas é um comportamento fora do contrato do ACP. Se o Luna quiser mediar escritas de arquivo (ex.: para mostrar o diff antes), terá de implementar `fs/*` e anunciar a capacidade.
+- Em `tool_started` o `rawInput` chega vazio (`{}`); os dados da ferramenta só aparecem no pedido de permissão. A UI deve preencher o detalhe a partir de `permission_requested`.
 
 ## S7: daemon + cliente por named pipe restrito ao usuário (Windows)
 

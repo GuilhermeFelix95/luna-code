@@ -28,7 +28,7 @@ Regras (verificadas por `crates/luna-core/tests/architecture.rs`):
 ## Outras pastas
 - `specs/`: especificações (`api/`, `database/`, `ui/`, `business-rules.md`, `architecture.md`, decisões) e `reports/` com relatórios de spikes.
 - `spikes/`: protótipos descartáveis (`spike`, `spike-ui`), fora do workspace. Servem de referência; o código do produto é migrado deles com testes.
-- `tests/fixtures/` (a criar): saídas reais gravadas de cada CLI, por versão, **sem dados pessoais**, para os testes dos adaptadores.
+- `crates/luna-adapters/tests/fixtures/`: sessões reais gravadas de cada CLI, por versão, **sem dados pessoais** (sanitizador que falha se sobrar algo), reproduzidas pelos testes sem processo. Procedimento em `tests/fixtures/README.md`.
 
 ## Estado da migração
 
@@ -36,8 +36,9 @@ Regras (verificadas por `crates/luna-core/tests/architecture.rs`):
 |---|---|---|
 | `spikes/spike/src/events.rs` | `luna-protocol::events` | migrado, com testes do formato |
 | `spikes/spike/src/rpc.rs` (`classify`, `id_key`) | `luna-protocol::jsonrpc` | migrado |
-| `spikes/spike/src/rpc.rs` (`Rpc`, cliente) | `luna-adapters` | pendente |
-| `spikes/spike/src/{claude,codex,acp}.rs` | `luna-adapters` | pendente |
+| `spikes/spike/src/rpc.rs` (`Rpc`, cliente) | `luna-adapters::rpc` | migrado (interno) |
+| `spikes/spike/src/acp.rs` | `luna-adapters::acp` (OpenCode e Gemini) | migrado. Tradutor sem E/S (`Translator`) separado da E/S; 3 sessões reais do OpenCode 1.19.6 reproduzidas em teste; validado ao vivo no Windows. **Gemini não testado** (CLI não instalada) |
+| `spikes/spike/src/{claude,codex}.rs` | `luna-adapters` | pendente |
 | `spikes/spike/src/ipc.rs` | `luna-ipc` | migrado. Windows: 9 testes passando. Unix (socket): implementado e compila para Linux e macOS (`cargo check` e `clippy`), **execução ainda não verificada** (precisa do CI em Linux e macOS) |
 | `spikes/spike/src/{daemon,client}.rs` | `luna-core`, `luna-cli` | pendente |
 | `spikes/spike-ui/src/{main,bin/connected}.rs`, `text_input.rs` | `luna-ui` | pendente (manter NOTICE) |

@@ -322,7 +322,8 @@ mod tests {
         assert!(sid.starts_with("S-1-5-"), "SID inesperado: {sid}");
     }
 
-    const USUARIO: &str = "S-1-5-21-2315611937-1800655502-2561009274-1001";
+    /// SID sintetico (formato de um usuario local); nao e de nenhuma maquina real.
+    const USUARIO: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 
     /// O DACL aplicado vem com FA (o Windows traduz o GA que pedimos); o esperado, com GA.
     #[test]

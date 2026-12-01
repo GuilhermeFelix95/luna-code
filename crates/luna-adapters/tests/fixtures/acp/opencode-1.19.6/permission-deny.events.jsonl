@@ -1,0 +1,26 @@
+{"type":"status","state":"working","detail":null}
+{"type":"raw","cli":"opencode","payload":{"availableCommands":[],"sessionUpdate":"available_commands_update"}}
+{"type":"message_delta","id":"t1","role":"reasoning","text":"The"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":" user wants me to create a"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":" file fixture-negado"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":".txt with content \"x"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":"\" using"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":" the write tool. Let"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":" me try. The"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":" working directory is the"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":" scratchpad open"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":"code-work. Let me write"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":" to"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":" that"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":" directory"}
+{"type":"message_delta","id":"t1","role":"reasoning","text":"."}
+{"type":"tool_started","id":"call_86d846fe65f74c4f8ae68a5a","name":"edit","input":{}}
+{"type":"permission_requested","id":"0","tool":"edit","detail":"/work/project\\fixture-negado.txt","options":["approve","approve_session","deny","cancel"]}
+{"type":"status","state":"waiting_permission","detail":null}
+{"type":"permission_resolved","id":"0","decision":"deny"}
+{"type":"status","state":"working","detail":null}
+{"type":"tool_finished","id":"call_86d846fe65f74c4f8ae68a5a","status":"failed","output":"The user rejected permission to use this specific tool call."}
+{"type":"raw","cli":"opencode","payload":{"cost":{"amount":0,"currency":"USD"},"sessionUpdate":"usage_update","size":200000,"used":14628}}
+{"type":"message_final","id":"t1","role":"reasoning","text":"The user wants me to create a file fixture-negado.txt with content \"x\" using the write tool. Let me try. The working directory is the scratchpad opencode-work. Let me write to that directory."}
+{"type":"turn_finished","ok":true,"error":null}
+{"type":"status","state":"idle","detail":null}

@@ -1,0 +1,15 @@
+{"type":"status","state":"working","detail":null}
+{"type":"raw","cli":"opencode","payload":{"availableCommands":[],"sessionUpdate":"available_commands_update"}}
+{"type":"tool_started","id":"call_d8d0a2ceae2c4726827b5dc6","name":"edit","input":{}}
+{"type":"permission_requested","id":"0","tool":"edit","detail":"/work/project\\fixture-ok.txt","options":["approve","approve_session","deny","cancel"]}
+{"type":"status","state":"waiting_permission","detail":null}
+{"type":"permission_resolved","id":"0","decision":"approve"}
+{"type":"status","state":"working","detail":null}
+{"type":"raw","cli":"opencode","payload":{"params":{"content":"oi","path":"/work/project\\fixture-ok.txt","sessionId":"ses_dcd2199adffeDlR8HTUGY4NYkj"},"unsupported_request":"fs/write_text_file"}}
+{"type":"tool_finished","id":"call_d8d0a2ceae2c4726827b5dc6","status":"completed","output":"Wrote file successfully."}
+{"type":"message_delta","id":"a1","role":"assistant","text":"Pr"}
+{"type":"message_delta","id":"a1","role":"assistant","text":"onto."}
+{"type":"raw","cli":"opencode","payload":{"cost":{"amount":0,"currency":"USD"},"sessionUpdate":"usage_update","size":200000,"used":14754}}
+{"type":"message_final","id":"a1","role":"assistant","text":"Pronto."}
+{"type":"turn_finished","ok":true,"error":null}
+{"type":"status","state":"idle","detail":null}

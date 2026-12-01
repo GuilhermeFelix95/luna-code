@@ -1,8 +1,22 @@
-//! Adaptadores das CLIs (Claude Code, Codex, ACP: OpenCode e Gemini).
+//! Adaptadores das CLIs (ACP agora; Claude Code e Codex a migrar).
 //!
 //! Cada adaptador lanca a CLI real e traduz o canal estruturado dela para `luna_protocol::Event`.
-//! Regra: a traducao (funcoes puras, testadas com fixtures em `tests/fixtures/`) fica separada
-//! da E/S do processo. Depende somente de `luna-protocol`.
+//! Regras de arquitetura:
+//! - a traducao e uma maquina de estados pura, sem E/S (`acp::Translator`), testada com sessoes
+//!   reais gravadas em `tests/fixtures/`;
+//! - a E/S do processo (lancar, ler e escrever linhas) fica separada e fina;
+//! - depende somente de `luna-protocol`.
 //!
-//! Origem do codigo: validado em `spikes/spike/src/{claude,codex,acp}.rs`
-//! (resultados em `specs/reports/spike-report.md`). A migracao e por adaptador, com testes.
+//! Origem do codigo: validado em `spikes/spike/src/acp.rs` (resultados em `specs/reports/spike-report.md`).
+
+pub mod acp;
+mod adapter;
+pub mod fixture;
+mod process;
+mod record;
+mod rpc;
+
+pub use acp::{AcpAdapter, AcpOptions, Translator};
+pub use adapter::{Adapter, Error, Result};
+pub use process::resolve_command;
+pub use record::Recorder;

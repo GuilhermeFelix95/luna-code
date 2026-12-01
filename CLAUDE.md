@@ -17,7 +17,8 @@ Complementa o `CLAUDE.md` global. Em conflito, vale o que está aqui.
 - O daemon nunca guarda credenciais das CLIs. Cada CLI cuida do próprio login.
 - `unsafe` só em `luna-ipc` (ACL do Windows), com justificativa em comentário.
 - O `gpui` só entra em `luna-ui`.
-- Testes de adaptador usam fixtures reais em `tests/fixtures/`, sem dados pessoais (SID, nome da máquina, caminhos do usuário, IDs de instalação).
+- Testes de adaptador usam fixtures reais em `crates/luna-adapters/tests/fixtures/`, sem dados pessoais (SID, nome da máquina, caminhos do usuário, IDs de instalação). Nunca guarde uma gravação bruta: passe pelo sanitizador (procedimento em `tests/fixtures/README.md`).
+- A tradução de cada CLI é uma máquina de estados sem E/S (como `acp::Translator`); a E/S do processo é fina e separada.
 
 ## Windows
 - O npm instala atalhos `.cmd`/`.ps1` para CLIs (ex.: `opencode`); `Command::new("opencode")` não os encontra. Resolver o binário real.
