@@ -1,0 +1,13 @@
+[package]
+name = "luna-adapters"
+description = "Adaptadores das CLIs: lancam a CLI real e traduzem o canal dela para o contrato do Luna."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+luna-protocol.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+# Quebras de linha normalizadas (LF no repositorio) para evitar diffs entre Windows, Linux e macOS.
+* text=auto eol=lf
+
+# Binarios
+*.png binary
+*.ico binary

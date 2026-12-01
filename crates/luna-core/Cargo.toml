@@ -1,0 +1,18 @@
+[package]
+name = "luna-core"
+description = "Daemon: sessoes, permissoes, armazenamento (SQLite) e servidor do IPC. Headless."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+luna-protocol.workspace = true
+luna-adapters.workspace = true
+luna-ipc.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+Luna Code
+Copyright 2026 The Luna Code contributors
+
+Este produto e licenciado sob a Apache License 2.0 (ver LICENSE).
+
+Componentes de terceiros e codigo derivado
+------------------------------------------
+
+GPUI (crate `gpui`) e seus exemplos
+  Copyright Zed Industries, Inc.
+  Licenca: Apache-2.0
+  https://github.com/zed-industries/zed
+  Uso: o campo de texto do Luna (crates/luna-ui, quando migrado de
+  spikes/spike-ui/src/text_input.rs) e derivado de `examples/input.rs` do crate
+  gpui 0.2.2. Mudancas: visibilidade publica, evento de envio (Enter) e atalhos
+  com Ctrl no lugar de Cmd. Manter este aviso e a atribuicao no arquivo derivado.
+
+Agent Client Protocol (esquema)
+  Licenca: Apache-2.0
+  https://agentclientprotocol.com
+  Uso: o esquema do protocolo foi lido para implementar o adaptador ACP; nenhum
+  codigo foi copiado.

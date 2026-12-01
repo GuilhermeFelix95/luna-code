@@ -1,0 +1,12 @@
+//! Contrato do Luna: o que a GUI e o `run` enxergam. Nenhum formato de CLI atravessa esta fronteira.
+//!
+//! Sem E/S e sem runtime assincrono: so tipos e funcoes puras, faceis de testar.
+//! Especificacao: `specs/api/protocol.md`.
+
+pub mod events;
+pub mod jsonrpc;
+
+/// Versao do contrato de eventos. Mudancas incompativeis incrementam este numero.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+pub use events::{Decision, Event, Role, State};

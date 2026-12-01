@@ -1,0 +1,20 @@
+[package]
+name = "luna-ui"
+description = "Executavel `luna-app`: a GUI (GPUI). E so mais um cliente do daemon."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "luna-app"
+path = "src/main.rs"
+
+[dependencies]
+luna-protocol.workspace = true
+luna-ipc.workspace = true
+# O `gpui` entra aqui (e SOMENTE aqui) quando a UI for migrada de spikes/spike-ui.
+# Nenhum outro crate pode depender dele: o daemon precisa continuar headless e leve.
+
+[lints]
+workspace = true

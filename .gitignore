@@ -1,0 +1,15 @@
+# Build
+target/
+**/target/
+
+# Segredos e arquivos locais
+.env
+.env.*
+*.log
+
+# Windows / editores
+*.pdb
+.vs/
+.idea/
+.vscode/
+Thumbs.db

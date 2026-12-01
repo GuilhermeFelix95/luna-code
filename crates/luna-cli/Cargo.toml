@@ -1,0 +1,19 @@
+[package]
+name = "luna-cli"
+description = "Executavel `luna`: daemon e comandos headless (run). Nao inclui a UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "luna"
+path = "src/main.rs"
+
+[dependencies]
+luna-protocol.workspace = true
+luna-core.workspace = true
+luna-ipc.workspace = true
+
+[lints]
+workspace = true

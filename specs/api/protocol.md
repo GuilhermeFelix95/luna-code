@@ -1,0 +1,50 @@
+# Protocolo
+
+## 1. IPC daemon <-> clientes (UI, `run`)
+- Transporte: named pipe no Windows, socket Unix em Linux e macOS. Sem porta de rede.
+- Acesso: só o mesmo usuário (ACL no named pipe, permissão 0600 no socket).
+- Windows (validado no spike S7): nome `\\.\pipe\luna-<SID do usuário>`; DACL protegido `D:P(A;;GA;;;<SID>)` (uma única ACE); `first_pipe_instance(true)` para impedir impostor; `reject_remote_clients(true)`. O DACL padrão do Windows concede leitura a Everyone e ao anônimo e **não** deve ser usado.
+- Reanexar: `events.subscribe` com `from=<seq>` reenvia o histórico e segue ao vivo, sem perder nem duplicar eventos.
+- Formato: JSON-RPC 2.0, uma mensagem por linha. Esquema publicado em OpenRPC (a definir).
+- O daemon sobe sozinho no primeiro uso; instância única por usuário.
+
+Métodos previstos (rascunho, a detalhar antes de implementar):
+- `session.create`, `session.list`, `session.resume`, `session.close`, `session.interrupt`
+- `session.prompt` (envia mensagem; resposta por stream de eventos)
+- `permission.respond` (resposta a um pedido de permissão)
+- `workspace.open`, `workspace.list`
+- `history.search`
+- `events.subscribe` (stream de eventos do contrato abaixo)
+
+## 2. Contrato de eventos do Luna (o que a GUI enxerga)
+A GUI e o `run` só leem estes eventos. Nenhum formato de CLI atravessa esta fronteira. O contrato é versionado.
+
+| Evento | Conteúdo |
+|---|---|
+| `session.started` | id do Luna, referência da sessão da CLI (para retomar), cli, cwd |
+| `message.delta` / `message.final` | papel (`user`, `assistant`, `reasoning`, `system`), texto |
+| `tool.started` / `tool.finished` | id, nome, entrada, saída, status |
+| `permission.requested` / `permission.resolved` | id, ferramenta, detalhe, opções |
+| `status` | `working`, `waiting_permission`, `idle`, `error` |
+| `turn.finished` | resultado, erro, uso (se houver) |
+| `raw` | payload original da CLI, só para depuração e testes; a GUI ignora |
+
+Regras:
+- Evento desconhecido da CLI vira `raw`, nunca derruba a GUI.
+- Falha do adaptador vira `status: error` com mensagem; a sessão pode ser reiniciada pelo ID.
+
+## 3. Adaptadores (daemon <-> CLI)
+Cada adaptador lança a CLI real, mantém um processo vivo por sessão com entrada em fila, traduz o canal estruturado dela para o contrato e declara suas capacidades.
+
+Capacidades por adaptador (a GUI se ajusta): `interactive_permissions`, `resume`, `interrupt`, `streaming_deltas`.
+
+| Adaptador | Canal | Observações |
+|---|---|---|
+| Claude Code | stream-json do processo `claude` | Em Rust: reimplementar o protocolo ou sidecar Node com o Agent SDK; decidir no spike. Permissões por `--permission-prompt-tool` (MCP) a validar |
+| Codex | `codex app-server` (JSON-RPC stdio) | Aprovações: `accept`, `acceptForSession`, `decline`, `cancel` (vistas no Orca); protocolo oficial a ler |
+| OpenCode | ACP (`opencode acp`), validado no spike | Usa o adaptador ACP genérico. No Windows, resolver o binário real e não o atalho `.cmd` do npm |
+| Gemini CLI | ACP (`gemini --acp`) ou stream-json | Em headless, ações que pedem aprovação são negadas; permissão interativa só via ACP |
+| ACP genérico | JSON-RPC por stdio | `initialize`, `session/new`, `session/load`, `session/resume`, `session/prompt`, `session/request_permission`, `session/list`, `session/close`. Reutilizável para outras CLIs |
+
+## 4. Testes dos adaptadores
+Cada adaptador tem testes com saídas reais gravadas por versão da CLI (fixtures). Uma mudança de formato aparece como teste falhando, não como erro para o usuário.
