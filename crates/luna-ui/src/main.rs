@@ -440,10 +440,10 @@ impl LunaApp {
         self.new_session_error = None;
         self.creating_session = false;
         // Seleciona a primeira CLI instalada caso a atual nao esteja instalada
-        if self.models_state(self.new_cli).is_not_installed() {
-            if let Some(first_ok) = CLIS.iter().copied().find(|c| !self.models_state(c).is_not_installed()) {
-                self.new_cli = first_ok;
-            }
+        if self.models_state(self.new_cli).is_not_installed()
+            && let Some(first_ok) = CLIS.iter().copied().find(|c| !self.models_state(c).is_not_installed())
+        {
+            self.new_cli = first_ok;
         }
         self.modal = Modal::NewSession;
         cx.notify();
