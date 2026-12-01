@@ -167,7 +167,7 @@ impl ClaudeAdapter {
         }
     }
 
-    async fn launch(&mut self, session_args: [&str; 2]) -> Result<()> {
+    async fn spawn_process(&mut self, session_args: [&str; 2]) -> Result<(BufReader<ChildStdout>, Option<Arc<Recorder>>)> {
         if self.child.is_some() {
             return Err(Error::State("sessao do claude ja iniciada".into()));
         }
@@ -198,15 +198,20 @@ impl ClaudeAdapter {
 
         self.recorder = recorder.clone();
         *self.stdin.lock().await = Some(stdin);
-        tokio::spawn(read_loop(
-            stdout,
+        tokio::spawn(stderr_loop(stderr, self.tx.clone()));
+        self.child = Some(child);
+        Ok((BufReader::new(stdout), recorder))
+    }
+
+    async fn launch(&mut self, session_args: [&str; 2]) -> Result<()> {
+        let (stdout, recorder) = self.spawn_process(session_args).await?;
+        tokio::spawn(read_lines_loop(
+            stdout.lines(),
             self.stdin.clone(),
             self.translator.clone(),
             self.tx.clone(),
             recorder,
         ));
-        tokio::spawn(stderr_loop(stderr, self.tx.clone()));
-        self.child = Some(child);
         Ok(())
     }
 
@@ -249,9 +254,80 @@ impl Adapter for ClaudeAdapter {
     }
 
     async fn resume(&mut self, session_ref: &str) -> Result<String> {
-        self.launch(["--resume", session_ref]).await?;
-        self.announce(session_ref).await;
-        Ok(session_ref.to_string())
+        let (stdout, recorder) = self.spawn_process(["--resume", session_ref]).await?;
+        self.send(&json!({
+            "type": "control_request",
+            "request_id": "resume-init",
+            "request": { "subtype": "initialize" }
+        }))
+        .await?;
+
+        let mut lines = stdout.lines();
+        let wait = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(line) = lines.next_line().await? {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(r) = &recorder {
+                    r.record_in(&line);
+                }
+                let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if val["type"] == "result" && val["is_error"] == true {
+                    let msg = val["errors"]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(|e| e.as_str())
+                        .or_else(|| val["result"].as_str())
+                        .unwrap_or("sessao nao encontrada")
+                        .to_string();
+                    if val["startup_failure_reason"] == "resume_target_not_found"
+                        || msg.to_ascii_lowercase().contains("no conversation found")
+                    {
+                        return Err(Error::ResumeRejected(msg));
+                    }
+                    if looks_like_auth_error(&msg) {
+                        return Err(Error::NotAuthenticated { hint: "claude auth login".into() });
+                    }
+                    return Err(Error::Protocol(msg));
+                }
+                if val["type"] == "control_response" && val["response"]["request_id"] == "resume-init" {
+                    if val["response"]["subtype"] == "error" {
+                        let msg = val["response"]["error"].as_str().unwrap_or("erro no initialize").to_string();
+                        if looks_like_auth_error(&msg) {
+                            return Err(Error::NotAuthenticated { hint: "claude auth login".into() });
+                        }
+                        return Err(Error::Protocol(msg));
+                    }
+                    return Ok(());
+                }
+            }
+            Err(Error::ResumeRejected("claude encerrou ao retomar a sessao".into()))
+        })
+        .await;
+
+        match wait {
+            Ok(Ok(())) => {
+                tokio::spawn(read_lines_loop(
+                    lines,
+                    self.stdin.clone(),
+                    self.translator.clone(),
+                    self.tx.clone(),
+                    recorder,
+                ));
+                self.announce(session_ref).await;
+                Ok(session_ref.to_string())
+            }
+            Ok(Err(e)) => {
+                self.close().await;
+                Err(e)
+            }
+            Err(_) => {
+                self.close().await;
+                Err(Error::Timeout("claude resume initialize excedeu 8 s".into()))
+            }
+        }
     }
 
     async fn prompt(&mut self, text: &str) -> Result<()> {
@@ -316,14 +392,13 @@ impl Adapter for ClaudeAdapter {
     }
 }
 
-async fn read_loop(
-    stdout: ChildStdout,
+async fn read_lines_loop(
+    mut lines: tokio::io::Lines<BufReader<ChildStdout>>,
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     translator: Arc<Mutex<Translator>>,
     tx: mpsc::Sender<Event>,
     recorder: Option<Arc<Recorder>>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
             continue;
