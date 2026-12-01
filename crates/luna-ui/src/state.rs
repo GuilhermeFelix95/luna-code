@@ -1,10 +1,11 @@
 //! Estado puro da UI (sem GPUI), testavel em unidade.
 
+use crate::{models::CliErrorInfo, prefs::Lang};
 use luna_protocol::{
-    api::{PendingPermission, SessionInfo},
+    api::{PendingPermission, SessionInfo, SessionState, WorkspaceInfo},
     Event, Role, State,
 };
-use std::{collections::HashMap, path::Path};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ItemKind {
@@ -24,39 +25,58 @@ pub struct ChatItem {
     pub expanded: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanBNotice {
+    pub model_fallback: bool,
+}
+
 pub struct SessionView {
     pub info: SessionInfo,
-    pub title: String,
-    pub custom_title: bool,
     pub items: Vec<ChatItem>,
-    pub allow_all: bool,
+    pub previous_items: Vec<ChatItem>,
+    pub previous_expanded: bool,
+    pub plan_b_notice: Option<PlanBNotice>,
+    pub resuming: bool,
+    pub resume_error: Option<CliErrorInfo>,
 }
 
 impl SessionView {
-    pub fn from_info(info: SessionInfo, saved_title: Option<String>) -> Self {
-        let (title, custom_title) = match saved_title {
-            Some(t) if !t.trim().is_empty() => (t, true),
-            _ => ("Nova conversa".into(), false),
-        };
+    pub fn from_info(info: SessionInfo) -> Self {
         Self {
             info,
-            title,
-            custom_title,
             items: Vec::new(),
-            allow_all: false,
+            previous_items: Vec::new(),
+            previous_expanded: false,
+            plan_b_notice: None,
+            resuming: false,
+            resume_error: None,
         }
     }
 
-    pub fn space_name(&self) -> String {
-        workspace_name(&self.info.cwd)
+    pub fn title_or_default(&self, lang: Lang) -> String {
+        match &self.info.title {
+            Some(t) if !t.trim().is_empty() => t.clone(),
+            _ => match lang {
+                Lang::PtBr => "Nova conversa".into(),
+                Lang::En => "New conversation".into(),
+            },
+        }
+    }
+
+    pub fn is_allow_all(&self) -> bool {
+        self.info.permission_mode == "allow_all"
+    }
+
+    pub fn is_inactive(&self) -> bool {
+        self.info.state == SessionState::Inactive
     }
 
     pub fn push_user(&mut self, text: String) {
         let id = format!("local-user-{}", self.items.len());
-        if !self.custom_title && self.title == "Nova conversa" {
+        if self.info.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
             let auto = auto_title(&text);
             if !auto.is_empty() {
-                self.title = auto;
+                self.info.title = Some(auto);
             }
         }
         self.items.push(ChatItem {
@@ -68,174 +88,270 @@ impl SessionView {
         });
     }
 
-    pub fn apply_event(&mut self, seq: u64, ev: Event) {
-        self.info.last_seq = seq.max(self.info.last_seq);
-        match ev {
-            Event::SessionStarted { session_ref, .. } => {
-                self.info.session_ref = session_ref;
-            }
-            Event::MessageDelta { id, role, text } => {
-                if role == Role::User {
-                    return;
-                }
-                if let Some(existing) = self.items.iter_mut().find(|m| m.id == id) {
-                    existing.text.push_str(&text);
-                } else {
-                    let kind = match role {
-                        Role::Reasoning => ItemKind::Reasoning,
-                        Role::System => ItemKind::System,
-                        _ => ItemKind::Assistant,
-                    };
-                    self.items.push(ChatItem {
-                        id,
-                        kind,
-                        text,
-                        detail: String::new(),
-                        expanded: false,
-                    });
-                }
-            }
-            Event::MessageFinal { id, role, text } => {
-                if role == Role::User {
-                    if !self.custom_title && self.title == "Nova conversa" {
-                        let auto = auto_title(&text);
-                        if !auto.is_empty() {
-                            self.title = auto;
-                        }
-                    }
-                    return;
-                }
-                if let Some(existing) = self.items.iter_mut().find(|m| m.id == id) {
-                    existing.text = text;
-                } else {
-                    let kind = match role {
-                        Role::Reasoning => ItemKind::Reasoning,
-                        Role::System => ItemKind::System,
-                        _ => ItemKind::Assistant,
-                    };
-                    self.items.push(ChatItem {
-                        id,
-                        kind,
-                        text,
-                        detail: String::new(),
-                        expanded: false,
-                    });
-                }
-            }
-            Event::ToolStarted { id, name, input } => {
-                let detail = compact_json(&input);
-                if let Some(existing) = self.items.iter_mut().find(|m| m.id == id) {
-                    existing.detail = detail;
-                } else {
-                    self.items.push(ChatItem {
-                        id,
-                        kind: ItemKind::Tool { name, status: "running".into() },
-                        text: String::new(),
-                        detail,
-                        expanded: false,
-                    });
-                }
-            }
-            Event::ToolFinished { id, status, output } => {
-                if let Some(existing) = self.items.iter_mut().find(|m| m.id == id) {
-                    if let ItemKind::Tool { status: st, .. } = &mut existing.kind {
-                        *st = status;
-                    }
-                    if let Some(out) = output {
-                        existing.text = out;
-                    }
-                } else {
-                    self.items.push(ChatItem {
-                        id,
-                        kind: ItemKind::Tool { name: "tool".into(), status },
-                        text: output.unwrap_or_default(),
-                        detail: String::new(),
-                        expanded: false,
-                    });
-                }
-            }
-            Event::PermissionRequested { id, tool, detail, .. } => {
-                self.info.pending_permission = Some(PendingPermission { id, tool, detail });
-                self.info.status = State::WaitingPermission;
-            }
-            Event::PermissionResolved { id, .. } => {
-                if self.info.pending_permission.as_ref().is_some_and(|p| p.id == id) {
-                    self.info.pending_permission = None;
-                }
-            }
-            Event::Status { state, detail } => {
-                self.info.status = state;
-                self.info.turn_active = matches!(state, State::Working | State::WaitingPermission);
-                if state == State::Error
-                    && let Some(msg) = detail
-                {
-                    self.items.push(ChatItem {
-                        id: format!("err-{seq}"),
-                        kind: ItemKind::System,
-                        text: msg,
-                        detail: String::new(),
-                        expanded: false,
-                    });
-                }
-            }
-            Event::TurnFinished { ok, error } => {
-                self.info.turn_active = false;
-                if !ok
-                    && let Some(msg) = error
-                {
-                    self.items.push(ChatItem {
-                        id: format!("turn-err-{seq}"),
-                        kind: ItemKind::System,
-                        text: format!("Turno falhou: {msg}"),
-                        detail: String::new(),
-                        expanded: false,
-                    });
-                }
-            }
-            Event::Raw { .. } => {}
+    pub fn apply_event(&mut self, seq: Option<u64>, ev: Event) {
+        if let Some(s) = seq {
+            self.info.last_seq = s.max(self.info.last_seq);
         }
+        let seq_tag = seq.unwrap_or(0);
+        apply_event_to_items(&mut self.items, &mut self.info, seq_tag, ev);
+    }
+
+    pub fn apply_previous_event(&mut self, seq: Option<u64>, ev: Event) {
+        let mut dummy_info = self.info.clone();
+        apply_event_to_items(&mut self.previous_items, &mut dummy_info, seq.unwrap_or(0), ev);
     }
 }
 
-pub struct WorkspaceGroup {
-    pub cwd: String,
-    pub name: String,
+fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_tag: u64, ev: Event) {
+    match ev {
+        Event::SessionStarted { session_ref, .. } => {
+            info.session_ref = session_ref;
+        }
+        Event::SessionResumed { .. } => {
+            info.state = SessionState::Active;
+        }
+        Event::MessageDelta { id, role, text } => {
+            if role == Role::User {
+                return;
+            }
+            if let Some(existing) = items.iter_mut().find(|m| m.id == id) {
+                existing.text.push_str(&text);
+            } else {
+                let kind = match role {
+                    Role::Reasoning => ItemKind::Reasoning,
+                    Role::System => ItemKind::System,
+                    _ => ItemKind::Assistant,
+                };
+                items.push(ChatItem { id, kind, text, detail: String::new(), expanded: false });
+            }
+        }
+        Event::MessageFinal { id, role, text } => {
+            if role == Role::User {
+                if info.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                    let auto = auto_title(&text);
+                    if !auto.is_empty() {
+                        info.title = Some(auto);
+                    }
+                }
+                if !items.iter().any(|m| m.kind == ItemKind::User && m.text == text) {
+                    items.push(ChatItem {
+                        id,
+                        kind: ItemKind::User,
+                        text,
+                        detail: String::new(),
+                        expanded: false,
+                    });
+                }
+                return;
+            }
+            if let Some(existing) = items.iter_mut().find(|m| m.id == id) {
+                existing.text = text;
+            } else {
+                let kind = match role {
+                    Role::Reasoning => ItemKind::Reasoning,
+                    Role::System => ItemKind::System,
+                    _ => ItemKind::Assistant,
+                };
+                items.push(ChatItem { id, kind, text, detail: String::new(), expanded: false });
+            }
+        }
+        Event::ToolStarted { id, name, input } => {
+            let detail = compact_json(&input);
+            if let Some(existing) = items.iter_mut().find(|m| m.id == id) {
+                existing.detail = detail;
+            } else {
+                items.push(ChatItem {
+                    id,
+                    kind: ItemKind::Tool { name, status: "running".into() },
+                    text: String::new(),
+                    detail,
+                    expanded: false,
+                });
+            }
+        }
+        Event::ToolFinished { id, status, output } => {
+            if let Some(existing) = items.iter_mut().find(|m| m.id == id) {
+                if let ItemKind::Tool { status: st, .. } = &mut existing.kind {
+                    *st = status;
+                }
+                if let Some(out) = output {
+                    existing.text = out;
+                }
+            } else {
+                items.push(ChatItem {
+                    id,
+                    kind: ItemKind::Tool { name: "tool".into(), status },
+                    text: output.unwrap_or_default(),
+                    detail: String::new(),
+                    expanded: false,
+                });
+            }
+        }
+        Event::PermissionRequested { id, tool, detail, .. } => {
+            info.pending_permission = Some(PendingPermission { id, tool, detail });
+            info.status = Some(State::WaitingPermission);
+            info.turn_active = true;
+        }
+        Event::PermissionResolved { id, .. } => {
+            if info.pending_permission.as_ref().is_some_and(|p| p.id == id) {
+                info.pending_permission = None;
+            }
+        }
+        Event::Status { state, detail } => {
+            info.status = Some(state);
+            info.turn_active = matches!(state, State::Working | State::WaitingPermission);
+            if state == State::Error
+                && let Some(msg) = detail
+            {
+                items.push(ChatItem {
+                    id: format!("err-{seq_tag}-{}", items.len()),
+                    kind: ItemKind::System,
+                    text: msg,
+                    detail: String::new(),
+                    expanded: false,
+                });
+            }
+        }
+        Event::TurnFinished { ok, error } => {
+            info.turn_active = false;
+            if !ok
+                && let Some(msg) = error
+            {
+                items.push(ChatItem {
+                    id: format!("turn-err-{seq_tag}-{}", items.len()),
+                    kind: ItemKind::System,
+                    text: format!("Turno falhou: {msg}"),
+                    detail: String::new(),
+                    expanded: false,
+                });
+            }
+        }
+        Event::Raw { .. } => {}
+    }
+}
+
+pub struct WorkspaceView {
+    pub info: WorkspaceInfo,
     pub session_ids: Vec<String>,
 }
 
 #[derive(Default)]
 pub struct AppState {
+    pub workspaces: Vec<WorkspaceView>,
+    pub active_workspace_id: Option<String>,
     pub sessions: HashMap<String, SessionView>,
-    pub order: Vec<String>,
-    pub workspaces: Vec<WorkspaceGroup>,
-    pub selected_session: Option<String>,
+    pub previous_owner: HashMap<String, String>,
     pub daemon_version: Option<String>,
     pub banner_error: Option<String>,
 }
 
 impl AppState {
-    pub fn upsert_session(&mut self, info: SessionInfo, saved_title: Option<String>) {
+    pub fn sync_snapshot(
+        &mut self,
+        mut workspaces: Vec<WorkspaceInfo>,
+        active_workspace_id: Option<String>,
+        mut sessions: Vec<SessionInfo>,
+    ) {
+        workspaces.sort_by_key(|w| w.position);
+        sessions.sort_by_key(|s| s.position);
+
+        let mut new_sessions = HashMap::new();
+        for info in sessions {
+            let sid = info.session_id.clone();
+            if let Some(mut existing) = self.sessions.remove(&sid) {
+                existing.info = info;
+                new_sessions.insert(sid, existing);
+            } else {
+                new_sessions.insert(sid, SessionView::from_info(info));
+            }
+        }
+        self.sessions = new_sessions;
+
+        self.workspaces = workspaces
+            .into_iter()
+            .map(|w| {
+                let wid = w.workspace_id.clone();
+                let mut ids: Vec<String> = self
+                    .sessions
+                    .values()
+                    .filter(|s| s.info.workspace_id == wid)
+                    .map(|s| (s.info.position, s.info.session_id.clone()))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|(_, id)| id)
+                    .collect();
+                ids.sort_by_key(|id| self.sessions.get(id).map(|s| s.info.position).unwrap_or(u32::MAX));
+                WorkspaceView { info: w, session_ids: ids }
+            })
+            .collect();
+
+        self.active_workspace_id = active_workspace_id
+            .filter(|id| self.workspaces.iter().any(|w| &w.info.workspace_id == id))
+            .or_else(|| self.workspaces.first().map(|w| w.info.workspace_id.clone()));
+    }
+
+    pub fn upsert_workspace(&mut self, info: WorkspaceInfo) {
+        let wid = info.workspace_id.clone();
+        if let Some(existing) = self.workspaces.iter_mut().find(|w| w.info.workspace_id == wid) {
+            existing.info = info;
+        } else {
+            self.workspaces.push(WorkspaceView { info, session_ids: Vec::new() });
+            self.workspaces.sort_by_key(|w| w.info.position);
+        }
+        if self.active_workspace_id.is_none() {
+            self.active_workspace_id = Some(wid);
+        }
+    }
+
+    pub fn upsert_session(&mut self, info: SessionInfo) {
         let sid = info.session_id.clone();
-        let cwd = info.cwd.clone();
+        let wid = info.workspace_id.clone();
         if let Some(existing) = self.sessions.get_mut(&sid) {
             existing.info = info;
         } else {
-            self.sessions.insert(sid.clone(), SessionView::from_info(info, saved_title));
-            self.order.push(sid.clone());
+            self.sessions.insert(sid.clone(), SessionView::from_info(info));
         }
-        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.cwd == cwd) {
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.info.workspace_id == wid) {
             if !ws.session_ids.contains(&sid) {
                 ws.session_ids.push(sid.clone());
             }
-        } else {
-            self.workspaces.push(WorkspaceGroup {
-                name: workspace_name(&cwd),
-                cwd,
-                session_ids: vec![sid.clone()],
-            });
+            if ws.info.active_session_id.is_none() {
+                ws.info.active_session_id = Some(sid);
+            }
         }
-        if self.selected_session.is_none() {
-            self.selected_session = Some(sid);
+    }
+
+    pub fn replace_with_plan_b(&mut self, old_session_id: &str, new_info: SessionInfo) {
+        let new_sid = new_info.session_id.clone();
+        let wid = new_info.workspace_id.clone();
+        let mut new_view = SessionView::from_info(new_info.clone());
+
+        if let Some(old) = self.sessions.remove(old_session_id) {
+            let mut combined = old.previous_items;
+            combined.extend(old.items);
+            new_view.previous_items = combined;
+
+            let model_mismatch = old.info.model.is_some() && old.info.model != new_info.model;
+            let effort_mismatch = old.info.effort.is_some() && old.info.effort != new_info.effort;
+            new_view.plan_b_notice = Some(PlanBNotice { model_fallback: model_mismatch || effort_mismatch });
+        } else {
+            new_view.plan_b_notice = Some(PlanBNotice { model_fallback: false });
+        }
+
+        if let Some(prev_id) = new_info.previous_session_id.clone() {
+            self.previous_owner.insert(prev_id, new_sid.clone());
+        }
+
+        self.sessions.insert(new_sid.clone(), new_view);
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.info.workspace_id == wid) {
+            if let Some(slot) = ws.session_ids.iter_mut().find(|id| id.as_str() == old_session_id) {
+                *slot = new_sid.clone();
+            } else if !ws.session_ids.contains(&new_sid) {
+                ws.session_ids.push(new_sid.clone());
+            }
+            if ws.info.active_session_id.as_deref() == Some(old_session_id) || ws.info.active_session_id.is_none() {
+                ws.info.active_session_id = Some(new_sid);
+            }
         }
     }
 
@@ -245,76 +361,135 @@ impl AppState {
             return None;
         }
         let s = self.sessions.get_mut(session_id)?;
-        s.title = trimmed;
-        s.custom_title = true;
-        Some(s.info.session_ref.clone())
+        s.info.title = Some(trimmed.clone());
+        Some(trimmed)
     }
 
     pub fn remove_session(&mut self, session_id: &str) {
         self.sessions.remove(session_id);
-        self.order.retain(|id| id != session_id);
         for ws in &mut self.workspaces {
             ws.session_ids.retain(|id| id != session_id);
+            if ws.info.active_session_id.as_deref() == Some(session_id) {
+                ws.info.active_session_id = ws.session_ids.first().cloned();
+            }
         }
-        self.workspaces.retain(|ws| !ws.session_ids.is_empty());
-        if self.selected_session.as_deref() == Some(session_id) {
-            self.selected_session = self.order.first().cloned();
+    }
+
+    pub fn remove_workspace(&mut self, workspace_id: &str) {
+        if let Some(pos) = self.workspaces.iter().position(|w| w.info.workspace_id == workspace_id) {
+            let removed = self.workspaces.remove(pos);
+            for sid in removed.session_ids {
+                self.sessions.remove(&sid);
+            }
         }
+        if self.active_workspace_id.as_deref() == Some(workspace_id) {
+            self.active_workspace_id = self.workspaces.first().map(|w| w.info.workspace_id.clone());
+        }
+    }
+
+    pub fn active_workspace(&self) -> Option<&WorkspaceView> {
+        self.active_workspace_id
+            .as_deref()
+            .and_then(|id| self.workspaces.iter().find(|w| w.info.workspace_id == id))
+    }
+
+    pub fn selected_session_id(&self) -> Option<&str> {
+        let ws = self.active_workspace()?;
+        ws.info
+            .active_session_id
+            .as_deref()
+            .filter(|id| self.sessions.contains_key(*id))
+            .or_else(|| ws.session_ids.first().map(String::as_str))
     }
 
     pub fn selected(&self) -> Option<&SessionView> {
-        self.selected_session.as_deref().and_then(|id| self.sessions.get(id))
+        self.selected_session_id().and_then(|id| self.sessions.get(id))
     }
 
     pub fn selected_mut(&mut self) -> Option<&mut SessionView> {
-        let id = self.selected_session.clone()?;
+        let id = self.selected_session_id()?.to_string();
         self.sessions.get_mut(&id)
     }
 
-    /// Sessoes na pasta atual (para as abas do cabecalho estilo Herdr).
-    pub fn sessions_in_active_space(&self) -> Vec<&SessionView> {
-        let Some(active_cwd) = self.selected().map(|s| s.info.cwd.as_str()) else {
+    pub fn sessions_in_active_workspace(&self) -> Vec<&SessionView> {
+        let Some(ws) = self.active_workspace() else {
             return Vec::new();
         };
-        self.order
+        ws.session_ids
             .iter()
             .filter_map(|id| self.sessions.get(id))
-            .filter(|s| s.info.cwd == active_cwd)
             .collect()
     }
 
-    pub fn search_hits(&self, query: &str) -> Vec<(&SessionView, String)> {
+    pub fn workspace_urgent_state(&self, workspace_id: &str) -> Option<State> {
+        let ws = self.workspaces.iter().find(|w| w.info.workspace_id == workspace_id)?;
+        let mut best: Option<State> = None;
+        for sid in &ws.session_ids {
+            let Some(s) = self.sessions.get(sid) else { continue };
+            if s.info.state != SessionState::Active {
+                continue;
+            }
+            let st = s.info.status.unwrap_or(State::Idle);
+            best = Some(match best {
+                None => st,
+                Some(cur) => {
+                    if state_priority(st) > state_priority(cur) {
+                        st
+                    } else {
+                        cur
+                    }
+                }
+            });
+        }
+        best
+    }
+
+    pub fn workspace_has_pending_work(&self, workspace_id: &str) -> bool {
+        let Some(ws) = self.workspaces.iter().find(|w| w.info.workspace_id == workspace_id) else {
+            return false;
+        };
+        ws.session_ids.iter().any(|sid| {
+            self.sessions
+                .get(sid)
+                .is_some_and(|s| s.info.turn_active || s.info.pending_permission.is_some())
+        })
+    }
+
+    pub fn search_hits(&self, query: &str, lang: Lang) -> Vec<(&SessionView, String)> {
         let q = query.trim().to_lowercase();
         let mut out = Vec::new();
-        for id in &self.order {
-            let Some(s) = self.sessions.get(id) else { continue };
-            if q.is_empty() || s.title.to_lowercase().contains(&q) || s.info.cli.to_lowercase().contains(&q) {
-                out.push((s, s.title.clone()));
-            } else if let Some(hit) = s.items.iter().find(|m| m.text.to_lowercase().contains(&q)) {
-                let snippet: String = hit.text.chars().take(48).collect();
-                out.push((s, format!("{} · {}", s.title, snippet)));
+        for ws in &self.workspaces {
+            for id in &ws.session_ids {
+                let Some(s) = self.sessions.get(id) else { continue };
+                let title = s.title_or_default(lang);
+                if q.is_empty() || title.to_lowercase().contains(&q) || s.info.cli.to_lowercase().contains(&q) {
+                    out.push((s, format!("{} · {}", ws.info.name, title)));
+                } else if let Some(hit) = s.items.iter().find(|m| m.text.to_lowercase().contains(&q)) {
+                    let snippet: String = hit.text.chars().take(48).collect();
+                    out.push((s, format!("{title} · {snippet}")));
+                }
             }
         }
         out
     }
 }
 
+fn state_priority(s: State) -> u8 {
+    match s {
+        State::WaitingPermission => 4,
+        State::Error => 3,
+        State::Working => 2,
+        State::Idle => 1,
+    }
+}
+
 fn auto_title(text: &str) -> String {
-    let first_line = text.lines().next().unwrap_or("").trim();
-    let mut s: String = first_line.chars().take(38).collect();
-    if first_line.chars().count() > 38 {
+    let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s: String = single.chars().take(60).collect();
+    if single.chars().count() > 60 {
         s.push_str("...");
     }
     s
-}
-
-fn workspace_name(cwd: &str) -> String {
-    Path::new(cwd)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or(cwd)
-        .to_string()
 }
 
 fn compact_json(v: &serde_json::Value) -> String {
@@ -334,16 +509,35 @@ fn compact_json(v: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use luna_protocol::api::SessionState;
+    use luna_protocol::api::WorkspaceState;
+
+    fn sample_ws(id: &str, path: &str, active_sid: Option<&str>) -> WorkspaceInfo {
+        WorkspaceInfo {
+            workspace_id: id.into(),
+            path: path.into(),
+            name: "luna".into(),
+            state: WorkspaceState::Open,
+            position: 0,
+            active: true,
+            active_session_id: active_sid.map(String::from),
+        }
+    }
 
     fn sample_info(id: &str) -> SessionInfo {
         SessionInfo {
             session_id: id.into(),
+            workspace_id: "w1".into(),
             cli: "claude".into(),
             cwd: "C:/work/luna".into(),
             session_ref: "ref1".into(),
             state: SessionState::Active,
-            status: State::Idle,
+            status: Some(State::Idle),
+            position: 0,
+            title: None,
+            model: Some("sonnet".into()),
+            effort: None,
+            permission_mode: "allow_all".into(),
+            previous_session_id: None,
             last_seq: 0,
             turn_active: false,
             pending_permission: None,
@@ -352,43 +546,62 @@ mod tests {
 
     #[test]
     fn delta_acumula_e_final_substitui_por_id() {
-        let mut s = SessionView::from_info(sample_info("s1"), None);
-        s.apply_event(1, Event::MessageDelta { id: "m1".into(), role: Role::Assistant, text: "ola ".into() });
-        s.apply_event(2, Event::MessageDelta { id: "m1".into(), role: Role::Assistant, text: "mundo".into() });
+        let mut s = SessionView::from_info(sample_info("s1"));
+        s.apply_event(None, Event::MessageDelta { id: "m1".into(), role: Role::Assistant, text: "ola ".into() });
+        s.apply_event(None, Event::MessageDelta { id: "m1".into(), role: Role::Assistant, text: "mundo".into() });
         assert_eq!(s.items[0].text, "ola mundo");
-        s.apply_event(3, Event::MessageFinal { id: "m1".into(), role: Role::Assistant, text: "ola mundo!".into() });
+        s.apply_event(Some(3), Event::MessageFinal { id: "m1".into(), role: Role::Assistant, text: "ola mundo!".into() });
         assert_eq!(s.items.len(), 1);
         assert_eq!(s.items[0].text, "ola mundo!");
+        assert_eq!(s.info.last_seq, 3);
     }
 
     #[test]
     fn nome_automatico_e_renomear_funcionam() {
-        let mut s = SessionView::from_info(sample_info("s1"), None);
-        assert_eq!(s.title, "Nova conversa");
+        let mut s = SessionView::from_info(sample_info("s1"));
+        assert_eq!(s.title_or_default(Lang::PtBr), "Nova conversa");
         s.push_user("Criar API de pagamentos".into());
-        assert_eq!(s.title, "Criar API de pagamentos");
+        assert_eq!(s.title_or_default(Lang::PtBr), "Criar API de pagamentos");
 
         let mut st = AppState::default();
-        st.upsert_session(sample_info("s1"), None);
+        st.sync_snapshot(vec![sample_ws("w1", "C:/work/luna", Some("s1"))], Some("w1".into()), vec![sample_info("s1")]);
         st.rename_session("s1", "Pagamentos v2".into());
-        assert_eq!(st.sessions["s1"].title, "Pagamentos v2");
+        assert_eq!(st.sessions["s1"].title_or_default(Lang::PtBr), "Pagamentos v2");
     }
 
     #[test]
-    fn permissao_bloqueia_e_resolve_por_id() {
-        let mut s = SessionView::from_info(sample_info("s1"), None);
-        s.apply_event(
-            1,
-            Event::PermissionRequested {
-                id: "p1".into(),
-                tool: "Bash".into(),
-                detail: "ls".into(),
-                options: vec!["approve".into()],
-            },
+    fn prioridade_de_estado_do_workspace_segue_p1() {
+        let mut s1 = sample_info("s1");
+        s1.status = Some(State::Idle);
+        let mut s2 = sample_info("s2");
+        s2.position = 1;
+        s2.status = Some(State::Working);
+        let mut s3 = sample_info("s3");
+        s3.position = 2;
+        s3.status = Some(State::WaitingPermission);
+
+        let mut st = AppState::default();
+        st.sync_snapshot(
+            vec![sample_ws("w1", "C:/work/luna", Some("s1"))],
+            Some("w1".into()),
+            vec![s1, s2, s3],
         );
-        assert_eq!(s.info.status, State::WaitingPermission);
-        assert!(s.info.pending_permission.is_some());
-        s.apply_event(2, Event::PermissionResolved { id: "p1".into(), decision: "approve".into() });
-        assert!(s.info.pending_permission.is_none());
+        assert_eq!(st.workspace_urgent_state("w1"), Some(State::WaitingPermission));
+    }
+
+    #[test]
+    fn plano_b_herda_historico_anterior_e_detecta_fallback_de_modelo() {
+        let mut st = AppState::default();
+        st.sync_snapshot(vec![sample_ws("w1", "C:/work/luna", Some("s1"))], Some("w1".into()), vec![sample_info("s1")]);
+        st.sessions.get_mut("s1").unwrap().push_user("oi".into());
+
+        let mut s2 = sample_info("s2");
+        s2.model = Some("haiku".into());
+        s2.previous_session_id = Some("s1".into());
+        st.replace_with_plan_b("s1", s2);
+
+        let cur = st.sessions.get("s2").unwrap();
+        assert_eq!(cur.previous_items.len(), 1);
+        assert_eq!(cur.plan_b_notice, Some(PlanBNotice { model_fallback: true }));
     }
 }

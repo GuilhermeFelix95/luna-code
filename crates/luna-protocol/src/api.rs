@@ -4,7 +4,7 @@
 //! Campos desconhecidos sao ignorados ao ler (compatibilidade futura).
 
 use crate::{Decision, Event, State};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Nomes dos metodos (cliente -> daemon).
 pub mod method {
@@ -15,10 +15,18 @@ pub mod method {
     pub const SESSION_LIST: &str = "session.list";
     pub const SESSION_PROMPT: &str = "session.prompt";
     pub const SESSION_INTERRUPT: &str = "session.interrupt";
+    pub const SESSION_SET_MODEL: &str = "session.set_model";
+    pub const SESSION_SET_PERMISSION_MODE: &str = "session.set_permission_mode";
+    pub const SESSION_RENAME: &str = "session.rename";
     pub const SESSION_CLOSE: &str = "session.close";
     pub const PERMISSION_RESPOND: &str = "permission.respond";
     pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
     pub const EVENTS_UNSUBSCRIBE: &str = "events.unsubscribe";
+    pub const MODELS_LIST: &str = "models.list";
+    pub const WORKSPACE_OPEN: &str = "workspace.open";
+    pub const WORKSPACE_LIST: &str = "workspace.list";
+    pub const WORKSPACE_UPDATE: &str = "workspace.update";
+    pub const WORKSPACE_CLOSE: &str = "workspace.close";
 }
 
 /// Nomes das notificacoes (daemon -> cliente, sem `id`).
@@ -41,7 +49,20 @@ pub mod error_code {
     pub const TURN_IN_PROGRESS: i64 = -32005;
     pub const DECISION_NOT_SUPPORTED: i64 = -32006;
     pub const ALREADY_SUBSCRIBED: i64 = -32007;
+    pub const CLI_NOT_INSTALLED: i64 = -32008;
+    pub const WORKSPACE_NOT_FOUND: i64 = -32009;
     pub const PROTOCOL_MISMATCH: i64 = -32010;
+    pub const MODELS_UNAVAILABLE: i64 = -32011;
+    pub const CLI_NOT_AUTHENTICATED: i64 = -32012;
+}
+
+/// Distingue campo ausente (`None`) de campo explicitamente `null` (`Some(None)`) no JSON.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,10 +85,12 @@ pub struct SessionCreateParams {
     pub cli: String,
     pub cwd: String,
     #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
-    /// `"ask"` (padrao) ou `"allow_all"`.
+    /// `"ask"` ou `"allow_all"` (padrao: `"allow_all"`).
     #[serde(default)]
     pub permission_mode: Option<String>,
 }
@@ -85,9 +108,25 @@ pub struct SessionCreated {
     pub session_ref: String,
     pub cli: String,
     pub cwd: String,
+    pub workspace_id: String,
 }
 
-/// `active` e a unica da v1; `inactive` (restaurada do banco) esta reservada.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionResumed {
+    pub session_id: String,
+    pub session_ref: String,
+    pub cli: String,
+    pub cwd: String,
+    pub workspace_id: String,
+    pub previous_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionListParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
@@ -105,12 +144,19 @@ pub struct PendingPermission {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub session_id: String,
+    pub workspace_id: String,
     pub cli: String,
     pub cwd: String,
     pub session_ref: String,
     pub state: SessionState,
-    /// Ultimo `status` emitido pela sessao.
-    pub status: State,
+    /// Ultimo `status` emitido pela sessao (`null` em sessao `inactive`).
+    pub status: Option<State>,
+    pub position: u32,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: String,
+    pub previous_session_id: Option<String>,
     pub last_seq: u64,
     pub turn_active: bool,
     pub pending_permission: Option<PendingPermission>,
@@ -125,6 +171,26 @@ pub struct SessionListResult {
 pub struct SessionPromptParams {
     pub session_id: String,
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSetModelParams {
+    pub session_id: String,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSetPermissionModeParams {
+    pub session_id: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionRenameParams {
+    pub session_id: String,
+    pub title: String,
 }
 
 /// Parametros de `session.interrupt`, `session.close` e `events.unsubscribe`.
@@ -143,7 +209,7 @@ pub struct PermissionRespondParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubscribeParams {
     pub session_id: String,
-    /// Recebe os eventos com `seq > from`. Padrao 0 (tudo o que o daemon guarda).
+    /// Recebe os eventos persistidos com `seq > from`. Padrao 0.
     #[serde(default)]
     pub from: u64,
 }
@@ -160,6 +226,86 @@ pub struct SubscribeResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelsListParams {
+    pub cli: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelsListResult {
+    pub models: Vec<ModelInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceState {
+    Open,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    pub workspace_id: String,
+    pub path: String,
+    pub name: String,
+    pub state: WorkspaceState,
+    pub position: u32,
+    pub active: bool,
+    pub active_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceOpenParams {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceResult {
+    pub workspace: WorkspaceInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct WorkspaceListParams {
+    #[serde(default)]
+    pub include_closed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceListResult {
+    pub workspaces: Vec<WorkspaceInfo>,
+    pub active_workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceUpdateParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub active: Option<bool>,
+    #[serde(default)]
+    pub position: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub active_session_id: Option<Option<String>>,
+    #[serde(default)]
+    pub session_order: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceCloseParams {
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OkResult {
     pub ok: bool,
 }
@@ -170,11 +316,11 @@ impl OkResult {
     }
 }
 
-/// Parametros da notificacao `event`.
+/// Parametros da notificacao `event`. `seq` e `None` (`null`) para eventos volateis (`message_delta`, `raw`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventNotification {
     pub session_id: String,
-    pub seq: u64,
+    pub seq: Option<u64>,
     pub event: Event,
 }
 
@@ -205,25 +351,66 @@ mod tests {
     fn todos_os_tipos_fazem_ida_e_volta() {
         volta(HelloParams { client_name: "x".into(), client_version: "1".into(), protocol_version: 1 });
         volta(HelloResult { protocol_version: 1, daemon_version: "0.1".into(), pid: 7, sessions: 2 });
-        volta(SessionCreateParams { cli: "opencode".into(), cwd: "C:\\p".into(), model: None, effort: None, permission_mode: None });
+        volta(SessionCreateParams { cli: "opencode".into(), cwd: "C:\\p".into(), workspace_id: Some("w1".into()), model: None, effort: None, permission_mode: Some("allow_all".into()) });
         volta(SessionResumeParams { cli: "opencode".into(), cwd: "/p".into(), session_ref: "ses".into() });
-        volta(SessionCreated { session_id: "s1".into(), session_ref: "ses".into(), cli: "gemini".into(), cwd: "/p".into() });
+        volta(SessionCreated { session_id: "s1".into(), session_ref: "ses".into(), cli: "antigravity".into(), cwd: "/p".into(), workspace_id: "w1".into() });
+        volta(SessionResumed { session_id: "s2".into(), session_ref: "ses2".into(), cli: "antigravity".into(), cwd: "/p".into(), workspace_id: "w1".into(), previous_session_id: Some("s1".into()) });
+        volta(SessionListParams { workspace_id: Some("w1".into()) });
         volta(SessionListResult {
             sessions: vec![SessionInfo {
                 session_id: "s1".into(),
+                workspace_id: "w1".into(),
                 cli: "opencode".into(),
                 cwd: "/p".into(),
                 session_ref: "ses".into(),
                 state: SessionState::Active,
-                status: State::WaitingPermission,
+                status: Some(State::WaitingPermission),
+                position: 0,
+                title: Some("Corrigir login".into()),
+                model: Some("claude-sonnet-5-5".into()),
+                effort: Some("high".into()),
+                permission_mode: "allow_all".into(),
+                previous_session_id: None,
                 last_seq: 9,
                 turn_active: true,
                 pending_permission: Some(PendingPermission { id: "0".into(), tool: "edit".into(), detail: "a.txt".into() }),
             }],
         });
+        volta(SessionSetModelParams { session_id: "s1".into(), model: "m1".into(), effort: Some("low".into()) });
+        volta(SessionSetPermissionModeParams { session_id: "s1".into(), mode: "ask".into() });
+        volta(SessionRenameParams { session_id: "s1".into(), title: "Novo".into() });
         volta(PermissionRespondParams { session_id: "s1".into(), id: "0".into(), decision: Decision::ApproveForSession });
         volta(SubscribeResult { replaying: 3, first_seq: 1, last_seq: 3, truncated: false });
-        volta(EventNotification { session_id: "s1".into(), seq: 2, event: Event::TurnFinished { ok: true, error: None } });
+        volta(ModelsListParams { cli: "antigravity".into(), cwd: None, refresh: true });
+        volta(ModelsListResult {
+            models: vec![ModelInfo { id: "gemini-4-neon".into(), name: "Gemini 4 Neon".into(), default: true, efforts: vec!["low".into(), "high".into()] }],
+        });
+        volta(WorkspaceOpenParams { path: "C:\\p".into() });
+        volta(WorkspaceListParams { include_closed: false });
+        volta(WorkspaceListResult {
+            workspaces: vec![WorkspaceInfo {
+                workspace_id: "w1".into(),
+                path: "C:\\p".into(),
+                name: "p".into(),
+                state: WorkspaceState::Open,
+                position: 0,
+                active: true,
+                active_session_id: Some("s1".into()),
+            }],
+            active_workspace_id: Some("w1".into()),
+        });
+        volta(EventNotification { session_id: "s1".into(), seq: Some(2), event: Event::TurnFinished { ok: true, error: None } });
+        volta(EventNotification { session_id: "s1".into(), seq: None, event: Event::MessageDelta { id: "a1".into(), role: crate::Role::Assistant, text: "oi".into() } });
+    }
+
+    #[test]
+    fn workspace_update_distingue_ausente_de_nulo() {
+        let omitido: WorkspaceUpdateParams = serde_json::from_value(json!({ "workspace_id": "w1", "active": true })).unwrap();
+        assert_eq!(omitido.active_session_id, None);
+        let nulo: WorkspaceUpdateParams = serde_json::from_value(json!({ "workspace_id": "w1", "active_session_id": null })).unwrap();
+        assert_eq!(nulo.active_session_id, Some(None));
+        let valor: WorkspaceUpdateParams = serde_json::from_value(json!({ "workspace_id": "w1", "active_session_id": "s2" })).unwrap();
+        assert_eq!(valor.active_session_id, Some(Some("s2".into())));
     }
 
     /// Formato no fio (conferido contra o exemplo de specs/api/ipc-methods.md).
@@ -234,10 +421,15 @@ mod tests {
             json!({ "session_id": "s1", "id": "0", "decision": "approve_session" })
         );
         assert_eq!(
-            serde_json::to_value(EventNotification { session_id: "s1".into(), seq: 2, event: Event::Status { state: State::Working, detail: None } }).unwrap(),
+            serde_json::to_value(EventNotification { session_id: "s1".into(), seq: Some(2), event: Event::Status { state: State::Working, detail: None } }).unwrap(),
             json!({ "session_id": "s1", "seq": 2, "event": { "type": "status", "state": "working", "detail": null } })
         );
+        assert_eq!(
+            serde_json::to_value(EventNotification { session_id: "s1".into(), seq: None, event: Event::Raw { cli: "x".into(), payload: json!({}) } }).unwrap(),
+            json!({ "session_id": "s1", "seq": null, "event": { "type": "raw", "cli": "x", "payload": {} } })
+        );
         assert_eq!(serde_json::to_value(SessionState::Active).unwrap(), json!("active"));
+        assert_eq!(serde_json::to_value(WorkspaceState::Open).unwrap(), json!("open"));
         assert_eq!(serde_json::to_value(OkResult::yes()).unwrap(), json!({ "ok": true }));
     }
 
@@ -257,7 +449,24 @@ mod tests {
     #[test]
     fn codigos_de_erro_sao_unicos() {
         use error_code::*;
-        let todos = [PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, SESSION_NOT_FOUND, CLI_UNSUPPORTED, ADAPTER_FAILED, PERMISSION_NOT_FOUND, TURN_IN_PROGRESS, DECISION_NOT_SUPPORTED, ALREADY_SUBSCRIBED, PROTOCOL_MISMATCH];
+        let todos = [
+            PARSE_ERROR,
+            INVALID_REQUEST,
+            METHOD_NOT_FOUND,
+            INVALID_PARAMS,
+            SESSION_NOT_FOUND,
+            CLI_UNSUPPORTED,
+            ADAPTER_FAILED,
+            PERMISSION_NOT_FOUND,
+            TURN_IN_PROGRESS,
+            DECISION_NOT_SUPPORTED,
+            ALREADY_SUBSCRIBED,
+            CLI_NOT_INSTALLED,
+            WORKSPACE_NOT_FOUND,
+            PROTOCOL_MISMATCH,
+            MODELS_UNAVAILABLE,
+            CLI_NOT_AUTHENTICATED,
+        ];
         let mut ordenados = todos.to_vec();
         ordenados.sort();
         ordenados.dedup();

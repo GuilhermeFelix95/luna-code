@@ -1,6 +1,6 @@
 # Decisões de stack
 
-Status: **validada no Windows**, com pendências do spike (Codex completo e Gemini). Ver `reports/spike.md` e `reports/spike-report.md`. Se um teste pendente falhar, reabrir a decisão D2 (UI) ou D5 (adaptadores).
+Status: **validada no Windows**, com pendências do spike (Codex completo e Antigravity). Ver `reports/spike.md` e `reports/spike-report.md`. Se um teste pendente falhar, reabrir a decisão D2 (UI) ou D5 (adaptadores).
 
 ## Produto
 Luna Code, um ADE (ambiente de desenvolvimento com agentes): app nativo que roda várias CLIs de agentes de código em um só lugar, sem o usuário perder o contexto do projeto. O Luna roda a CLI real, com o motor completo dela, e apenas traduz o que ela emite em uma GUI. Referências de estudo: herdr (daemon, sessões, retomada) e Orca (chat nativo sobre as CLIs).
@@ -18,7 +18,7 @@ A GUI só conhece o **contrato de eventos do Luna**. Cada CLI tem um **adaptador
 | D4 | Executáveis | **Dois** executáveis no mesmo workspace Cargo: `luna` (daemon e `run`, headless) e `luna-app` (UI). Revisado em 01/12/2026; antes era um binário único. Ver `architecture.md` | O GPUI custou 8 min e 4,9 GB de build no spike; o daemon não deve carregar a UI. O daemon é auto-iniciado |
 | D5 | Ligação com as CLIs | Contrato próprio de eventos + um adaptador por CLI sobre o canal estruturado dela. ACP é só um dos adaptadores | Modelo do chat nativo do Orca; isola falhas; a GUI não quebra |
 | D6 | Execução | Um processo vivo por sessão, com entrada em fila (como o Orca); reinicia pelo ID se cair | Os protocolos (SDK do Claude, app-server do Codex, ACP) são feitos para isso |
-| D7 | CLIs do MVP | Claude Code, Codex, Gemini CLI, OpenCode | Escolha do usuário; viabilidade por CLI a validar no spike |
+| D7 | CLIs do MVP | Claude Code, Codex, Antigravity (`agy`), OpenCode. Revisado em 01/12/2026: Antigravity substitui o Gemini CLI | Escolha do usuário; viabilidade por CLI a validar no spike |
 | D8 | Storage | SQLite com FTS | Arquivo único, sem serviço externo |
 | D9 | Plataformas | Windows primeiro; arquitetura multiplataforma desde o início | Ambiente atual do usuário |
 | D10 | Licença | Open source, Apache-2.0 | Patentes explícitas; alinhada ao herdr e ao GPUI |
@@ -31,7 +31,7 @@ A GUI só conhece o **contrato de eventos do Luna**. Cada CLI tem um **adaptador
 | Claude Code | Processo `claude -p` em stream-json nos dois sentidos, com `--permission-prompt-tool stdio` (o que o Agent SDK faz por baixo) | **Validado no spike** (Windows): sessão viva, streaming, permissão aprovada/negada pela GUI e retomada por ID, em Rust puro, sem Node. Ver specs/spike-report.md |
 | Codex | `codex app-server` (JSON-RPC por stdio) | Usado pelo Orca; README oficial **não lido** (503). Windows nativo não testado |
 | OpenCode | ACP (`opencode acp`), adaptador genérico | **Validado no spike** (Windows): streaming, permissão aprovada/negada pela GUI e retomada por `session/resume`. A API HTTP não é necessária. Cuidado: doc da V2 x binário V1 e config inválida trava o handshake (ver spike-report.md) |
-| Gemini CLI | ACP (`gemini --acp`) ou `-p --output-format stream-json` | Em headless, o que pediria aprovação é negado; interativo só via ACP. A doc avisa de migração de contas gratuitas para o Antigravity CLI (18/06/2026): confirmar se continua no MVP |
+| Antigravity (substitui o Gemini CLI) | ACP v1 (`agy acp`); login por `agy acp --login`, feito pela própria CLI | **Não validada** (CLI não testada). O Gemini CLI saiu do MVP por decisão do usuário |
 
 Cada adaptador declara suas capacidades (ex.: aprova permissão pela GUI sim/não, retoma sessão sim/não). A GUI se ajusta ao que o adaptador suporta.
 

@@ -1,5 +1,5 @@
-//! `luna-app`: interface gráfica (GPUI) do Luna Code. Cliente do daemon via `luna_ipc::Client`.
-//! Especificação visual: `specs/ui/design.md` e `specs/ui/tokens.md`.
+//! `luna-app`: interface grafica (GPUI) do Luna Code. Cliente do daemon via `luna_ipc::Client`.
+//! Especificacao visual: `specs/ui/design.md` e `specs/ui/tokens.md`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -11,17 +11,20 @@ mod state;
 mod text_input;
 mod tokens;
 
-use bridge::{spawn_bridge, BridgeCmd, BridgeMsg};
+use bridge::{spawn_bridge, BridgeCmd, BridgeMsg, CLIS};
 use gpui::{
     actions, div, list, prelude::*, px, rgb, rgba, size, App, Application, AsyncApp, Bounds, Context, Entity, FocusHandle,
     Focusable, KeyBinding, ListAlignment, ListState, PathPromptOptions, SharedString, TitlebarOptions, WeakEntity, Window,
     WindowBounds, WindowOptions,
 };
-use icons::{cli_brand_color, cli_display_name, cli_icon_path, icon, LunaAssets};
-use luna_protocol::Decision;
-use models::fallback_models;
-use prefs::{Lang, UserPrefs, EFFORTS};
-use state::{AppState, ChatItem, ItemKind};
+use icons::{cli_badge, cli_brand_color, cli_display_name, icon, LunaAssets};
+use luna_protocol::{
+    api::{ModelInfo, SessionState},
+    Decision,
+};
+use models::{CliErrorInfo, ModelsState};
+use prefs::{Lang, UserPrefs};
+use state::{AppState, ChatItem, ItemKind, SessionView};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use text_input::{SubmitEvent, TextInput};
 use tokens::{Palette, ThemeMode};
@@ -29,13 +32,14 @@ use tokio::sync::mpsc::UnboundedSender;
 
 actions!(luna_app, [OpenSearch, CloseModal, ToggleSidebar]);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Modal {
     None,
     NewSession,
     Search,
     Settings,
     Rename,
+    ConfirmCloseWorkspace(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,27 +51,25 @@ enum SettingsSection {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Popover {
     None,
-    AddAgent,
     Model,
     Effort,
 }
 
-const CLIS: [&str; 4] = ["claude", "codex", "opencode", "gemini"];
-
 struct LunaApp {
     state: Rc<RefCell<AppState>>,
     prefs: UserPrefs,
-    models: HashMap<String, Vec<String>>,
+    models: HashMap<String, ModelsState>,
     list_state: ListState,
     composer: Entity<TextInput>,
     search_input: Entity<TextInput>,
     rename_input: Entity<TextInput>,
     rename_target: Option<String>,
-    picked_cwd: String,
     modal: Modal,
     settings_section: SettingsSection,
     popover: Popover,
     new_cli: &'static str,
+    new_session_error: Option<CliErrorInfo>,
+    creating_session: bool,
     cmd: UnboundedSender<BridgeCmd>,
     focus: FocusHandle,
 }
@@ -77,15 +79,11 @@ impl LunaApp {
         let prefs = UserPrefs::load();
         let state = Rc::new(RefCell::new(AppState::default()));
         let list_state = ListState::new(0, ListAlignment::Bottom, px(400.));
-        let picked_cwd = prefs
-            .last_cwd
-            .clone()
-            .filter(|p| std::path::Path::new(p).is_dir())
-            .unwrap_or_else(|| {
-                std::env::current_dir()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| ".".into())
-            });
+
+        let mut models = HashMap::new();
+        for cli in CLIS {
+            models.insert(cli.to_string(), ModelsState::Loading);
+        }
 
         let text_col = if prefs.theme == ThemeMode::Light { 0x0F172A } else { 0xEEF3F8 };
         let composer = cx.new(|cx| {
@@ -126,17 +124,18 @@ impl LunaApp {
         Self {
             state,
             prefs,
-            models: HashMap::new(),
+            models,
             list_state,
             composer,
             search_input,
             rename_input,
             rename_target: None,
-            picked_cwd,
             modal: Modal::None,
             settings_section: SettingsSection::Themes,
             popover: Popover::None,
             new_cli: "claude",
+            new_session_error: None,
+            creating_session: false,
             cmd,
             focus: cx.focus_handle(),
         }
@@ -160,12 +159,8 @@ impl LunaApp {
         self.rename_input.update(cx, |t, cx| t.set_text_color(col, cx));
     }
 
-    fn models_for(&self, cli: &str) -> Vec<String> {
-        self.models
-            .get(cli)
-            .cloned()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| fallback_models(cli))
+    fn models_state(&self, cli: &str) -> &ModelsState {
+        self.models.get(cli).unwrap_or(&ModelsState::Loading)
     }
 
     fn send_prompt(&mut self, raw: String, cx: &mut Context<Self>) {
@@ -176,6 +171,9 @@ impl LunaApp {
         let sid = {
             let mut st = self.state.borrow_mut();
             let Some(s) = st.selected_mut() else { return };
+            if s.is_inactive() || s.resuming {
+                return;
+            }
             s.push_user(text.clone());
             s.info.session_id.clone()
         };
@@ -184,47 +182,20 @@ impl LunaApp {
         cx.notify();
     }
 
-    fn active_cwd(&self) -> String {
-        self.state
-            .borrow()
-            .selected()
-            .map(|s| s.info.cwd.clone())
-            .unwrap_or_else(|| self.picked_cwd.clone())
-    }
-
-    fn create_session_with_prefs(&mut self, cli: &str, cwd: String) {
-        self.picked_cwd = cwd.clone();
-        self.prefs.last_cwd = Some(cwd.clone());
-        self.prefs.save();
-        let avail = self.models_for(cli);
-        let model = Some(self.prefs.model_for(cli, &avail));
-        let effort = Some(self.prefs.effort.clone());
-        let allow_all = self.prefs.allow_all;
-        let _ = self.cmd.send(BridgeCmd::CreateSession {
-            cli: cli.to_string(),
-            cwd,
-            model,
-            effort,
-            allow_all,
-        });
-    }
-
-    fn pick_folder(&mut self, cx: &mut Context<Self>) {
+    fn open_folder_picker(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(self.tr("Escolher pasta do workspace", "Choose workspace folder").into()),
+            prompt: Some(self.tr("Abrir pasta", "Open folder").into()),
         });
         cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(dir) = paths.into_iter().next()
             {
                 let _ = this.update(cx, |app, cx| {
-                    let s = dir.display().to_string();
-                    app.picked_cwd = s.clone();
-                    app.prefs.last_cwd = Some(s);
-                    app.prefs.save();
+                    let path = dir.display().to_string();
+                    let _ = app.cmd.send(BridgeCmd::OpenWorkspace { path });
                     cx.notify();
                 });
             }
@@ -232,12 +203,75 @@ impl LunaApp {
         .detach();
     }
 
+    fn resume_workspace_sessions(&mut self, workspace_id: &str) {
+        let to_resume: Vec<(String, String, String, String)> = {
+            let mut st = self.state.borrow_mut();
+            let Some(ws) = st.workspaces.iter().find(|w| w.info.workspace_id == workspace_id) else {
+                return;
+            };
+            let sids = ws.session_ids.clone();
+            let mut out = Vec::new();
+            for sid in sids {
+                if let Some(s) = st.sessions.get_mut(&sid)
+                    && s.info.state == SessionState::Inactive
+                    && !s.resuming
+                {
+                    s.resuming = true;
+                    s.resume_error = None;
+                    out.push((
+                        s.info.session_id.clone(),
+                        s.info.cli.clone(),
+                        s.info.cwd.clone(),
+                        s.info.session_ref.clone(),
+                    ));
+                }
+            }
+            out
+        };
+        for (session_id, cli, cwd, session_ref) in to_resume {
+            let _ = self.cmd.send(BridgeCmd::ResumeSession { session_id, cli, cwd, session_ref });
+        }
+    }
+
+    fn select_workspace(&mut self, workspace_id: String, cx: &mut Context<Self>) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.active_workspace_id = Some(workspace_id.clone());
+        }
+        let _ = self.cmd.send(BridgeCmd::SelectWorkspace { workspace_id: workspace_id.clone() });
+        self.resume_workspace_sessions(&workspace_id);
+        self.sync_list_len(true);
+        cx.notify();
+    }
+
+    fn request_close_workspace(&mut self, workspace_id: String, cx: &mut Context<Self>) {
+        let needs_confirm = self.state.borrow().workspace_has_pending_work(&workspace_id);
+        if needs_confirm {
+            self.modal = Modal::ConfirmCloseWorkspace(workspace_id);
+            cx.notify();
+        } else {
+            self.confirm_close_workspace(workspace_id, cx);
+        }
+    }
+
+    fn confirm_close_workspace(&mut self, workspace_id: String, cx: &mut Context<Self>) {
+        self.state.borrow_mut().remove_workspace(&workspace_id);
+        let _ = self.cmd.send(BridgeCmd::CloseWorkspace { workspace_id });
+        let next_active = self.state.borrow().active_workspace_id.clone();
+        if let Some(new_active) = next_active {
+            let _ = self.cmd.send(BridgeCmd::SelectWorkspace { workspace_id: new_active.clone() });
+            self.resume_workspace_sessions(&new_active);
+        }
+        self.modal = Modal::None;
+        self.sync_list_len(false);
+        cx.notify();
+    }
+
     fn commit_rename(&mut self, raw: String, cx: &mut Context<Self>) {
         if let Some(sid) = self.rename_target.take()
-            && let Some(sref) = self.state.borrow_mut().rename_session(&sid, raw.clone())
+            && let Some(trimmed) = self.state.borrow_mut().rename_session(&sid, raw)
         {
-            self.prefs.session_titles.insert(sref, raw.trim().to_string());
-            self.prefs.save();
+            let _ = self.cmd.send(BridgeCmd::RenameSession { session_id: sid, title: trimmed });
         }
         self.modal = Modal::None;
         cx.notify();
@@ -252,33 +286,116 @@ impl LunaApp {
     }
 
     fn on_bridge(&mut self, msg: BridgeMsg, cx: &mut Context<Self>) {
-        let mut st = self.state.borrow_mut();
         match msg {
-            BridgeMsg::Connected { daemon_version, sessions } => {
-                st.daemon_version = Some(daemon_version);
-                st.banner_error = None;
-                for s in sessions {
-                    let saved = self.prefs.session_titles.get(&s.session_ref).cloned();
-                    st.upsert_session(s, saved);
+            BridgeMsg::Connected {
+                daemon_version,
+                workspaces,
+                active_workspace_id,
+                sessions,
+            } => {
+                let active_wid = {
+                    let mut st = self.state.borrow_mut();
+                    st.daemon_version = Some(daemon_version);
+                    st.banner_error = None;
+                    st.sync_snapshot(workspaces, active_workspace_id, sessions);
+                    st.active_workspace_id.clone()
+                };
+                if let Some(wid) = active_wid {
+                    self.resume_workspace_sessions(&wid);
                 }
-            }
-            BridgeMsg::ModelsLoaded(map) => {
-                self.models = map;
+                self.sync_list_len(true);
                 cx.notify();
-                return;
+            }
+            BridgeMsg::ModelsLoaded { cli, result } => {
+                let next = match result {
+                    Ok(list) => ModelsState::Ready(list),
+                    Err(e) => ModelsState::Error(e),
+                };
+                self.models.insert(cli, next);
+                cx.notify();
+            }
+            BridgeMsg::WorkspaceOpened { workspace } => {
+                let wid = workspace.workspace_id.clone();
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.upsert_workspace(workspace);
+                    st.active_workspace_id = Some(wid.clone());
+                }
+                self.resume_workspace_sessions(&wid);
+                self.sync_list_len(true);
+                cx.notify();
+            }
+            BridgeMsg::WorkspaceClosed { workspace_id } => {
+                self.state.borrow_mut().remove_workspace(&workspace_id);
+                self.sync_list_len(false);
+                cx.notify();
             }
             BridgeMsg::SessionCreated { session } => {
+                self.creating_session = false;
+                self.new_session_error = None;
+                self.modal = Modal::None;
                 let sid = session.session_id.clone();
-                let saved = self.prefs.session_titles.get(&session.session_ref).cloned();
-                st.upsert_session(session, saved);
-                if let Some(sv) = st.sessions.get_mut(&sid) {
-                    sv.allow_all = self.prefs.allow_all;
+                let wid = session.workspace_id.clone();
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.upsert_session(session);
+                    if let Some(ws) = st.workspaces.iter_mut().find(|w| w.info.workspace_id == wid) {
+                        ws.info.active_session_id = Some(sid.clone());
+                    }
+                    st.active_workspace_id = Some(wid.clone());
+                    st.banner_error = None;
                 }
-                st.selected_session = Some(sid);
-                st.banner_error = None;
+                let _ = self.cmd.send(BridgeCmd::SelectSessionTab { workspace_id: wid, session_id: sid });
+                self.sync_list_len(true);
+                cx.notify();
+            }
+            BridgeMsg::CreateSessionFailed { error } => {
+                self.creating_session = false;
+                self.new_session_error = Some(error);
+                cx.notify();
+            }
+            BridgeMsg::SessionResumedNative { session } => {
+                let sid = session.session_id.clone();
+                let is_selected = {
+                    let mut st = self.state.borrow_mut();
+                    let sel = st.selected_session_id() == Some(sid.as_str());
+                    if let Some(sv) = st.sessions.get_mut(&sid) {
+                        sv.info = session;
+                        sv.resuming = false;
+                        sv.resume_error = None;
+                    } else {
+                        st.upsert_session(session);
+                    }
+                    sel
+                };
+                if is_selected {
+                    self.sync_list_len(true);
+                }
+                cx.notify();
+            }
+            BridgeMsg::SessionResumedPlanB { old_session_id, new_session } => {
+                let new_sid = new_session.session_id.clone();
+                let is_selected = {
+                    let mut st = self.state.borrow_mut();
+                    st.replace_with_plan_b(&old_session_id, new_session);
+                    st.selected_session_id() == Some(new_sid.as_str())
+                };
+                if is_selected {
+                    self.sync_list_len(true);
+                }
+                cx.notify();
+            }
+            BridgeMsg::ResumeFailed { session_id, error } => {
+                if let Some(sv) = self.state.borrow_mut().sessions.get_mut(&session_id) {
+                    sv.resuming = false;
+                    sv.info.state = SessionState::Inactive;
+                    sv.resume_error = Some(error);
+                }
+                cx.notify();
             }
             BridgeMsg::DaemonEvent { session_id, seq, event } => {
-                let is_selected = st.selected_session.as_deref() == Some(session_id.as_str());
+                let mut st = self.state.borrow_mut();
+                let is_selected = st.selected_session_id() == Some(session_id.as_str());
                 if let Some(s) = st.sessions.get_mut(&session_id) {
                     let prev_len = s.items.len();
                     s.apply_event(seq, event);
@@ -292,30 +409,42 @@ impl LunaApp {
                         cx.notify();
                         return;
                     }
+                } else if let Some(owner_sid) = st.previous_owner.get(&session_id).cloned()
+                    && let Some(owner) = st.sessions.get_mut(&owner_sid)
+                {
+                    owner.apply_previous_event(seq, event);
+                    cx.notify();
+                    return;
                 }
+                drop(st);
+                cx.notify();
             }
             BridgeMsg::SessionClosed { session_id } => {
-                st.remove_session(&session_id);
-                drop(st);
+                self.state.borrow_mut().remove_session(&session_id);
                 self.sync_list_len(false);
                 cx.notify();
-                return;
             }
             BridgeMsg::EventsLagged => {}
             BridgeMsg::Error(err) => {
-                st.banner_error = Some(err);
+                self.state.borrow_mut().banner_error = Some(err);
+                cx.notify();
             }
         }
-        drop(st);
-        self.sync_list_len(true);
-        cx.notify();
     }
 
-    fn open_new_session(&mut self, preset_cwd: Option<String>, cx: &mut Context<Self>) {
-        if let Some(cwd) = preset_cwd {
-            self.picked_cwd = cwd;
+    fn open_new_session(&mut self, cx: &mut Context<Self>) {
+        if self.state.borrow().active_workspace().is_none() {
+            return;
         }
         self.popover = Popover::None;
+        self.new_session_error = None;
+        self.creating_session = false;
+        // Seleciona a primeira CLI instalada caso a atual nao esteja instalada
+        if self.models_state(self.new_cli).is_not_installed() {
+            if let Some(first_ok) = CLIS.iter().copied().find(|c| !self.models_state(c).is_not_installed()) {
+                self.new_cli = first_ok;
+            }
+        }
         self.modal = Modal::NewSession;
         cx.notify();
     }
@@ -443,6 +572,50 @@ fn render_chat_item(
     div().w_full().py_1p5().child(row).into_any_element()
 }
 
+fn render_readonly_item(item: &ChatItem, p: Palette) -> gpui::Div {
+    let row = match &item.kind {
+        ItemKind::User => div().flex().justify_end().child(
+            div()
+                .max_w(px(560.))
+                .px_3()
+                .py_2()
+                .rounded(px(10.))
+                .bg(p.bg_surface_elevated)
+                .text_color(p.text_muted)
+                .text_xs()
+                .child(item.text.clone()),
+        ),
+        ItemKind::Assistant => div().text_color(p.text_muted).text_xs().child(item.text.clone()),
+        ItemKind::System => div()
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(6.))
+            .bg(p.bg_surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .text_color(p.text_subtle)
+            .text_xs()
+            .child(item.text.clone()),
+        ItemKind::Reasoning => div()
+            .px_2p5()
+            .py_1()
+            .rounded(px(6.))
+            .bg(p.bg_surface)
+            .text_xs()
+            .text_color(p.text_subtle)
+            .child(format!("Raciocinio: {}", item.text)),
+        ItemKind::Tool { name, status } => div()
+            .px_2p5()
+            .py_1()
+            .rounded(px(6.))
+            .bg(p.bg_surface)
+            .text_xs()
+            .text_color(p.text_subtle)
+            .child(format!("{name} · {status}")),
+    };
+    div().w_full().py_1().child(row)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_compact_row(
     idx: usize,
@@ -548,8 +721,8 @@ impl Render for LunaApp {
 impl LunaApp {
     fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
         let st = self.state.borrow();
-        let selected_id = st.selected_session.clone();
-        let active_cwd = self.active_cwd();
+        let active_wid = st.active_workspace_id.clone();
+        let active_cwd = st.active_workspace().map(|w| w.info.path.clone()).unwrap_or_default();
         let daemon_text = match &st.daemon_version {
             Some(v) => format!("daemon · v{v}"),
             None => self.tr("conectando...", "connecting...").into(),
@@ -557,7 +730,48 @@ impl LunaApp {
         let daemon_dot = if st.daemon_version.is_some() { p.status_idle } else { p.status_working };
 
         if self.prefs.sidebar_rail {
-            let active_dot = st.selected().map(|s| p.status_color(s.info.status)).unwrap_or(p.text_subtle);
+            let mut rail_spaces = div().flex().flex_col().items_center().gap_1p5().mt_2();
+            for (wi, ws) in st.workspaces.iter().enumerate() {
+                let wid = ws.info.workspace_id.clone();
+                let is_active = active_wid.as_deref() == Some(wid.as_str());
+                let initial: String = ws.info.name.chars().take(1).collect::<String>().to_uppercase();
+                let urgent = st.workspace_urgent_state(&wid);
+                rail_spaces = rail_spaces.child(
+                    div()
+                        .id(("rail-space", wi))
+                        .relative()
+                        .size(px(28.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .border_1()
+                        .when(is_active, |d| d.bg(p.bg_surface_elevated).border_color(p.border_hover).text_color(p.text_primary))
+                        .when(!is_active, |d| {
+                            d.border_color(p.border_subtle)
+                                .text_color(p.text_muted)
+                                .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_workspace(wid.clone(), cx);
+                        }))
+                        .text_xs()
+                        .child(initial)
+                        .when_some(urgent, |d, u| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(2.))
+                                    .right(px(2.))
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(p.status_color(u)),
+                            )
+                        }),
+                );
+            }
+
             return div()
                 .flex()
                 .flex_col()
@@ -595,7 +809,7 @@ impl LunaApp {
                         )
                         .child(
                             div()
-                                .id("rail-new")
+                                .id("rail-open-folder")
                                 .size(px(28.))
                                 .rounded(px(6.))
                                 .flex()
@@ -604,7 +818,7 @@ impl LunaApp {
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(p.bg_surface))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_new_session(None, cx);
+                                    this.open_folder_picker(cx);
                                 }))
                                 .child(icon("icons/plus.svg", px(15.), p.text_muted)),
                         )
@@ -623,7 +837,7 @@ impl LunaApp {
                                 }))
                                 .child(icon("icons/search.svg", px(14.), p.text_muted)),
                         )
-                        .child(div().mt_2().size(px(8.)).rounded_full().bg(active_dot)),
+                        .child(rail_spaces),
                 )
                 .child(
                     div()
@@ -655,15 +869,19 @@ impl LunaApp {
                 );
         }
 
-        // Spaces (estilo Herdr)
-        let mut spaces_box = div().flex().flex_col().gap_0p5().px_2().pb_2();
+        // Spaces (P1: somente workspaces abertos, com ponto de estado urgente e Fechar no hover)
+        let mut spaces_box = div().flex().flex_col().gap_0p5().flex_1().overflow_y_hidden().px_2().pb_2();
         for (wi, ws) in st.workspaces.iter().enumerate() {
-            let is_active = ws.cwd == active_cwd;
-            let initial: String = ws.name.chars().take(1).collect::<String>().to_uppercase();
-            let first_sid = ws.session_ids.first().cloned();
+            let wid = ws.info.workspace_id.clone();
+            let wid_close = wid.clone();
+            let is_active = active_wid.as_deref() == Some(wid.as_str());
+            let initial: String = ws.info.name.chars().take(1).collect::<String>().to_uppercase();
+            let urgent = st.workspace_urgent_state(&wid);
+
             spaces_box = spaces_box.child(
                 div()
                     .id(("space-row", wi))
+                    .group("space_row")
                     .flex()
                     .items_center()
                     .gap_2()
@@ -674,11 +892,7 @@ impl LunaApp {
                     .when(is_active, |d| d.bg(p.bg_surface_elevated).text_color(p.text_primary))
                     .when(!is_active, |d| d.text_color(p.text_muted).hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(sid) = first_sid.clone() {
-                            this.state.borrow_mut().selected_session = Some(sid);
-                            this.sync_list_len(true);
-                            cx.notify();
-                        }
+                        this.select_workspace(wid.clone(), cx);
                     }))
                     .child(
                         div()
@@ -695,101 +909,39 @@ impl LunaApp {
                             .text_color(p.text_primary)
                             .child(initial),
                     )
-                    .child(div().flex_1().min_w_0().truncate().text_xs().child(ws.name.clone())),
+                    .child(div().flex_1().min_w_0().truncate().text_xs().child(ws.info.name.clone()))
+                    .child(
+                        div()
+                            .id(("space-close", wi))
+                            .flex_none()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .text_size(px(10.))
+                            .text_color(p.text_subtle)
+                            .opacity(0.)
+                            .group_hover("space_row", |s| s.opacity(1.))
+                            .hover(move |s| s.bg(p.bg_base).text_color(p.status_error))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.request_close_workspace(wid_close.clone(), cx);
+                            }))
+                            .child(self.tr("Fechar", "Close")),
+                    )
+                    .when_some(urgent, |d, u| {
+                        d.child(div().flex_none().size(px(7.)).rounded_full().bg(p.status_color(u)))
+                    }),
             );
         }
+
         if st.workspaces.is_empty() {
             spaces_box = spaces_box.child(
                 div()
                     .px_2()
-                    .py_1()
+                    .py_2()
                     .text_xs()
                     .text_color(p.text_subtle)
                     .child(self.tr("Clique + para abrir uma pasta", "Click + to open a folder")),
-            );
-        }
-
-        // Agents (sessoes, estilo Herdr com renomear/excluir no hover)
-        let mut agents_box = div().flex().flex_col().gap_0p5().flex_1().overflow_y_hidden().px_2().pb_2();
-        for sid in &st.order {
-            let Some(s) = st.sessions.get(sid) else { continue };
-            let is_sel = selected_id.as_deref() == Some(sid.as_str());
-            let sid_click = sid.clone();
-            let sid_ren = sid.clone();
-            let sid_del = sid.clone();
-            let title_ren = s.title.clone();
-            let label = format!("{} · {}", s.space_name(), s.title);
-            let cli_color = cli_brand_color(&s.info.cli, p.text_primary);
-
-            agents_box = agents_box.child(
-                div()
-                    .id(SharedString::from(format!("agent-{sid}")))
-                    .group("agent_row")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .when(is_sel, |d| d.bg(p.bg_surface_elevated).text_color(p.text_primary))
-                    .when(!is_sel, |d| d.text_color(p.text_muted).hover(move |st| st.bg(p.bg_surface).text_color(p.text_primary)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.borrow_mut().selected_session = Some(sid_click.clone());
-                        this.sync_list_len(true);
-                        cx.notify();
-                    }))
-                    .child(div().flex_none().child(icon(cli_icon_path(&s.info.cli), px(13.), cli_color)))
-                    .child(div().flex_1().min_w_0().truncate().text_xs().child(label))
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(div().size(px(6.)).rounded_full().bg(p.status_color(s.info.status)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_0p5()
-                                    .invisible()
-                                    .group_hover("agent_row", |st| st.visible())
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("ren-{sid}")))
-                                            .size(px(18.))
-                                            .rounded(px(4.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .hover(move |st| st.bg(p.bg_surface_elevated))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.open_rename(sid_ren.clone(), title_ren.clone(), window, cx);
-                                            }))
-                                            .child(icon("icons/edit.svg", px(11.), p.text_muted)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("del-{sid}")))
-                                            .size(px(18.))
-                                            .rounded(px(4.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .hover(move |st| st.bg(p.bg_surface_elevated))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                let _ = this.cmd.send(BridgeCmd::CloseSession { session_id: sid_del.clone() });
-                                                this.state.borrow_mut().remove_session(&sid_del);
-                                                this.sync_list_len(false);
-                                                cx.notify();
-                                            }))
-                                            .child(icon("icons/trash.svg", px(11.), p.status_error)),
-                                    ),
-                            ),
-                    ),
             );
         }
 
@@ -814,19 +966,19 @@ impl LunaApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(icon("icons/luna.svg", px(15.), p.text_primary))
+                            .child(icon("icons/luna.svg", px(16.), p.text_primary))
                             .child(div().text_sm().text_color(p.text_primary).child("Luna Code")),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_0p5()
+                            .gap_1()
                             .child(
                                 div()
-                                    .id("top-search")
-                                    .size(px(26.))
-                                    .rounded(px(6.))
+                                    .id("btn-search")
+                                    .size(px(24.))
+                                    .rounded(px(5.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -839,9 +991,9 @@ impl LunaApp {
                             )
                             .child(
                                 div()
-                                    .id("collapse-sidebar")
-                                    .size(px(26.))
-                                    .rounded(px(6.))
+                                    .id("btn-collapse")
+                                    .size(px(24.))
+                                    .rounded(px(5.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -864,12 +1016,10 @@ impl LunaApp {
                     .px_3()
                     .pt_2()
                     .pb_1()
-                    .text_xs()
-                    .text_color(p.text_subtle)
-                    .child("Spaces")
+                    .child(div().text_xs().text_color(p.text_subtle).child("Spaces"))
                     .child(
                         div()
-                            .id("add-space")
+                            .id("btn-open-folder")
                             .size(px(22.))
                             .rounded(px(5.))
                             .flex()
@@ -878,7 +1028,7 @@ impl LunaApp {
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.bg_surface))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_new_session(None, cx);
+                                this.open_folder_picker(cx);
                             }))
                             .child(icon("icons/plus.svg", px(13.), p.text_muted)),
                     ),
@@ -888,30 +1038,18 @@ impl LunaApp {
                 div()
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .border_t_1()
-                    .border_color(p.border_subtle)
-                    .child(div().px_3().pt_2().pb_1().text_xs().text_color(p.text_subtle).child("Agents"))
-                    .child(agents_box),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
                     .gap_1p5()
-                    .px_2()
-                    .py_2()
+                    .p_2p5()
                     .border_t_1()
                     .border_color(p.border_subtle)
                     .child(
                         div()
-                            .id("open-settings")
+                            .id("btn-settings")
                             .flex()
                             .items_center()
                             .gap_2()
                             .px_2()
-                            .py_1()
+                            .py_1p5()
                             .rounded(px(6.))
                             .text_xs()
                             .text_color(p.text_muted)
@@ -927,20 +1065,16 @@ impl LunaApp {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap_0p5()
+                            .items_center()
+                            .gap_1p5()
                             .px_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(div().size(px(6.)).rounded_full().bg(daemon_dot))
-                                    .child(daemon_text),
-                            )
-                            .child(div().w_full().truncate().text_xs().text_color(p.text_subtle).child(active_cwd)),
+                            .text_xs()
+                            .text_color(p.text_subtle)
+                            .child(div().flex_none().size(px(6.)).rounded_full().bg(daemon_dot))
+                            .child(div().flex_none().child(daemon_text))
+                            .when(!active_cwd.is_empty(), |d| {
+                                d.child(div().flex_1().min_w_0().truncate().child(active_cwd))
+                            }),
                     ),
             )
     }
@@ -948,27 +1082,49 @@ impl LunaApp {
     fn render_main(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
         let st = self.state.borrow();
         let banner_error = st.banner_error.clone();
+        let active_ws = st.active_workspace();
+        let active_wid = active_ws.map(|w| w.info.workspace_id.clone());
         let selected = st.selected();
-        let current_cli = selected.map(|s| s.info.cli.clone()).unwrap_or_else(|| self.new_cli.to_string());
-        let avail_models = self.models_for(&current_cli);
-        let current_model = self.prefs.model_for(&current_cli, &avail_models);
-        let current_effort = self.prefs.effort.clone();
-        let allow_all = self.prefs.allow_all;
 
-        // Abas das CLIs no cabeçalho (estilo Herdr: somente cards das CLIs com ícones oficiais + botão '+')
-        let space_sessions = st.sessions_in_active_space();
-        let mut tabs_left = div().flex().items_center().gap_1().flex_1().min_w_0();
+        // P2: Cabecalho com uma aba por sessao do workspace ativo + '+' fixo a direita
+        let space_sessions = st.sessions_in_active_workspace();
+        let mut tabs_left = div().id("tabs-strip").flex().items_center().gap_1().flex_1().min_w_0().overflow_x_hidden();
         for s in space_sessions {
             let is_act = selected.is_some_and(|cur| cur.info.session_id == s.info.session_id);
+            let is_inactive = s.is_inactive();
             let sid_tab = s.info.session_id.clone();
+            let sid_ren = s.info.session_id.clone();
             let sid_close = s.info.session_id.clone();
-            let cli_col = cli_brand_color(&s.info.cli, p.text_primary);
+            let wid_tab = active_wid.clone().unwrap_or_default();
+            let title = s.title_or_default(self.prefs.lang);
+            let title_ren = title.clone();
+
+            let cli_col = if is_inactive {
+                p.text_muted
+            } else {
+                cli_brand_color(&s.info.cli, p.text_primary)
+            };
+            let title_col = if is_inactive {
+                p.text_muted
+            } else if is_act {
+                p.text_primary
+            } else {
+                p.text_muted
+            };
+            let dot_col = if is_inactive {
+                p.text_subtle
+            } else {
+                s.info.status.map(|st| p.status_color(st)).unwrap_or(p.text_subtle)
+            };
+
             tabs_left = tabs_left.child(
                 div()
                     .id(SharedString::from(format!("tab-{}", s.info.session_id)))
+                    .group("tab_row")
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .max_w(px(210.))
                     .px_2p5()
                     .py_1()
                     .rounded(px(7.))
@@ -981,22 +1137,52 @@ impl LunaApp {
                             .hover(move |st| st.bg(p.bg_surface).text_color(p.text_primary))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.borrow_mut().selected_session = Some(sid_tab.clone());
+                        {
+                            let mut st = this.state.borrow_mut();
+                            if let Some(ws) = st.workspaces.iter_mut().find(|w| w.info.workspace_id == wid_tab) {
+                                ws.info.active_session_id = Some(sid_tab.clone());
+                            }
+                        }
+                        let _ = this.cmd.send(BridgeCmd::SelectSessionTab {
+                            workspace_id: wid_tab.clone(),
+                            session_id: sid_tab.clone(),
+                        });
                         this.sync_list_len(true);
                         cx.notify();
                     }))
-                    .child(icon(cli_icon_path(&s.info.cli), px(13.), cli_col))
-                    .child(div().text_xs().child(cli_display_name(&s.info.cli)))
+                    .child(cli_badge(&s.info.cli, px(13.), cli_col, p))
+                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(title_col).child(title))
+                    .child(div().flex_none().size(px(6.)).rounded_full().bg(dot_col))
                     .child(
                         div()
-                            .id(SharedString::from(format!("tab-close-{}", s.info.session_id)))
-                            .ml_1()
+                            .id(SharedString::from(format!("tab-ren-{}", s.info.session_id)))
+                            .flex_none()
                             .size(px(14.))
                             .rounded(px(3.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(move |st| st.bg(p.bg_surface))
+                            .opacity(0.)
+                            .group_hover("tab_row", |st| st.opacity(1.))
+                            .hover(move |st| st.bg(p.bg_base))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_rename(sid_ren.clone(), title_ren.clone(), window, cx);
+                            }))
+                            .child(icon("icons/edit.svg", px(10.), p.text_subtle)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("tab-close-{}", s.info.session_id)))
+                            .flex_none()
+                            .size(px(14.))
+                            .rounded(px(3.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.)
+                            .group_hover("tab_row", |st| st.opacity(1.))
+                            .hover(move |st| st.bg(p.bg_base))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 let _ = this.cmd.send(BridgeCmd::CloseSession { session_id: sid_close.clone() });
@@ -1009,77 +1195,26 @@ impl LunaApp {
             );
         }
 
-        // Botao '+' somente icone no header
-        let mut add_btn_wrap = div().relative().flex_none().child(
-            div()
-                .id("hdr-add-agent")
-                .size(px(28.))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.bg_surface))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.popover = if this.popover == Popover::AddAgent { Popover::None } else { Popover::AddAgent };
-                    cx.notify();
-                }))
-                .child(icon("icons/plus.svg", px(14.), p.text_muted)),
-        );
+        let has_ws = active_ws.is_some();
+        let allow_all = selected.is_some_and(|s| s.is_allow_all());
 
-        if self.popover == Popover::AddAgent {
-            let mut pop = div()
-                .id("pop-add-agent")
-                .absolute()
-                .top(px(34.))
-                .right_0()
-                .w(px(195.))
-                .p_1()
-                .rounded(px(8.))
-                .bg(p.bg_surface_elevated)
-                .border_1()
-                .border_color(p.border_hover)
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .text_color(p.text_subtle)
-                        .child(self.tr("Abrir na pasta atual", "Open in current folder")),
-                );
-            for cli in CLIS {
-                let c_col = cli_brand_color(cli, p.text_primary);
-                pop = pop.child(
-                    div()
-                        .id(SharedString::from(format!("hdr-cli-{cli}")))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(5.))
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            let cwd = this.active_cwd();
-                            this.popover = Popover::None;
-                            this.create_session_with_prefs(cli, cwd);
-                            cx.notify();
-                        }))
-                        .child(icon(cli_icon_path(cli), px(13.), c_col))
-                        .child(cli_display_name(cli)),
-                );
-            }
-            add_btn_wrap = add_btn_wrap.child(pop);
-        }
+        let add_btn = div()
+            .id("hdr-add-session")
+            .flex_none()
+            .size(px(28.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(has_ws, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(p.bg_surface))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_new_session(cx);
+                    }))
+            })
+            .when(!has_ws, |d| d.opacity(0.35))
+            .child(icon("icons/plus.svg", px(14.), p.text_muted));
 
         let header = div()
             .flex()
@@ -1111,398 +1246,14 @@ impl LunaApp {
                                 .child(self.tr("Permitir tudo", "Allow all")),
                         )
                     })
-                    .child(add_btn_wrap),
+                    .child(add_btn),
             );
 
-        let pending_perm = selected.and_then(|s| s.info.pending_permission.clone().map(|pm| (s.info.session_id.clone(), pm)));
-        let turn_active = selected.is_some_and(|s| s.info.turn_active);
-        let active_sid = selected.map(|s| s.info.session_id.clone());
-        let has_messages = selected.is_some_and(|s| !s.items.is_empty());
+        // Conteudo principal (empty state, stream, plano B, inativa, CLI ausente/sem login)
+        let stream = self.render_stream(&st, active_ws, selected, p, cx);
 
-        let state_ref = self.state.clone();
-        let stream = if let Some(s) = selected {
-            if has_messages {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .justify_center()
-                    .px_5()
-                    .py_4()
-                    .child(
-                        div().w_full().max_w(tokens::CHAT_MAX_WIDTH).h_full().child(
-                            list(
-                                self.list_state.clone(),
-                                cx.processor(move |_, idx, _window, cx| {
-                                    let item = state_ref.borrow().selected().and_then(|s| s.items.get(idx).cloned());
-                                    match item {
-                                        Some(it) => render_chat_item(idx, &it, state_ref.clone(), p, cx),
-                                        None => div().into_any_element(),
-                                    }
-                                }),
-                            )
-                            .size_full(),
-                        ),
-                    )
-            } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .size(px(38.))
-                            .rounded(px(10.))
-                            .bg(p.bg_surface)
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("icons/luna.svg", px(18.), p.text_primary)),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(p.text_primary)
-                            .child(format!("{} · {}", cli_display_name(&s.info.cli), s.space_name())),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(self.tr("Envie uma instrucao abaixo para comecar.", "Send an instruction below to start.")),
-                    )
-            }
-        } else {
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .child(icon("icons/luna.svg", px(24.), p.text_muted))
-                .child(
-                    btn_primary("empty-new-sess", self.tr("+ Escolher pasta e iniciar", "+ Choose folder and start"), p).on_click(
-                        cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                            this.open_new_session(None, cx);
-                        }),
-                    ),
-                )
-        };
-
-        let mut dock_inner = div().w_full().max_w(tokens::CHAT_MAX_WIDTH).flex().flex_col().gap_2p5();
-        if let Some((sid, perm)) = pending_perm {
-            let (sid1, sid2, sid3, sid4) = (sid.clone(), sid.clone(), sid.clone(), sid);
-            let (pid1, pid2, pid3, pid4) = (perm.id.clone(), perm.id.clone(), perm.id.clone(), perm.id);
-
-            let card = div()
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .p_3()
-                .rounded(px(9.))
-                .bg(p.bg_surface)
-                .border_1()
-                .border_color(p.perm_border)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .min_w_0()
-                        .child(div().text_xs().text_color(p.text_primary).child(format!("Permissao · {}", perm.tool)))
-                        .child(div().min_w_0().truncate().text_xs().text_color(p.text_muted).child(perm.detail)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap_1p5()
-                        .child(btn_primary("perm-approve", self.tr("Aprovar", "Approve"), p).on_click(cx.listener(move |this, _, _, _| {
-                            let _ = this.cmd.send(BridgeCmd::RespondPermission {
-                                session_id: sid1.clone(),
-                                id: pid1.clone(),
-                                decision: Decision::Approve,
-                            });
-                        })))
-                        .child(btn_ghost("perm-session", self.tr("Na sessao", "For session"), false, p).on_click(cx.listener(move |this, _, _, _| {
-                            let _ = this.cmd.send(BridgeCmd::RespondPermission {
-                                session_id: sid2.clone(),
-                                id: pid2.clone(),
-                                decision: Decision::ApproveForSession,
-                            });
-                        })))
-                        .child(btn_ghost("perm-deny", self.tr("Negar", "Deny"), true, p).on_click(cx.listener(move |this, _, _, _| {
-                            let _ = this.cmd.send(BridgeCmd::RespondPermission {
-                                session_id: sid3.clone(),
-                                id: pid3.clone(),
-                                decision: Decision::Deny,
-                            });
-                        })))
-                        .child(btn_ghost("perm-cancel", self.tr("Cancelar", "Cancel"), false, p).on_click(cx.listener(move |this, _, _, _| {
-                            let _ = this.cmd.send(BridgeCmd::RespondPermission {
-                                session_id: sid4.clone(),
-                                id: pid4.clone(),
-                                decision: Decision::Cancel,
-                            });
-                        }))),
-                );
-            dock_inner = dock_inner.child(card);
-        }
-
-        // Balao de Modelo (scrollavel com todos os modelos descobertos da CLI)
-        let mut model_wrap = div().relative().child(
-            div()
-                .id("btn-model")
-                .px_2()
-                .py_0p5()
-                .rounded(px(6.))
-                .bg(p.bg_base)
-                .border_1()
-                .border_color(if self.popover == Popover::Model { p.border_hover } else { p.border_subtle })
-                .text_xs()
-                .text_color(p.text_muted)
-                .cursor_pointer()
-                .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.popover = if this.popover == Popover::Model { Popover::None } else { Popover::Model };
-                    cx.notify();
-                }))
-                .child(format!("{current_model} ▾")),
-        );
-
-        if self.popover == Popover::Model {
-            let cli_key = current_cli.clone();
-            let mut list_col = div().flex().flex_col().gap_0p5().p_1();
-            for (mi, m) in avail_models.iter().enumerate() {
-                let is_act = *m == current_model;
-                let cli_set = cli_key.clone();
-                let m_val = m.clone();
-                list_col = list_col.child(
-                    div()
-                        .id(("model-opt", mi))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(5.))
-                        .text_xs()
-                        .text_color(if is_act { p.text_primary } else { p.text_muted })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.prefs.set_model_for(&cli_set, m_val.clone());
-                            this.prefs.save();
-                            this.popover = Popover::None;
-                            cx.notify();
-                        }))
-                        .child(div().flex_1().min_w_0().truncate().child(m.clone()))
-                        .child(if is_act { "✓" } else { "" }),
-                );
-            }
-            let pop = div()
-                .id("pop-model")
-                .absolute()
-                .bottom(px(30.))
-                .left_0()
-                .w(px(250.))
-                .rounded(px(8.))
-                .bg(p.bg_surface_elevated)
-                .border_1()
-                .border_color(p.border_hover)
-                .flex()
-                .flex_col()
-                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                .child(
-                    div()
-                        .px_2p5()
-                        .py_1p5()
-                        .border_b_1()
-                        .border_color(p.border_subtle)
-                        .text_xs()
-                        .text_color(p.text_subtle)
-                        .child(format!("Modelos · {}", cli_display_name(&current_cli))),
-                )
-                .child(div().id("pop-model-scroll").max_h(px(210.)).overflow_y_scroll().child(list_col));
-            model_wrap = model_wrap.child(pop);
-        }
-
-        // Balao de Effort
-        let mut effort_wrap = div().relative().child(
-            div()
-                .id("btn-effort")
-                .px_2()
-                .py_0p5()
-                .rounded(px(6.))
-                .bg(p.bg_base)
-                .border_1()
-                .border_color(if self.popover == Popover::Effort { p.border_hover } else { p.border_subtle })
-                .text_xs()
-                .text_color(p.text_muted)
-                .cursor_pointer()
-                .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.popover = if this.popover == Popover::Effort { Popover::None } else { Popover::Effort };
-                    cx.notify();
-                }))
-                .child(format!("Effort: {current_effort} ▾")),
-        );
-
-        if self.popover == Popover::Effort {
-            let mut pop = div()
-                .id("pop-effort")
-                .absolute()
-                .bottom(px(30.))
-                .left_0()
-                .w(px(160.))
-                .p_1()
-                .rounded(px(8.))
-                .bg(p.bg_surface_elevated)
-                .border_1()
-                .border_color(p.border_hover)
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()));
-            for e in EFFORTS {
-                let is_act = e == current_effort;
-                pop = pop.child(
-                    div()
-                        .id(SharedString::from(format!("effort-opt-{e}")))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(5.))
-                        .text_xs()
-                        .text_color(if is_act { p.text_primary } else { p.text_muted })
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.prefs.effort = e.to_string();
-                            this.prefs.save();
-                            this.popover = Popover::None;
-                            cx.notify();
-                        }))
-                        .child(e)
-                        .child(if is_act { "✓" } else { "" }),
-                );
-            }
-            effort_wrap = effort_wrap.child(pop);
-        }
-
-        let perm_toggle = div()
-            .id("btn-perm-mode")
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .px_2p5()
-            .py_0p5()
-            .rounded(px(6.))
-            .border_1()
-            .when(allow_all, |d| d.bg(p.allow_all_bg).border_color(p.perm_border).text_color(p.allow_all_text))
-            .when(!allow_all, |d| d.bg(p.bg_base).border_color(p.border_subtle).text_color(p.text_muted))
-            .text_xs()
-            .cursor_pointer()
-            .hover(move |s| s.border_color(p.border_hover))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.prefs.allow_all = !this.prefs.allow_all;
-                let v = this.prefs.allow_all;
-                this.prefs.save();
-                if let Some(s) = this.state.borrow_mut().selected_mut() {
-                    s.allow_all = v;
-                }
-                cx.notify();
-            }))
-            .child(icon("icons/shield.svg", px(12.), if allow_all { p.allow_all_text } else { p.text_muted }))
-            .child(if allow_all {
-                self.tr("Permitir tudo", "Allow all")
-            } else {
-                self.tr("Pedir aprovacao", "Ask approval")
-            });
-
-        let composer_box = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded(px(10.))
-            .bg(p.bg_surface)
-            .border_1()
-            .border_color(p.border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .child(div().flex_1().min_w_0().child(self.composer.clone()))
-                    .when(turn_active, |d| {
-                        let sid_int = active_sid.clone().unwrap_or_default();
-                        d.child(btn_ghost("btn-interrupt", self.tr("Interromper", "Stop"), true, p).on_click(cx.listener(
-                            move |this, _, _, _| {
-                                let _ = this.cmd.send(BridgeCmd::Interrupt { session_id: sid_int.clone() });
-                            },
-                        )))
-                    })
-                    .child(
-                        div()
-                            .id("btn-send")
-                            .flex_none()
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .bg(p.text_primary)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let text = this.composer.read(cx).text();
-                                this.composer.update(cx, |inp, cx| inp.set_text("", cx));
-                                this.send_prompt(text, cx);
-                            }))
-                            .child(icon("icons/send.svg", px(14.), p.text_primary_fg)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .pt_1p5()
-                    .border_t_1()
-                    .border_color(p.border_subtle)
-                    .child(div().flex().items_center().gap_1p5().child(model_wrap).child(effort_wrap))
-                    .child(perm_toggle),
-            );
-
-        dock_inner = dock_inner.child(composer_box);
-
-        let dock = div()
-            .flex()
-            .justify_center()
-            .px_5()
-            .py_3()
-            .border_t_1()
-            .border_color(p.border_subtle)
-            .bg(p.bg_base)
-            .child(dock_inner);
+        // Dock inferior (permissao + composer)
+        let dock = self.render_dock(selected, p, cx);
 
         let mut main = div().flex().flex_col().flex_1().min_w_0().h_full().child(header);
         if let Some(err) = banner_error {
@@ -1521,40 +1272,857 @@ impl LunaApp {
         main.child(stream).child(dock)
     }
 
-    fn render_modal(&self, p: Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        match self.modal {
-            Modal::None => None,
-            Modal::NewSession => {
-                let mut pills = div().flex().gap_1p5();
-                for cli in CLIS {
-                    let active = self.new_cli == cli;
-                    let c_col = cli_brand_color(cli, p.text_primary);
-                    pills = pills.child(
+    fn render_stream(
+        &self,
+        _st: &AppState,
+        active_ws: Option<&state::WorkspaceView>,
+        selected: Option<&SessionView>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let Some(ws) = active_ws else {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(icon("icons/luna.svg", px(28.), p.text_subtle))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.text_muted)
+                        .child(self.tr("Abra uma pasta para começar", "Open a folder to start")),
+                )
+                .child(btn_primary("empty-open-folder", self.tr("Abrir pasta", "Open folder"), p).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.open_folder_picker(cx);
+                    }),
+                ));
+        };
+
+        let Some(s) = selected else {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(icon("icons/luna.svg", px(28.), p.text_subtle))
+                .child(div().text_sm().text_color(p.text_muted).child(ws.info.name.clone()))
+                .child(btn_primary("empty-new-session", self.tr("Nova sessao", "New session"), p).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.open_new_session(cx);
+                    }),
+                ));
+        };
+
+        let mut col = div().flex_1().min_h_0().flex().flex_col().items_center().px_5().py_4().gap_3();
+
+        // P5: Bloco recolhido do historico anterior (Plano B)
+        if s.plan_b_notice.is_some() || !s.previous_items.is_empty() {
+            let sid_prev = s.info.session_id.clone();
+            let expanded = s.previous_expanded;
+            let model_fallback = s.plan_b_notice.as_ref().is_some_and(|n| n.model_fallback);
+
+            let mut prev_box = div()
+                .w_full()
+                .max_w(tokens::CHAT_MAX_WIDTH)
+                .rounded(px(8.))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .child(
+                    div()
+                        .id("plan-b-toggle")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_2()
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(p.bg_surface_elevated))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(sv) = this.state.borrow_mut().sessions.get_mut(&sid_prev) {
+                                sv.previous_expanded = !sv.previous_expanded;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(self.tr("Conversa anterior", "Previous conversation")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_subtle)
+                                .child(if expanded { "▴" } else { "▾" }),
+                        ),
+                );
+
+            if expanded {
+                let mut inner = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_3()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .child(
                         div()
-                            .id(SharedString::from(format!("pick-{cli}")))
+                            .text_xs()
+                            .text_color(p.text_subtle)
+                            .child(self.tr(
+                                "A CLI não retomou esta conversa. Esta é uma nova sessão.",
+                                "The CLI could not resume this conversation. This is a new session.",
+                            )),
+                    );
+                if model_fallback {
+                    inner = inner.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_subtle)
+                            .child(self.tr(
+                                "O modelo ou effort anterior não pôde ser reaplicado; sessão criada no padrão da CLI.",
+                                "The previous model or effort could not be reapplied; session created with CLI default.",
+                            )),
+                    );
+                }
+                for it in &s.previous_items {
+                    inner = inner.child(render_readonly_item(it, p));
+                }
+                prev_box = prev_box.child(inner);
+            }
+            col = col.child(prev_box);
+        }
+
+        // Stream virtualizado da sessao atual
+        if !s.items.is_empty() {
+            let list_el = list(
+                self.list_state.clone(),
+                cx.processor(move |this, idx, _, cx| {
+                    let st_b = this.state.borrow();
+                    let item = st_b.selected().and_then(|sv| sv.items.get(idx)).cloned();
+                    drop(st_b);
+                    let Some(it) = item else {
+                        return div().into_any_element();
+                    };
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(div().w_full().max_w(tokens::CHAT_MAX_WIDTH).child(render_chat_item(
+                            idx,
+                            &it,
+                            this.state.clone(),
+                            p,
+                            cx,
+                        )))
+                        .into_any_element()
+                }),
+            )
+            .flex_1()
+            .w_full();
+            col = col.child(list_el);
+        } else if !s.resuming && !s.is_inactive() {
+            col = col.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(cli_badge(&s.info.cli, px(24.), cli_brand_color(&s.info.cli, p.text_muted), p))
+                    .child(div().text_sm().text_color(p.text_primary).child(s.title_or_default(self.prefs.lang)))
+                    .child(div().text_xs().text_color(p.text_subtle).child(ws.info.name.clone())),
+            );
+        }
+
+        // P4 / P5 / P6: Avisos de retomada e sessao inativa
+        if s.resuming {
+            col = col.child(
+                div()
+                    .w_full()
+                    .max_w(tokens::CHAT_MAX_WIDTH)
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(p.bg_surface)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .text_xs()
+                    .text_color(p.text_subtle)
+                    .child(self.tr("Retomando...", "Resuming...")),
+            );
+        } else if s.is_inactive() {
+            let sid_res = s.info.session_id.clone();
+            let cli_res = s.info.cli.clone();
+            let cwd_res = s.info.cwd.clone();
+            let ref_res = s.info.session_ref.clone();
+
+            let (title, subtitle, detail, can_restart) = match &s.resume_error {
+                Some(err) if err.is_not_installed() => (
+                    self.tr("CLI não instalada", "CLI not installed").to_string(),
+                    err.program
+                        .as_ref()
+                        .map(|prog| format!("{}: {prog}", self.tr("Programa não encontrado", "Program not found")))
+                        .unwrap_or_else(|| err.message.clone()),
+                    None,
+                    false,
+                ),
+                Some(err) if err.is_not_authenticated() => (
+                    self.tr("CLI não autenticada", "CLI not signed in").to_string(),
+                    err.hint
+                        .as_ref()
+                        .map(|h| format!("{}: {h}", self.tr("Faça login na própria CLI", "Sign in using the CLI itself")))
+                        .unwrap_or_else(|| err.message.clone()),
+                    None,
+                    true,
+                ),
+                Some(err) => (
+                    self.tr("Sessão inativa", "Inactive session").to_string(),
+                    self.tr("Não foi possível retomar esta sessão.", "Could not resume this session.")
+                        .to_string(),
+                    Some(err.message.clone()),
+                    true,
+                ),
+                None => (
+                    self.tr("Sessão inativa", "Inactive session").to_string(),
+                    self.tr("Não foi possível retomar esta sessão.", "Could not resume this session.")
+                        .to_string(),
+                    None,
+                    true,
+                ),
+            };
+
+            let mut notice = div()
+                .w_full()
+                .max_w(tokens::CHAT_MAX_WIDTH)
+                .px_3p5()
+                .py_3()
+                .rounded(px(8.))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_xs().text_color(p.text_muted).child(title))
+                        .child(div().min_w_0().truncate().text_xs().text_color(p.text_subtle).child(subtitle))
+                        .when_some(detail, |d, det| {
+                            d.child(div().min_w_0().truncate().text_xs().text_color(p.text_subtle).child(det))
+                        }),
+                );
+
+            if can_restart {
+                notice = notice.child(btn_primary("btn-restart-session", self.tr("Reiniciar", "Restart"), p).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(sv) = this.state.borrow_mut().sessions.get_mut(&sid_res) {
+                            sv.resuming = true;
+                            sv.resume_error = None;
+                        }
+                        let _ = this.cmd.send(BridgeCmd::ResumeSession {
+                            session_id: sid_res.clone(),
+                            cli: cli_res.clone(),
+                            cwd: cwd_res.clone(),
+                            session_ref: ref_res.clone(),
+                        });
+                        cx.notify();
+                    }),
+                ));
+            }
+
+            col = col.child(notice);
+        }
+
+        col
+    }
+
+    fn render_dock(&self, selected: Option<&SessionView>, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let mut dock_inner = div().w_full().max_w(tokens::CHAT_MAX_WIDTH).flex().flex_col().gap_2();
+
+        if let Some(s) = selected
+            && let Some(pm) = &s.info.pending_permission
+        {
+            let sid_a = s.info.session_id.clone();
+            let sid_d = s.info.session_id.clone();
+            let pid_a = pm.id.clone();
+            let pid_d = pm.id.clone();
+            dock_inner = dock_inner.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2p5()
+                    .rounded(px(8.))
+                    .bg(p.bg_surface)
+                    .border_1()
+                    .border_color(p.perm_border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
                             .flex_1()
+                            .min_w_0()
+                            .child(div().text_xs().text_color(p.allow_all_text).child(pm.tool.clone()))
+                            .child(div().min_w_0().truncate().text_xs().text_color(p.text_muted).child(pm.detail.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_none()
+                            .child(btn_ghost("perm-deny", self.tr("Negar", "Deny"), true, p).on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    let _ = this.cmd.send(BridgeCmd::RespondPermission {
+                                        session_id: sid_d.clone(),
+                                        id: pid_d.clone(),
+                                        decision: Decision::Deny,
+                                    });
+                                },
+                            )))
+                            .child(btn_primary("perm-allow", self.tr("Permitir", "Allow"), p).on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    let _ = this.cmd.send(BridgeCmd::RespondPermission {
+                                        session_id: sid_a.clone(),
+                                        id: pid_a.clone(),
+                                        decision: Decision::Approve,
+                                    });
+                                },
+                            ))),
+                    ),
+            );
+        }
+
+        let Some(s) = selected else {
+            return div();
+        };
+
+        let sid = s.info.session_id.clone();
+        let current_cli = s.info.cli.clone();
+        let turn_active = s.info.turn_active;
+        let disabled = s.is_inactive() || s.resuming;
+        let allow_all = s.is_allow_all();
+        let m_state = self.models_state(&current_cli);
+        let selected_model: Option<&ModelInfo> = m_state.find_model(s.info.model.as_deref());
+
+        let model_label = match m_state {
+            ModelsState::Loading => self.tr("Carregando modelos...", "Loading models...").to_string(),
+            ModelsState::Error(e) if e.is_not_authenticated() => {
+                self.tr("CLI não autenticada", "CLI not signed in").to_string()
+            }
+            ModelsState::Error(_) => self.tr("Modelos indisponíveis", "Models unavailable").to_string(),
+            ModelsState::Ready(_) => selected_model
+                .map(|m| m.name.clone())
+                .or_else(|| s.info.model.clone())
+                .unwrap_or_else(|| "-".into()),
+        };
+
+        // Balao de Modelo (P3)
+        let mut model_wrap = div().relative().child(
+            div()
+                .id("btn-model")
+                .max_w(px(190.))
+                .px_2()
+                .py_0p5()
+                .rounded(px(6.))
+                .bg(p.bg_base)
+                .border_1()
+                .border_color(if self.popover == Popover::Model { p.border_hover } else { p.border_subtle })
+                .text_xs()
+                .text_color(if disabled || turn_active { p.text_subtle } else { p.text_muted })
+                .when(!disabled && !turn_active, |d| {
+                    d.cursor_pointer()
+                        .hover(move |st| st.border_color(p.border_hover).text_color(p.text_primary))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.popover = if this.popover == Popover::Model { Popover::None } else { Popover::Model };
+                            cx.notify();
+                        }))
+                })
+                .child(div().min_w_0().truncate().child(format!("{model_label} ▾"))),
+        );
+
+        if self.popover == Popover::Model && !disabled && !turn_active {
+            let mut pop_body = div()
+                .id("pop-model")
+                .absolute()
+                .bottom(px(30.))
+                .left_0()
+                .w(px(270.))
+                .rounded(px(8.))
+                .bg(p.bg_surface_elevated)
+                .border_1()
+                .border_color(p.border_hover)
+                .flex()
+                .flex_col()
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .text_xs()
+                        .text_color(p.text_subtle)
+                        .child(format!("Modelos · {}", cli_display_name(&current_cli))),
+                );
+
+            match m_state {
+                ModelsState::Loading => {
+                    pop_body = pop_body.child(
+                        div()
+                            .p_3()
+                            .text_xs()
+                            .text_color(p.text_subtle)
+                            .child(self.tr("Carregando modelos...", "Loading models...")),
+                    );
+                }
+                ModelsState::Error(err) => {
+                    let cli_retry = current_cli.clone();
+                    let msg = if err.is_not_authenticated() {
+                        err.hint
+                            .as_ref()
+                            .map(|h| format!("{}: {h}", self.tr("Faça login na própria CLI", "Sign in using the CLI itself")))
+                            .unwrap_or_else(|| self.tr("CLI não autenticada", "CLI not signed in").to_string())
+                    } else {
+                        self.tr("Modelos indisponíveis", "Models unavailable").to_string()
+                    };
+                    pop_body = pop_body.child(
+                        div()
+                            .p_2p5()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_xs().text_color(p.text_muted).child(msg))
+                            .child(btn_ghost("retry-models", self.tr("Tentar de novo", "Try again"), false, p).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.models.insert(cli_retry.clone(), ModelsState::Loading);
+                                    let _ = this.cmd.send(BridgeCmd::LoadModels {
+                                        cli: cli_retry.clone(),
+                                        refresh: true,
+                                    });
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+                }
+                ModelsState::Ready(list) => {
+                    let mut list_col = div().flex().flex_col().gap_0p5().p_1();
+                    for (mi, m) in list.iter().enumerate() {
+                        let is_act = selected_model.is_some_and(|cur| cur.id == m.id);
+                        let m_id = m.id.clone();
+                        let m_efforts = m.efforts.clone();
+                        let sid_set = sid.clone();
+                        let is_default = m.default;
+                        list_col = list_col.child(
+                            div()
+                                .id(("model-opt", mi))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(5.))
+                                .text_xs()
+                                .text_color(if is_act { p.text_primary } else { p.text_muted })
+                                .cursor_pointer()
+                                .hover(move |st| st.bg(p.bg_surface).text_color(p.text_primary))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let next_effort = {
+                                        let mut st = this.state.borrow_mut();
+                                        if let Some(sv) = st.sessions.get_mut(&sid_set) {
+                                            let kept = sv
+                                                .info
+                                                .effort
+                                                .as_ref()
+                                                .filter(|e| m_efforts.contains(e))
+                                                .cloned();
+                                            sv.info.model = Some(m_id.clone());
+                                            sv.info.effort = kept.clone();
+                                            kept
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    let _ = this.cmd.send(BridgeCmd::SetModel {
+                                        session_id: sid_set.clone(),
+                                        model: m_id.clone(),
+                                        effort: next_effort,
+                                    });
+                                    this.popover = Popover::None;
+                                    cx.notify();
+                                }))
+                                .child(div().flex_1().min_w_0().truncate().child(m.name.clone()))
+                                .when(is_default, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.))
+                                            .text_color(p.text_subtle)
+                                            .child(self.tr("padrão", "default")),
+                                    )
+                                })
+                                .child(if is_act { "✓" } else { "" }),
+                        );
+                    }
+                    pop_body = pop_body.child(div().id("pop-model-scroll").max_h(px(210.)).overflow_y_scroll().child(list_col));
+                }
+            }
+            model_wrap = model_wrap.child(pop_body);
+        }
+
+        // Balao de Effort (P3: somente se o modelo escolhido tem `efforts` nao vazio)
+        let efforts_list = selected_model.map(|m| m.efforts.as_slice()).unwrap_or(&[]);
+        let mut effort_wrap = Option::<gpui::Div>::None;
+        if !efforts_list.is_empty() {
+            let current_effort = s
+                .info
+                .effort
+                .clone()
+                .filter(|e| efforts_list.iter().any(|x| x == e))
+                .or_else(|| efforts_list.first().cloned())
+                .unwrap_or_default();
+
+            let mut ew = div().relative().child(
+                div()
+                    .id("btn-effort")
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(6.))
+                    .bg(p.bg_base)
+                    .border_1()
+                    .border_color(if self.popover == Popover::Effort { p.border_hover } else { p.border_subtle })
+                    .text_xs()
+                    .text_color(if disabled || turn_active { p.text_subtle } else { p.text_muted })
+                    .when(!disabled && !turn_active, |d| {
+                        d.cursor_pointer()
+                            .hover(move |st| st.border_color(p.border_hover).text_color(p.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.popover = if this.popover == Popover::Effort { Popover::None } else { Popover::Effort };
+                                cx.notify();
+                            }))
+                    })
+                    .child(format!("Effort: {current_effort} ▾")),
+            );
+
+            if self.popover == Popover::Effort && !disabled && !turn_active {
+                let model_id = selected_model.map(|m| m.id.clone()).unwrap_or_default();
+                let mut pop = div()
+                    .id("pop-effort")
+                    .absolute()
+                    .bottom(px(30.))
+                    .left_0()
+                    .w(px(160.))
+                    .p_1()
+                    .rounded(px(8.))
+                    .bg(p.bg_surface_elevated)
+                    .border_1()
+                    .border_color(p.border_hover)
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()));
+                for (ei, e) in efforts_list.iter().enumerate() {
+                    let is_act = e == &current_effort;
+                    let eff_val = e.clone();
+                    let sid_eff = sid.clone();
+                    let mid_eff = model_id.clone();
+                    pop = pop.child(
+                        div()
+                            .id(("effort-opt", ei))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_2p5()
                             .py_1p5()
-                            .rounded(px(6.))
+                            .rounded(px(5.))
+                            .text_xs()
+                            .text_color(if is_act { p.text_primary } else { p.text_muted })
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(p.bg_surface).text_color(p.text_primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(sv) = this.state.borrow_mut().sessions.get_mut(&sid_eff) {
+                                    sv.info.effort = Some(eff_val.clone());
+                                }
+                                let _ = this.cmd.send(BridgeCmd::SetModel {
+                                    session_id: sid_eff.clone(),
+                                    model: mid_eff.clone(),
+                                    effort: Some(eff_val.clone()),
+                                });
+                                this.popover = Popover::None;
+                                cx.notify();
+                            }))
+                            .child(e.clone())
+                            .child(if is_act { "✓" } else { "" }),
+                    );
+                }
+                ew = ew.child(pop);
+            }
+            effort_wrap = Some(ew);
+        }
+
+        let sid_perm = sid.clone();
+        let perm_toggle = div()
+            .id("btn-perm-mode")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_0p5()
+            .rounded(px(6.))
+            .border_1()
+            .when(allow_all, |d| d.bg(p.allow_all_bg).border_color(p.perm_border).text_color(p.allow_all_text))
+            .when(!allow_all, |d| d.bg(p.bg_base).border_color(p.border_subtle).text_color(p.text_muted))
+            .text_xs()
+            .when(!disabled, |d| {
+                d.cursor_pointer()
+                    .hover(move |st| st.border_color(p.border_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next_mode = {
+                            let mut st = this.state.borrow_mut();
+                            let Some(sv) = st.sessions.get_mut(&sid_perm) else { return };
+                            let m = if sv.is_allow_all() { "ask" } else { "allow_all" };
+                            sv.info.permission_mode = m.into();
+                            m.to_string()
+                        };
+                        let _ = this.cmd.send(BridgeCmd::SetPermissionMode {
+                            session_id: sid_perm.clone(),
+                            mode: next_mode,
+                        });
+                        cx.notify();
+                    }))
+            })
+            .child(icon("icons/shield.svg", px(12.), if allow_all { p.allow_all_text } else { p.text_muted }))
+            .child(if allow_all {
+                self.tr("Permitir tudo", "Allow all")
+            } else {
+                self.tr("Pedir aprovacao", "Ask approval")
+            });
+
+        let composer_box = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .bg(p.bg_surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .when(disabled, |d| d.opacity(0.55))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(div().flex_1().min_w_0().child(self.composer.clone()))
+                    .when(turn_active, |d| {
+                        let sid_int = sid.clone();
+                        d.child(btn_ghost("btn-interrupt", self.tr("Interromper", "Stop"), true, p).on_click(cx.listener(
+                            move |this, _, _, _| {
+                                let _ = this.cmd.send(BridgeCmd::Interrupt { session_id: sid_int.clone() });
+                            },
+                        )))
+                    })
+                    .child(
+                        div()
+                            .id("btn-send")
+                            .flex_none()
+                            .size(px(28.))
+                            .rounded(px(7.))
+                            .bg(p.text_primary)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap_1p5()
+                            .when(!disabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(|st| st.opacity(0.9))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let text = this.composer.read(cx).text();
+                                        this.composer.update(cx, |inp, cx| inp.set_text("", cx));
+                                        this.send_prompt(text, cx);
+                                    }))
+                            })
+                            .child(icon("icons/send.svg", px(14.), p.text_primary_fg)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_1p5()
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .child(div().flex().items_center().gap_1p5().child(model_wrap).children(effort_wrap))
+                    .child(perm_toggle),
+            );
+
+        dock_inner = dock_inner.child(composer_box);
+
+        div()
+            .flex()
+            .justify_center()
+            .px_5()
+            .py_3()
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .bg(p.bg_base)
+            .child(dock_inner)
+    }
+
+    fn render_modal(&self, p: Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        match &self.modal {
+            Modal::None => None,
+            Modal::NewSession => {
+                let mut pills = div().flex().flex_col().gap_1p5();
+                for cli in CLIS {
+                    let active = self.new_cli == cli;
+                    let not_installed = self.models_state(cli).is_not_installed();
+                    let c_col = if not_installed {
+                        p.text_subtle
+                    } else {
+                        cli_brand_color(cli, p.text_primary)
+                    };
+                    pills = pills.child(
+                        div()
+                            .id(SharedString::from(format!("pick-{cli}")))
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
                             .text_xs()
-                            .cursor_pointer()
                             .border_1()
-                            .when(active, |d| d.bg(p.bg_surface_elevated).border_color(p.text_primary).text_color(p.text_primary))
-                            .when(!active, |d| d.bg(p.bg_base).border_color(p.border_subtle).text_color(p.text_muted))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.new_cli = cli;
-                                cx.notify();
-                            }))
-                            .child(icon(cli_icon_path(cli), px(12.), c_col))
-                            .child(cli_display_name(cli)),
+                            .when(not_installed, |d| d.bg(p.bg_base).border_color(p.border_subtle).text_color(p.text_subtle).opacity(0.65))
+                            .when(!not_installed && active, |d| {
+                                d.bg(p.bg_surface_elevated)
+                                    .border_color(p.text_primary)
+                                    .text_color(p.text_primary)
+                                    .cursor_pointer()
+                            })
+                            .when(!not_installed && !active, |d| {
+                                d.bg(p.bg_base)
+                                    .border_color(p.border_subtle)
+                                    .text_color(p.text_muted)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
+                            })
+                            .when(!not_installed, |d| {
+                                d.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.new_cli = cli;
+                                    this.new_session_error = None;
+                                    cx.notify();
+                                }))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(cli_badge(cli, px(13.), c_col, p))
+                                    .child(cli_display_name(cli)),
+                            )
+                            .when(not_installed, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.text_subtle)
+                                        .child(self.tr("Não instalada", "Not installed")),
+                                )
+                            }),
                     );
                 }
 
+                let active_ws_name = self
+                    .state
+                    .borrow()
+                    .active_workspace()
+                    .map(|w| w.info.name.clone())
+                    .unwrap_or_default();
+
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_3p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!("{} · {active_ws_name}", self.tr("CLI do agente", "Agent CLI"))),
+                    )
+                    .child(pills);
+
+                if let Some(err) = &self.new_session_error {
+                    let (t, d) = if err.is_not_authenticated() {
+                        (
+                            self.tr("CLI não autenticada", "CLI not signed in").to_string(),
+                            err.hint
+                                .as_ref()
+                                .map(|h| format!("{}: {h}", self.tr("Faça login na própria CLI", "Sign in using the CLI itself")))
+                                .unwrap_or_else(|| err.message.clone()),
+                        )
+                    } else if err.is_not_installed() {
+                        (
+                            self.tr("CLI não instalada", "CLI not installed").to_string(),
+                            err.program
+                                .as_ref()
+                                .map(|prog| format!("{}: {prog}", self.tr("Programa não encontrado", "Program not found")))
+                                .unwrap_or_else(|| err.message.clone()),
+                        )
+                    } else {
+                        (self.tr("Erro ao iniciar sessão", "Failed to start session").to_string(), err.message.clone())
+                    };
+                    body = body.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .bg(p.bg_base)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().text_color(p.text_muted).child(t))
+                            .child(div().text_xs().text_color(p.text_subtle).child(d)),
+                    );
+                }
+
+                let start_disabled = self.creating_session || self.models_state(self.new_cli).is_not_installed();
+
                 let card = div()
-                    .w(px(460.))
+                    .w(px(420.))
                     .bg(p.bg_surface)
                     .border_1()
                     .border_color(p.border_hover)
@@ -1572,41 +2140,13 @@ impl LunaApp {
                             .border_color(p.border_subtle)
                             .text_sm()
                             .text_color(p.text_primary)
-                            .child(self.tr("Nova sessao", "New session"))
+                            .child(self.tr("Nova sessão", "New session"))
                             .child(btn_ghost("close-new-sess", self.tr("Fechar", "Close"), false, p).on_click(cx.listener(|this, _, _, cx| {
                                 this.modal = Modal::None;
                                 cx.notify();
                             }))),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .p_3p5()
-                            .child(div().text_xs().text_color(p.text_muted).child(self.tr("CLI do agente", "Agent CLI")))
-                            .child(pills)
-                            .child(div().text_xs().text_color(p.text_muted).child(self.tr("Pasta do workspace", "Workspace folder")))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .px_2p5()
-                                    .py_1p5()
-                                    .rounded(px(6.))
-                                    .bg(p.bg_base)
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(p.text_primary).child(self.picked_cwd.clone()))
-                                    .child(btn_ghost("pick-folder", self.tr("Escolher pasta...", "Choose folder..."), false, p).on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.pick_folder(cx);
-                                        },
-                                    ))),
-                            ),
-                    )
+                    .child(body)
                     .child(
                         div()
                             .flex()
@@ -1622,17 +2162,85 @@ impl LunaApp {
                                     cx.notify();
                                 },
                             )))
-                            .child(btn_primary("start-new-sess", self.tr("Iniciar sessao", "Start session"), p).on_click(cx.listener(
+                            .child(
+                                btn_primary("start-new-sess", self.tr("Iniciar sessão", "Start session"), p)
+                                    .when(start_disabled, |d| d.opacity(0.45))
+                                    .when(!start_disabled, |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            let Some((wid, cwd)) = this
+                                                .state
+                                                .borrow()
+                                                .active_workspace()
+                                                .map(|w| (w.info.workspace_id.clone(), w.info.path.clone()))
+                                            else {
+                                                return;
+                                            };
+                                            this.creating_session = true;
+                                            this.new_session_error = None;
+                                            let _ = this.cmd.send(BridgeCmd::CreateSession {
+                                                cli: this.new_cli.to_string(),
+                                                cwd,
+                                                workspace_id: Some(wid),
+                                            });
+                                            cx.notify();
+                                        }))
+                                    }),
+                            ),
+                    );
+
+                Some(div().absolute().inset_0().bg(p.modal_backdrop).flex().items_center().justify_center().child(card))
+            }
+            Modal::ConfirmCloseWorkspace(wid) => {
+                let wid_ok = wid.clone();
+                let card = div()
+                    .w(px(400.))
+                    .bg(p.bg_surface)
+                    .border_1()
+                    .border_color(p.border_hover)
+                    .rounded(px(10.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_3p5()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(p.border_subtle)
+                            .text_sm()
+                            .text_color(p.text_primary)
+                            .child(self.tr("Fechar workspace?", "Close workspace?")),
+                    )
+                    .child(
+                        div()
+                            .p_3p5()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(self.tr(
+                                "Há um turno em andamento ou uma permissão pendente neste workspace.",
+                                "There is an active turn or pending permission in this workspace.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .px_3p5()
+                            .py_2p5()
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .child(btn_ghost("cancel-close-ws", self.tr("Cancelar", "Cancel"), false, p).on_click(cx.listener(
                                 |this, _, _, cx| {
-                                    let cwd = this.picked_cwd.clone();
-                                    let cli = this.new_cli;
                                     this.modal = Modal::None;
-                                    this.create_session_with_prefs(cli, cwd);
                                     cx.notify();
+                                },
+                            )))
+                            .child(btn_ghost("confirm-close-ws", self.tr("Fechar", "Close"), true, p).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.confirm_close_workspace(wid_ok.clone(), cx);
                                 },
                             ))),
                     );
-
                 Some(div().absolute().inset_0().bg(p.modal_backdrop).flex().items_center().justify_center().child(card))
             }
             Modal::Settings => {
@@ -1652,7 +2260,7 @@ impl LunaApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().px_2().py_1().text_xs().text_color(p.text_subtle).child(self.tr("Configuracoes", "Settings")))
+                    .child(div().px_2().py_1().text_xs().text_color(p.text_subtle).child(self.tr("Configurações", "Settings")))
                     .child(
                         div()
                             .id("nav-themes")
@@ -1705,7 +2313,7 @@ impl LunaApp {
                             div()
                                 .text_xs()
                                 .text_color(p.text_muted)
-                                .child(self.tr("Escolha a aparencia do Luna Code.", "Choose the appearance of Luna Code.")),
+                                .child(self.tr("Escolha a aparência do Luna Code.", "Choose the appearance of Luna Code.")),
                         )
                         .child(
                             div()
@@ -1767,15 +2375,15 @@ impl LunaApp {
                                                 .rounded(px(5.))
                                                 .bg(rgb(0xF6F8FA))
                                                 .border_1()
-                                                .border_color(rgba(0x0F172A20))
+                                                .border_color(rgba(0x0F172A24))
                                                 .p_1p5()
                                                 .flex()
                                                 .gap_1()
-                                                .child(div().w(px(12.)).h_full().rounded(px(3.)).bg(rgb(0xEAEFF4)))
+                                                .child(div().w(px(12.)).h_full().rounded(px(3.)).bg(rgb(0xFFFFFF)))
                                                 .child(div().flex_1().h(px(4.)).mt_2().rounded(px(2.)).bg(rgb(0x0F172A))),
                                         )
                                         .child(div().text_xs().text_color(p.text_primary).child("Light"))
-                                        .child(div().text_xs().text_color(p.text_subtle).child(self.tr("Branco gelo suave", "Soft ice white"))),
+                                        .child(div().text_xs().text_color(p.text_subtle).child(self.tr("Cinza gelo e ardósia", "Ice gray & slate"))),
                                 ),
                         )
                 } else {
@@ -1788,18 +2396,22 @@ impl LunaApp {
                             div()
                                 .text_xs()
                                 .text_color(p.text_muted)
-                                .child(self.tr("Escolha o idioma exibido na interface.", "Choose the language displayed in the UI.")),
+                                .child(self.tr("Escolha o idioma da interface.", "Choose the interface language.")),
                         )
                         .child(
                             div()
                                 .flex()
-                                .gap_2p5()
+                                .flex_col()
+                                .gap_1p5()
                                 .child(
                                     div()
                                         .id("set-lang-pt")
-                                        .flex_1()
-                                        .p_3()
-                                        .rounded(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(7.))
                                         .border_1()
                                         .cursor_pointer()
                                         .when(is_pt, |d| d.bg(p.bg_surface_elevated).border_color(p.text_primary))
@@ -1809,15 +2421,18 @@ impl LunaApp {
                                             this.prefs.save();
                                             cx.notify();
                                         }))
-                                        .child(div().text_xs().text_color(p.text_primary).child("Portugues (BR)"))
-                                        .child(div().text_xs().text_color(p.text_subtle).child("Brasil")),
+                                        .child(div().text_xs().text_color(p.text_primary).child("Português (Brasil)"))
+                                        .child(div().text_xs().text_color(p.text_muted).child(if is_pt { "✓" } else { "" })),
                                 )
                                 .child(
                                     div()
                                         .id("set-lang-en")
-                                        .flex_1()
-                                        .p_3()
-                                        .rounded(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(7.))
                                         .border_1()
                                         .cursor_pointer()
                                         .when(!is_pt, |d| d.bg(p.bg_surface_elevated).border_color(p.text_primary))
@@ -1828,18 +2443,18 @@ impl LunaApp {
                                             cx.notify();
                                         }))
                                         .child(div().text_xs().text_color(p.text_primary).child("English"))
-                                        .child(div().text_xs().text_color(p.text_subtle).child("US / Global")),
+                                        .child(div().text_xs().text_color(p.text_muted).child(if !is_pt { "✓" } else { "" })),
                                 ),
                         )
                 };
 
                 let card = div()
                     .w(px(560.))
-                    .h(px(330.))
+                    .h(px(340.))
                     .bg(p.bg_surface)
                     .border_1()
                     .border_color(p.border_hover)
-                    .rounded(px(12.))
+                    .rounded(px(10.))
                     .overflow_hidden()
                     .flex()
                     .child(nav)
@@ -1851,30 +2466,22 @@ impl LunaApp {
                             .flex_col()
                             .child(
                                 div()
-                                    .h(px(44.))
-                                    .px_4()
-                                    .border_b_1()
-                                    .border_color(p.border_subtle)
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_sm().text_color(p.text_primary).child(section_title))
-                                    .child(
-                                        div()
-                                            .id("close-settings")
-                                            .size(px(24.))
-                                            .rounded(px(5.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(p.bg_surface_elevated))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.modal = Modal::None;
-                                                cx.notify();
-                                            }))
-                                            .child(icon("icons/close.svg", px(13.), p.text_muted)),
-                                    ),
+                                    .px_4()
+                                    .py_3()
+                                    .border_b_1()
+                                    .border_color(p.border_subtle)
+                                    .text_sm()
+                                    .text_color(p.text_primary)
+                                    .child(section_title)
+                                    .child(btn_ghost("close-settings", self.tr("Fechar", "Close"), false, p).on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.modal = Modal::None;
+                                            cx.notify();
+                                        },
+                                    ))),
                             )
                             .child(panel_body),
                     );
@@ -1883,7 +2490,7 @@ impl LunaApp {
             }
             Modal::Rename => {
                 let card = div()
-                    .w(px(380.))
+                    .w(px(400.))
                     .bg(p.bg_surface)
                     .border_1()
                     .border_color(p.border_hover)
@@ -1898,7 +2505,7 @@ impl LunaApp {
                             .border_color(p.border_subtle)
                             .text_sm()
                             .text_color(p.text_primary)
-                            .child(self.tr("Renomear sessao", "Rename session")),
+                            .child(self.tr("Renomear sessão", "Rename session")),
                     )
                     .child(
                         div().p_3p5().child(
@@ -1921,57 +2528,69 @@ impl LunaApp {
                             .py_2p5()
                             .border_t_1()
                             .border_color(p.border_subtle)
-                            .child(btn_ghost("cancel-ren", self.tr("Cancelar", "Cancel"), false, p).on_click(cx.listener(|this, _, _, cx| {
-                                this.modal = Modal::None;
-                                cx.notify();
-                            })))
-                            .child(btn_primary("save-ren", self.tr("Salvar", "Save"), p).on_click(cx.listener(|this, _, _, cx| {
-                                let name = this.rename_input.read(cx).text();
-                                this.commit_rename(name, cx);
-                            }))),
+                            .child(btn_ghost("cancel-rename", self.tr("Cancelar", "Cancel"), false, p).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.modal = Modal::None;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(btn_primary("save-rename", self.tr("Salvar", "Save"), p).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    let text = this.rename_input.read(cx).text();
+                                    this.commit_rename(text, cx);
+                                },
+                            ))),
                     );
 
                 Some(div().absolute().inset_0().bg(p.modal_backdrop).flex().items_center().justify_center().child(card))
             }
             Modal::Search => {
-                let q = self.search_input.read(cx).text();
-                let hits: Vec<(String, String, String)> = {
-                    let st = self.state.borrow();
-                    st.search_hits(&q)
-                        .into_iter()
-                        .map(|(s, label)| (s.info.session_id.clone(), label, s.info.cli.clone()))
-                        .collect()
-                };
-                let mut list_box = div().flex().flex_col().gap_1().p_1p5().max_h(px(260.)).overflow_y_hidden();
-                for (sid, label, cli) in hits {
-                    let c_col = cli_brand_color(&cli, p.text_primary);
+                let query = self.search_input.read(cx).text();
+                let st = self.state.borrow();
+                let hits = st.search_hits(&query, self.prefs.lang);
+                let mut list_box = div().flex().flex_col().gap_0p5().max_h(px(280.)).overflow_y_hidden().p_2();
+                for (hi, (s, label)) in hits.into_iter().take(12).enumerate() {
+                    let sid = s.info.session_id.clone();
+                    let wid = s.info.workspace_id.clone();
+                    let cli_col = cli_brand_color(&s.info.cli, p.text_primary);
                     list_box = list_box.child(
                         div()
-                            .id(SharedString::from(format!("hit-{sid}")))
+                            .id(("search-hit", hi))
                             .flex()
                             .items_center()
-                            .justify_between()
                             .gap_2()
                             .px_2p5()
                             .py_2()
                             .rounded(px(6.))
-                            .cursor_pointer()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .hover(move |s| s.bg(p.bg_surface_elevated).text_color(p.text_primary))
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(p.bg_surface_elevated).text_color(p.text_primary))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.borrow_mut().selected_session = Some(sid.clone());
+                                {
+                                    let mut st = this.state.borrow_mut();
+                                    st.active_workspace_id = Some(wid.clone());
+                                    if let Some(ws) = st.workspaces.iter_mut().find(|w| w.info.workspace_id == wid) {
+                                        ws.info.active_session_id = Some(sid.clone());
+                                    }
+                                }
+                                this.resume_workspace_sessions(&wid);
+                                let _ = this.cmd.send(BridgeCmd::SelectWorkspace { workspace_id: wid.clone() });
+                                let _ = this.cmd.send(BridgeCmd::SelectSessionTab {
+                                    workspace_id: wid.clone(),
+                                    session_id: sid.clone(),
+                                });
                                 this.modal = Modal::None;
                                 this.sync_list_len(true);
                                 cx.notify();
                             }))
-                            .child(div().flex_1().min_w_0().truncate().child(label))
-                            .child(icon(cli_icon_path(&cli), px(12.), c_col)),
+                            .child(cli_badge(&s.info.cli, px(13.), cli_col, p))
+                            .child(div().flex_1().min_w_0().truncate().child(label)),
                     );
                 }
 
                 let card = div()
-                    .w(px(420.))
+                    .w(px(520.))
                     .bg(p.bg_surface)
                     .border_1()
                     .border_color(p.border_hover)
@@ -1987,11 +2606,9 @@ impl LunaApp {
                             .py_2p5()
                             .border_b_1()
                             .border_color(p.border_subtle)
+                            .child(icon("icons/search.svg", px(14.), p.text_subtle))
                             .child(div().flex_1().min_w_0().child(self.search_input.clone()))
-                            .child(btn_ghost("close-search", "ESC", false, p).on_click(cx.listener(|this, _, _, cx| {
-                                this.modal = Modal::None;
-                                cx.notify();
-                            }))),
+                            .child(div().text_xs().text_color(p.text_subtle).child("Esc")),
                     )
                     .child(list_box);
 
@@ -2003,7 +2620,7 @@ impl LunaApp {
 
 fn main() {
     let (ui_tx, ui_rx) = async_channel::unbounded();
-    let cmd = spawn_bridge(ui_tx);
+    let cmd_tx = spawn_bridge(ui_tx);
 
     Application::new().with_assets(LunaAssets).run(move |cx: &mut App| {
         text_input::bind_keys(cx);
@@ -2012,9 +2629,8 @@ fn main() {
             KeyBinding::new("ctrl-b", ToggleSidebar, Some("LunaApp")),
             KeyBinding::new("escape", CloseModal, Some("LunaApp")),
         ]);
-        let bounds = Bounds::centered(None, size(px(1040.), px(720.)), cx);
-        let ui_rx = ui_rx.clone();
-        let cmd = cmd.clone();
+
+        let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2024,9 +2640,8 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| LunaApp::new(cx, cmd, ui_rx)),
+            move |_, cx| cx.new(|cx| LunaApp::new(cx, cmd_tx.clone(), ui_rx.clone())),
         )
-        .unwrap();
-        cx.activate(true);
+        .expect("falha ao abrir janela principal");
     });
 }

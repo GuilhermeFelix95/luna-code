@@ -1,6 +1,7 @@
 //! Icones SVG oficiais das CLIs e da UI, servidos via `gpui::AssetSource`.
 
-use gpui::{svg, AssetSource, Hsla, Pixels, SharedString, Styled, Svg};
+use crate::tokens::Palette;
+use gpui::{div, prelude::*, px, svg, AssetSource, Hsla, Pixels, SharedString, Styled, Svg};
 use std::borrow::Cow;
 
 const SVG_LUNA: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>"#;
@@ -13,9 +14,6 @@ const SVG_CODEX: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 
 // OpenCode (anomalyco/opencode)
 const SVG_OPENCODE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M16 6H8v12h8V6zm4 16H4V2h16v20z"/></svg>"#;
-
-// Google Gemini (Simple Icons: googlegemini)
-const SVG_GEMINI: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0c0 6.627-5.373 12-12 12 6.627 0 12 5.373 12 12 0-6.627 5.373-12 12-12-6.627 0-12-5.373-12-12z"/></svg>"#;
 
 const SVG_PANEL: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>"#;
 const SVG_SEARCH: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>"#;
@@ -37,7 +35,6 @@ impl AssetSource for LunaAssets {
             "icons/claude.svg" => Some(SVG_CLAUDE.as_bytes()),
             "icons/codex.svg" => Some(SVG_CODEX.as_bytes()),
             "icons/opencode.svg" => Some(SVG_OPENCODE.as_bytes()),
-            "icons/gemini.svg" => Some(SVG_GEMINI.as_bytes()),
             "icons/panel.svg" => Some(SVG_PANEL.as_bytes()),
             "icons/search.svg" => Some(SVG_SEARCH.as_bytes()),
             "icons/plus.svg" => Some(SVG_PLUS.as_bytes()),
@@ -67,7 +64,6 @@ pub fn cli_icon_path(cli: &str) -> &'static str {
         "claude" => "icons/claude.svg",
         "codex" => "icons/codex.svg",
         "opencode" => "icons/opencode.svg",
-        "gemini" => "icons/gemini.svg",
         _ => "icons/luna.svg",
     }
 }
@@ -76,9 +72,28 @@ pub fn cli_brand_color(cli: &str, fallback: Hsla) -> Hsla {
     match cli {
         "claude" => gpui::rgb(0xD97757).into(),
         "codex" => gpui::rgb(0x10A37F).into(),
-        "gemini" => gpui::rgb(0x4E8CFF).into(),
         _ => fallback,
     }
+}
+
+pub fn cli_badge(cli: &str, size: Pixels, color: Hsla, p: Palette) -> gpui::AnyElement {
+    if cli == "antigravity" {
+        return div()
+            .flex_none()
+            .size(size)
+            .rounded(px(4.))
+            .bg(p.bg_surface_elevated)
+            .border_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.))
+            .text_color(color)
+            .child("A")
+            .into_any_element();
+    }
+    icon(cli_icon_path(cli), size, color).into_any_element()
 }
 
 pub fn cli_display_name(cli: &str) -> &'static str {
@@ -86,7 +101,7 @@ pub fn cli_display_name(cli: &str) -> &'static str {
         "claude" => "Claude Code",
         "codex" => "Codex",
         "opencode" => "OpenCode",
-        "gemini" => "Gemini",
+        "antigravity" => "Antigravity",
         _ => "Agent",
     }
 }

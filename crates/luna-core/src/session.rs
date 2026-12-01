@@ -1,16 +1,14 @@
-//! Uma sessao: o adaptador da CLI, o historico de eventos e o estado derivado deles. Os eventos
-//! ganham `seq` crescente sem lacunas (a partir de 1) e sao difundidos aos assinantes.
+//! Uma sessao: estado persistido no SQLite, adaptador vivo quando `active`, historico de eventos
+//! finais com `seq` crescente sem lacunas e difusao aos assinantes (eventos volateis sem `seq`).
 
-use luna_adapters::AnyAdapter;
+use crate::db::{Db, SessionRow};
+use luna_adapters::{Adapter, AnyAdapter};
 use luna_protocol::{
     api::{PendingPermission, SessionInfo, SessionState},
-    Event, State,
+    Event, Role, State,
 };
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-};
-use tokio::sync::broadcast;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Logged {
@@ -20,22 +18,34 @@ pub(crate) struct Logged {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Broadcast {
-    Event(Logged),
+    Event { seq: Option<u64>, event: Event },
     Closed,
 }
 
 struct Inner {
-    log: VecDeque<Logged>,
+    workspace_id: String,
+    session_ref: String,
+    position: u32,
+    title: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    permission_mode: String,
+    previous_session_id: Option<String>,
+    closed: bool,
+    active: bool,
     next_seq: u64,
     status: State,
     turn_active: bool,
     pending: Option<PendingPermission>,
+    /// Texto acumulado da mensagem em andamento (entregue ao assinar no meio do turno).
+    in_progress: Option<(String, Role, String)>,
 }
 
 /// O que um assinante recebe ao entrar: o historico pedido e o canal ao vivo, tirados no mesmo
 /// instante (sob o mesmo lock), para nao haver lacuna nem duplicata entre os dois.
 pub(crate) struct Snapshot {
     pub replay: Vec<Logged>,
+    pub pending_delta: Option<Event>,
     pub first_seq: u64,
     pub last_seq: u64,
     pub truncated: bool,
@@ -46,23 +56,69 @@ pub(crate) struct Session {
     pub id: String,
     pub cli: String,
     pub cwd: String,
-    pub session_ref: String,
-    pub adapter: tokio::sync::Mutex<AnyAdapter>,
+    adapter: AsyncMutex<Option<AnyAdapter>>,
+    db: Arc<Db>,
     inner: Mutex<Inner>,
     tx: broadcast::Sender<Broadcast>,
     max_log: usize,
 }
 
 impl Session {
-    pub fn new(id: String, cli: String, cwd: String, session_ref: String, adapter: AnyAdapter, max_log: usize, capacity: usize) -> Arc<Self> {
+    pub fn new_active(row: SessionRow, adapter: AnyAdapter, db: Arc<Db>, max_log: usize, capacity: usize) -> Arc<Self> {
         let (tx, _) = broadcast::channel(capacity);
         Arc::new(Self {
-            id,
-            cli,
-            cwd,
-            session_ref,
-            adapter: tokio::sync::Mutex::new(adapter),
-            inner: Mutex::new(Inner { log: VecDeque::new(), next_seq: 1, status: State::Idle, turn_active: false, pending: None }),
+            id: row.id,
+            cli: row.cli,
+            cwd: row.cwd,
+            adapter: AsyncMutex::new(Some(adapter)),
+            db,
+            inner: Mutex::new(Inner {
+                workspace_id: row.workspace_id,
+                session_ref: row.cli_session_id,
+                position: row.position,
+                title: row.title,
+                model: row.model,
+                effort: row.effort,
+                permission_mode: row.permission_mode,
+                previous_session_id: row.previous_session_id,
+                closed: row.closed_at.is_some(),
+                active: true,
+                next_seq: 1,
+                status: State::Idle,
+                turn_active: false,
+                pending: None,
+                in_progress: None,
+            }),
+            tx,
+            max_log: max_log.max(1),
+        })
+    }
+
+    pub fn from_stored(row: SessionRow, last_seq: u64, db: Arc<Db>, max_log: usize, capacity: usize) -> Arc<Self> {
+        let (tx, _) = broadcast::channel(capacity);
+        Arc::new(Self {
+            id: row.id,
+            cli: row.cli,
+            cwd: row.cwd,
+            adapter: AsyncMutex::new(None),
+            db,
+            inner: Mutex::new(Inner {
+                workspace_id: row.workspace_id,
+                session_ref: row.cli_session_id,
+                position: row.position,
+                title: row.title,
+                model: row.model,
+                effort: row.effort,
+                permission_mode: row.permission_mode,
+                previous_session_id: row.previous_session_id,
+                closed: row.closed_at.is_some(),
+                active: false,
+                next_seq: last_seq + 1,
+                status: State::Idle,
+                turn_active: false,
+                pending: None,
+                in_progress: None,
+            }),
             tx,
             max_log: max_log.max(1),
         })
@@ -72,20 +128,156 @@ impl Session {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Registra um evento: numera, atualiza o estado derivado, guarda e difunde.
+    pub fn session_ref(&self) -> String {
+        self.lock().session_ref.clone()
+    }
+
+    pub fn workspace_id(&self) -> String {
+        self.lock().workspace_id.clone()
+    }
+
+    pub fn position(&self) -> u32 {
+        self.lock().position
+    }
+
+    pub fn set_position(&self, pos: u32) {
+        self.lock().position = pos;
+    }
+
+    pub fn is_active(&self) -> bool {
+        let g = self.lock();
+        g.active && !g.closed
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    pub fn is_turn_active(&self) -> bool {
+        self.lock().turn_active
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.lock().title.clone()
+    }
+
+    pub fn model(&self) -> Option<String> {
+        self.lock().model.clone()
+    }
+
+    pub fn effort(&self) -> Option<String> {
+        self.lock().effort.clone()
+    }
+
+    pub fn permission_mode(&self) -> String {
+        self.lock().permission_mode.clone()
+    }
+
+    pub fn previous_session_id(&self) -> Option<String> {
+        self.lock().previous_session_id.clone()
+    }
+
+    pub fn set_title(&self, title: Option<String>) {
+        self.lock().title = title;
+    }
+
+    pub fn set_model_effort(&self, model: Option<String>, effort: Option<String>) {
+        let mut g = self.lock();
+        g.model = model;
+        g.effort = effort;
+    }
+
+    pub fn set_permission_mode(&self, mode: String) {
+        self.lock().permission_mode = mode;
+    }
+
+    pub fn mark_closed(&self) {
+        let mut g = self.lock();
+        g.closed = true;
+        g.active = false;
+        g.turn_active = false;
+        g.pending = None;
+        g.in_progress = None;
+    }
+
+    pub async fn activate(&self, adapter: AnyAdapter, session_ref: String) {
+        *self.adapter.lock().await = Some(adapter);
+        let mut g = self.lock();
+        g.session_ref = session_ref;
+        g.active = true;
+        g.status = State::Idle;
+        g.turn_active = false;
+        g.pending = None;
+        g.in_progress = None;
+    }
+
+    pub async fn deactivate(&self) {
+        if let Some(mut a) = self.adapter.lock().await.take() {
+            a.close().await;
+        }
+        {
+            let mut g = self.lock();
+            g.active = false;
+            g.turn_active = false;
+            g.pending = None;
+            g.in_progress = None;
+        }
+        self.announce_closed();
+    }
+
+    pub async fn adapter(&self) -> tokio::sync::MutexGuard<'_, Option<AnyAdapter>> {
+        self.adapter.lock().await
+    }
+
+    /// Registra um evento: apenas eventos finais ganham `seq`, vao ao SQLite e atualizam o estado;
+    /// `MessageDelta` e `Raw` sao volateis (`seq: None`) e seguem somente ao vivo.
     pub fn push(&self, event: Event) {
         let mut g = self.lock();
+        if !event.is_persisted() {
+            if let Event::MessageDelta { id, role, text } = &event {
+                match &mut g.in_progress {
+                    Some((cur_id, cur_role, buf)) if cur_id == id && *cur_role == *role => buf.push_str(text),
+                    slot => *slot = Some((id.clone(), *role, text.clone())),
+                }
+            }
+            let _ = self.tx.send(Broadcast::Event { seq: None, event });
+            return;
+        }
+        // Se o adaptador terminou o turno sem emitir `message_final`, consolida os deltas aqui.
+        if matches!(event, Event::TurnFinished { .. })
+            && let Some((id, role, text)) = g.in_progress.take()
+            && !text.is_empty()
+        {
+            Self::push_persisted(&self.id, &self.db, &mut g, &self.tx, self.max_log, Event::MessageFinal { id, role, text });
+        }
+        Self::push_persisted(&self.id, &self.db, &mut g, &self.tx, self.max_log, event);
+    }
+
+    fn push_persisted(
+        session_id: &str,
+        db: &Db,
+        g: &mut Inner,
+        tx: &broadcast::Sender<Broadcast>,
+        max_log: usize,
+        event: Event,
+    ) {
         match &event {
+            Event::MessageFinal { id, .. } => {
+                if g.in_progress.as_ref().is_some_and(|(cur, _, _)| cur == id) {
+                    g.in_progress = None;
+                }
+            }
             Event::Status { state, .. } => {
                 g.status = *state;
-                // A CLI morreu: o turno nao pode mais terminar sozinho.
                 if *state == State::Error {
                     g.turn_active = false;
+                    g.in_progress = None;
                 }
             }
             Event::TurnFinished { .. } => {
                 g.turn_active = false;
                 g.pending = None;
+                g.in_progress = None;
             }
             Event::PermissionRequested { id, tool, detail, .. } => {
                 g.pending = Some(PendingPermission { id: id.clone(), tool: tool.clone(), detail: detail.clone() });
@@ -93,19 +285,19 @@ impl Session {
             Event::PermissionResolved { .. } => g.pending = None,
             _ => {}
         }
-        let logged = Logged { seq: g.next_seq, event };
+        let seq = g.next_seq;
         g.next_seq += 1;
-        g.log.push_back(logged.clone());
-        while g.log.len() > self.max_log {
-            g.log.pop_front();
-        }
-        // O envio acontece com o lock: quem assina (tambem sob o lock) nunca perde nem duplica eventos.
-        let _ = self.tx.send(Broadcast::Event(logged));
+        // Persiste no SQLite antes de entregar aos assinantes (specs/api/ipc-methods.md).
+        let _ = db.append_event(session_id, seq, &event, max_log);
+        let _ = tx.send(Broadcast::Event { seq: Some(seq), event });
     }
 
     /// Marca o inicio de um turno. `false` se ja havia um em andamento.
     pub fn begin_turn(&self) -> bool {
         let mut g = self.lock();
+        if !g.active || g.closed {
+            return false;
+        }
         !std::mem::replace(&mut g.turn_active, true)
     }
 
@@ -118,11 +310,18 @@ impl Session {
         let g = self.lock();
         SessionInfo {
             session_id: self.id.clone(),
+            workspace_id: g.workspace_id.clone(),
             cli: self.cli.clone(),
             cwd: self.cwd.clone(),
-            session_ref: self.session_ref.clone(),
-            state: SessionState::Active,
-            status: g.status,
+            session_ref: g.session_ref.clone(),
+            state: if g.active { SessionState::Active } else { SessionState::Inactive },
+            status: if g.active { Some(g.status) } else { None },
+            position: g.position,
+            title: g.title.clone(),
+            model: g.model.clone(),
+            effort: g.effort.clone(),
+            permission_mode: g.permission_mode.clone(),
+            previous_session_id: g.previous_session_id.clone(),
             last_seq: g.next_seq - 1,
             turn_active: g.turn_active,
             pending_permission: g.pending.clone(),
@@ -131,17 +330,24 @@ impl Session {
 
     pub fn subscribe(&self, from: u64) -> Snapshot {
         let g = self.lock();
-        let first_seq = g.log.front().map(|l| l.seq).unwrap_or(g.next_seq);
+        let (stored, first_seq, last_seq) = self.db.load_events(&self.id, from).unwrap_or((vec![], g.next_seq, g.next_seq - 1));
+        let replay = stored.into_iter().map(|e| Logged { seq: e.seq, event: e.event }).collect();
+        let pending_delta = g.in_progress.as_ref().map(|(id, role, text)| Event::MessageDelta {
+            id: id.clone(),
+            role: *role,
+            text: text.clone(),
+        });
         Snapshot {
-            replay: g.log.iter().filter(|l| l.seq > from).cloned().collect(),
+            replay,
+            pending_delta,
             first_seq,
-            last_seq: g.next_seq - 1,
+            last_seq,
             truncated: from + 1 < first_seq,
             live: self.tx.subscribe(),
         }
     }
 
-    /// Avisa os assinantes de que a sessao terminou.
+    /// Avisa os assinantes de que o processo desta sessao terminou.
     pub fn announce_closed(&self) {
         let _g = self.lock();
         let _ = self.tx.send(Broadcast::Closed);
@@ -154,12 +360,29 @@ mod tests {
     use luna_adapters::{Script, ScriptedAdapter};
 
     fn session(max_log: usize) -> Arc<Session> {
+        let db = Arc::new(Db::open(None).unwrap());
         let (a, _rx) = ScriptedAdapter::new("scripted", "/p", Script { session_ref: "r".into(), turns: vec![] });
-        Session::new("s1".into(), "scripted".into(), "/p".into(), "r".into(), a.into(), max_log, 64)
+        let row = SessionRow {
+            id: "s1".into(),
+            workspace_id: "w1".into(),
+            cli: "scripted".into(),
+            cli_session_id: "r".into(),
+            cwd: "/p".into(),
+            worktree_path: None,
+            title: None,
+            model: None,
+            effort: None,
+            permission_mode: "allow_all".into(),
+            previous_session_id: None,
+            position: 0,
+            created_at: 0,
+            closed_at: None,
+        };
+        Session::new_active(row, a.into(), db, max_log, 64)
     }
 
     fn texto(n: u32) -> Event {
-        Event::Raw { cli: "x".into(), payload: serde_json::json!({ "n": n }) }
+        Event::Status { state: State::Working, detail: Some(format!("s{n}")) }
     }
 
     #[test]
@@ -196,7 +419,6 @@ mod tests {
         assert_eq!((snap.first_seq, snap.last_seq, snap.truncated), (8, 10, true));
         assert!(!s.subscribe(7).truncated, "from = first_seq - 1 nao perde nada");
         assert!(s.subscribe(6).truncated);
-        // O seq continua crescendo: nao reinicia.
         s.push(texto(99));
         assert_eq!(s.info().last_seq, 11);
     }
@@ -204,21 +426,21 @@ mod tests {
     #[test]
     fn estado_derivado_dos_eventos() {
         let s = session(100);
-        assert_eq!(s.info().status, State::Idle);
+        assert_eq!(s.info().status, Some(State::Idle));
         assert!(s.begin_turn());
         assert!(!s.begin_turn(), "segundo turno enquanto um esta ativo e recusado");
         s.push(Event::Status { state: State::Working, detail: None });
         s.push(Event::PermissionRequested { id: "0".into(), tool: "edit".into(), detail: "a".into(), options: vec![] });
         s.push(Event::Status { state: State::WaitingPermission, detail: None });
         let i = s.info();
-        assert_eq!((i.status, i.turn_active), (State::WaitingPermission, true));
+        assert_eq!((i.status, i.turn_active), (Some(State::WaitingPermission), true));
         assert_eq!(i.pending_permission.as_ref().map(|p| p.id.as_str()), Some("0"));
         s.push(Event::PermissionResolved { id: "0".into(), decision: "approve".into() });
         assert!(s.info().pending_permission.is_none());
         s.push(Event::TurnFinished { ok: true, error: None });
         s.push(Event::Status { state: State::Idle, detail: None });
         let i = s.info();
-        assert_eq!((i.status, i.turn_active), (State::Idle, false));
+        assert_eq!((i.status, i.turn_active), (Some(State::Idle), false));
         assert!(s.begin_turn(), "depois do turno, um novo pode comecar");
     }
 
@@ -250,8 +472,8 @@ mod tests {
         s.push(texto(2));
         assert_eq!(snap.replay.len(), 1);
         match snap.live.try_recv().unwrap() {
-            Broadcast::Event(l) => assert_eq!(l.seq, 2),
-            Broadcast::Closed => panic!("nao era para fechar"),
+            Broadcast::Event { seq: Some(2), .. } => {}
+            other => panic!("esperava seq 2, veio {other:?}"),
         }
         assert!(snap.live.try_recv().is_err(), "nada alem do seq 2");
     }

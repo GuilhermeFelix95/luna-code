@@ -9,6 +9,7 @@ pub use translate::{PermKind, PermissionReply, RequestOutcome, Translator};
 
 use crate::{process::{command, resolve_command}, record::Recorder, rpc::Rpc, Adapter, Error, Result};
 use luna_protocol::{
+    api::ModelInfo,
     jsonrpc::{classify, id_key, Incoming},
     Decision, Event, State,
 };
@@ -104,6 +105,32 @@ impl CodexAdapter {
         Ok((Self { opts, rpc, translator, tx, child, thread_id: None, initialized: false }, rx))
     }
 
+    /// Consulta os modelos via `model/list` do `codex app-server` e encerra o processo em seguida.
+    pub async fn probe_models(opts: CodexOptions) -> Result<Vec<ModelInfo>> {
+        let (mut adapter, _rx) = Self::spawn(opts)?;
+        let res = async {
+            adapter.initialize().await?;
+            let mut models = vec![];
+            let mut cursor: Option<String> = None;
+            loop {
+                let params = match &cursor {
+                    Some(c) => json!({ "cursor": c }),
+                    None => json!({}),
+                };
+                let r = adapter.rpc.request("model/list", params, HANDSHAKE_TIMEOUT).await?;
+                models.extend(Translator::models_from_list(&r)?);
+                match r["nextCursor"].as_str() {
+                    Some(next) if !next.is_empty() => cursor = Some(next.to_string()),
+                    _ => break,
+                }
+            }
+            Ok(models)
+        }
+        .await;
+        adapter.close().await;
+        res
+    }
+
     async fn initialize(&mut self) -> Result<()> {
         if self.initialized {
             return Ok(());
@@ -178,11 +205,33 @@ impl Adapter for CodexAdapter {
 
     async fn prompt(&mut self, text: &str) -> Result<()> {
         let thread_id = self.thread_id()?.to_string();
-        let mut params = json!({ "threadId": thread_id, "input": [{ "type": "text", "text": text, "text_elements": [] }] });
+        let mut params = json!({
+            "threadId": thread_id,
+            "input": [{ "type": "text", "text": text, "text_elements": [] }],
+            "approvalPolicy": self.opts.approval_policy,
+        });
+        if let Some(m) = &self.opts.model {
+            params["model"] = json!(m);
+        }
         if let Some(e) = &self.opts.effort {
             params["effort"] = json!(e);
         }
         self.rpc.request("turn/start", params, HANDSHAKE_TIMEOUT).await?;
+        Ok(())
+    }
+
+    async fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<()> {
+        self.opts.model = Some(model.to_string());
+        self.opts.effort = effort.map(str::to_string);
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, mode: &str) -> Result<()> {
+        self.opts.approval_policy = match mode {
+            "ask" => "on-request".into(),
+            "allow_all" => "never".into(),
+            other => return Err(Error::Unsupported(format!("modo de permissao invalido: {other}"))),
+        };
         Ok(())
     }
 

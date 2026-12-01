@@ -2,7 +2,7 @@
 //! uma CLI de verdade e para gravar fixtures com `--record`.
 //!
 //!   cargo run -p luna-adapters --example acp_session -- --cli opencode --cwd <pasta> \
-//!       --prompt "texto" [--permission approve|deny|cancel] [--resume REF] [--record arquivo.jsonl] [--raw]
+//!       --prompt "texto" [--model ID] [--effort LEVEL] [--permission approve|deny|cancel] [--resume REF] [--record arquivo.jsonl] [--raw]
 
 use luna_adapters::{AcpAdapter, AcpOptions, Adapter};
 use luna_protocol::{Decision, Event};
@@ -18,9 +18,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cwd = PathBuf::from(arg("--cwd").ok_or("faltou --cwd")?);
     let prompt = arg("--prompt").ok_or("faltou --prompt")?;
     let mut opts = match arg("--cli").as_deref() {
-        Some("gemini") => AcpOptions::gemini(cwd),
+        Some("antigravity") => AcpOptions::antigravity(cwd),
         _ => AcpOptions::opencode(cwd),
     };
+    opts.model = arg("--model");
+    opts.effort = arg("--effort");
     opts.record_to = arg("--record").map(PathBuf::from);
     let decision = match arg("--permission").as_deref() {
         Some("deny") => Decision::Deny,

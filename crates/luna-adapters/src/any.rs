@@ -74,6 +74,24 @@ impl Adapter for AnyAdapter {
         }
     }
 
+    async fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<()> {
+        match self {
+            Self::Acp(a) => a.set_model(model, effort).await,
+            Self::Claude(a) => a.set_model(model, effort).await,
+            Self::Codex(a) => a.set_model(model, effort).await,
+            Self::Scripted(a) => a.set_model(model, effort).await,
+        }
+    }
+
+    async fn set_permission_mode(&mut self, mode: &str) -> Result<()> {
+        match self {
+            Self::Acp(a) => a.set_permission_mode(mode).await,
+            Self::Claude(a) => a.set_permission_mode(mode).await,
+            Self::Codex(a) => a.set_permission_mode(mode).await,
+            Self::Scripted(a) => a.set_permission_mode(mode).await,
+        }
+    }
+
     async fn interrupt(&mut self) -> Result<()> {
         match self {
             Self::Acp(a) => a.interrupt().await,

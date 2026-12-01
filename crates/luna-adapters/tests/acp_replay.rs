@@ -14,10 +14,18 @@ use luna_protocol::{
     Decision, Event, State,
 };
 use serde_json::Value;
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp/opencode-1.19.6")
+    dir_of("opencode-1.19.6")
+}
+
+fn dir_of(fixture: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp").join(fixture)
 }
 
 fn decision_of(outcome: &Value, options: &[(String, String)]) -> Decision {
@@ -36,8 +44,12 @@ fn decision_of(outcome: &Value, options: &[(String, String)]) -> Decision {
 
 /// Reproduz a gravacao e devolve os eventos do Luna, na ordem em que o adaptador os emitiria.
 fn replay(name: &str) -> Vec<Event> {
-    let text = fs::read_to_string(dir().join(format!("{name}.jsonl"))).unwrap_or_else(|e| panic!("fixture {name}: {e}"));
-    let mut t = Translator::new("opencode");
+    replay_in(&dir(), "opencode", name)
+}
+
+fn replay_in(dir: &Path, cli: &str, name: &str) -> Vec<Event> {
+    let text = fs::read_to_string(dir.join(format!("{name}.jsonl"))).unwrap_or_else(|e| panic!("fixture {name}: {e}"));
+    let mut t = Translator::new(cli);
     let mut events = vec![];
     let mut prompt_id = None;
     let mut options_by_request: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -104,7 +116,11 @@ fn as_lines(events: &[Event]) -> String {
 /// Confere (ou regenera) a referencia `<nome>.events.jsonl`. Compara `Event` deserializado para
 /// nao depender da ordem de chaves em `Value` (o `gpui` no workspace ativa `preserve_order` no `serde_json`).
 fn check_golden(name: &str, events: &[Event]) {
-    let path = dir().join(format!("{name}.events.jsonl"));
+    check_golden_in(&dir(), name, events)
+}
+
+fn check_golden_in(dir: &Path, name: &str, events: &[Event]) {
+    let path = dir.join(format!("{name}.events.jsonl"));
     let atual = as_lines(events);
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         fs::write(&path, &atual).unwrap();
@@ -171,4 +187,47 @@ fn pedido_de_arquivo_nao_suportado_nao_derruba_a_sessao() {
         "o pedido nao suportado deve aparecer como raw"
     );
     assert!(ev.contains(&Event::TurnFinished { ok: true, error: None }));
+}
+
+/// Sessao real do Antigravity 1.5.21 (`agy acp`): o mesmo adaptador ACP traduz a CLI nova.
+#[test]
+fn antigravity_streaming_sem_ferramentas() {
+    let d = dir_of("antigravity-1.5.21");
+    let ev = replay_in(&d, "antigravity", "stream");
+    assert_turno_bem_formado(&ev);
+    assert!(ev.iter().any(|e| matches!(e, Event::MessageFinal { text, .. } if text == "OK")), "mensagem final OK: {ev:?}");
+    assert!(ev.contains(&Event::TurnFinished { ok: true, error: None }));
+    check_golden_in(&d, "stream", &ev);
+}
+
+#[test]
+fn antigravity_permissao_aprovada() {
+    let d = dir_of("antigravity-1.5.21");
+    let ev = replay_in(&d, "antigravity", "permission-approve");
+    assert_turno_bem_formado(&ev);
+    assert!(ev.iter().any(|e| matches!(e, Event::PermissionRequested { tool, .. } if tool == "run_command")));
+    assert!(ev.iter().any(|e| matches!(e, Event::PermissionResolved { decision, .. } if decision == "approve")));
+    assert!(ev.iter().any(|e| matches!(e, Event::ToolFinished { status, .. } if status == "completed")));
+    assert!(ev.iter().any(|e| matches!(e, Event::MessageFinal { text, .. } if text.contains("ok-teste"))));
+    check_golden_in(&d, "permission-approve", &ev);
+}
+
+#[test]
+fn antigravity_permissao_negada() {
+    let d = dir_of("antigravity-1.5.21");
+    let ev = replay_in(&d, "antigravity", "permission-deny");
+    assert_turno_bem_formado(&ev);
+    assert!(ev.iter().any(|e| matches!(e, Event::PermissionResolved { decision, .. } if decision == "deny")));
+    assert!(ev.iter().any(|e| matches!(e, Event::ToolFinished { status, .. } if status == "failed")), "negar faz a ferramenta falhar");
+    assert!(!ev.iter().any(|e| matches!(e, Event::ToolFinished { status, .. } if status == "completed")), "nada deve ter sido concluido");
+    check_golden_in(&d, "permission-deny", &ev);
+}
+
+#[test]
+fn antigravity_retomada_com_contexto() {
+    let d = dir_of("antigravity-1.5.21");
+    let ev = replay_in(&d, "antigravity", "resume");
+    assert_turno_bem_formado(&ev);
+    assert!(ev.iter().any(|e| matches!(e, Event::MessageFinal { text, .. } if text.contains("OK"))));
+    check_golden_in(&d, "resume", &ev);
 }

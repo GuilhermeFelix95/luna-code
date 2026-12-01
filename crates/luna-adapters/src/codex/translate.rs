@@ -3,7 +3,7 @@
 //! Protocolo gerado pelo proprio binario: `codex app-server generate-json-schema`.
 
 use crate::{Error, Result};
-use luna_protocol::{jsonrpc::id_key, Decision, Event, Role, State};
+use luna_protocol::{api::ModelInfo, jsonrpc::id_key, Decision, Event, Role, State};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -45,6 +45,34 @@ impl Translator {
 
     pub fn current_turn(&self) -> Option<&str> {
         self.current_turn.as_deref()
+    }
+
+    /// Extrai modelos da resposta `model/list` do `codex app-server`, descartando modelos `hidden`.
+    pub fn models_from_list(result: &Value) -> Result<Vec<ModelInfo>> {
+        let data = result["data"]
+            .as_array()
+            .ok_or_else(|| Error::Protocol(format!("model/list sem data: {result}")))?;
+        let mut out = vec![];
+        for item in data {
+            if item["hidden"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let Some(id) = item["model"].as_str().or_else(|| item["id"].as_str()) else {
+                continue;
+            };
+            let name = item["displayName"].as_str().unwrap_or(id).to_string();
+            let default = item["isDefault"].as_bool().unwrap_or(false);
+            let efforts = item["supportedReasoningEfforts"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| e["reasoningEffort"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push(ModelInfo { id: id.to_string(), name, default, efforts });
+        }
+        Ok(out)
     }
 
     /// Notificacao do Codex -> eventos do Luna. Metodo desconhecido vira `Raw`, nunca erro.
@@ -307,5 +335,37 @@ mod tests {
 
         let unsupported = t.on_request(&json!(9), "item/permissions/requestApproval", &json!({}));
         assert_eq!(unsupported.error_reply, Some((-32601, "nao suportado pelo Luna")));
+    }
+
+    #[test]
+    fn model_list_descarta_hidden_e_extrai_efforts() {
+        let resp = json!({
+            "data": [
+                {
+                    "id": "gpt-5.3-codex",
+                    "model": "gpt-5.3-codex",
+                    "displayName": "GPT-5.3 Codex",
+                    "hidden": false,
+                    "isDefault": true,
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "low", "description": "fast" },
+                        { "reasoningEffort": "high", "description": "deep" }
+                    ]
+                },
+                {
+                    "id": "interno",
+                    "model": "interno",
+                    "displayName": "Hidden",
+                    "hidden": true,
+                    "isDefault": false,
+                    "supportedReasoningEfforts": []
+                }
+            ]
+        });
+        let models = Translator::models_from_list(&resp).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gpt-5.3-codex");
+        assert!(models[0].default);
+        assert_eq!(models[0].efforts, vec!["low", "high"]);
     }
 }

@@ -1,0 +1,17 @@
+{"type":"status","state":"working","detail":null}
+{"type":"raw","cli":"antigravity","payload":{"availableCommands":[],"sessionUpdate":"available_commands_update"}}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"usage_update","size":1048576,"used":0}}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"session_info_update","title":"Execute Echo Command Result"}}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"usage_update","size":1048576,"used":10548}}
+{"type":"tool_started","id":"call_15013820375103945292","name":"run_command","input":{"CommandLine":"echo ok-teste","WaitMsBeforeAsync":5000,"toolSummary":"Echo ok-teste"}}
+{"type":"permission_requested","id":"1","tool":"run_command","detail":"echo ok-teste","options":["approve","approve_session","deny","cancel"]}
+{"type":"status","state":"waiting_permission","detail":null}
+{"type":"permission_resolved","id":"1","decision":"approve"}
+{"type":"status","state":"working","detail":null}
+{"type":"tool_finished","id":"call_15013820375103945292","status":"completed","output":"Created At: 2026-12-01T18:35:46-03:00\nCompleted At: 2026-12-01T18:35:47-03:00\nCommand exited with code 0.\n\nCommand output:\nok-teste\r\n"}
+{"type":"message_delta","id":"a1","role":"assistant","text":"O comando `echo ok-teste` foi executado com"}
+{"type":"message_delta","id":"a1","role":"assistant","text":" sucesso (código de saída `0`) e retornou:\n\n```\nok-teste\n```"}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"usage_update","size":1048576,"used":10692}}
+{"type":"message_final","id":"a1","role":"assistant","text":"O comando `echo ok-teste` foi executado com sucesso (código de saída `0`) e retornou:\n\n```\nok-teste\n```"}
+{"type":"turn_finished","ok":true,"error":null}
+{"type":"status","state":"idle","detail":null}

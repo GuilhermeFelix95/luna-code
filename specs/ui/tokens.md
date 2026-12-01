@@ -31,7 +31,8 @@ Fundações aprovadas no Mockup v9 (Dark AMOLED e Light), seguindo `DESIGN.md`. 
   - Claude Code: starburst oficial (`#D97757`, `@lobehub/icons`).
   - Codex: nó oficial da OpenAI (`#10A37F`, Simple Icons `openai`).
   - OpenCode: marca oficial `anomalyco/opencode` (`fill-rule="evenodd"`).
-  - Gemini: estrela de 4 pontas oficial (`#4E8CFF`, Simple Icons `googlegemini`).
+  - Gemini: estrela de 4 pontas oficial (`#4E8CFF`, Simple Icons `googlegemini`). **Obsoleto**: a CLI `gemini` foi substituída por `antigravity`.
+  - Antigravity: marcador neutro (`A` em `bg-surface-elevated` com `text-primary`, aprovado no Mockup v10; não usar o ícone do Gemini).
 
 ## 3. Regras de Interação
 

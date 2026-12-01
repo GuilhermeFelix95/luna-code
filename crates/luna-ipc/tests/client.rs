@@ -67,7 +67,7 @@ async fn chamada_tipada_erro_do_daemon_e_notificacao_intercalada() {
     let n = timeout(Duration::from_secs(5), notifs.recv()).await.unwrap().unwrap();
     match n.parse() {
         ServerMessage::Event(e) => {
-            assert_eq!((e.session_id.as_str(), e.seq), ("s1", 5));
+            assert_eq!((e.session_id.as_str(), e.seq), ("s1", Some(5)));
             assert!(matches!(e.event, Event::Status { .. }));
         }
         outro => panic!("esperava Event, veio {outro:?}"),

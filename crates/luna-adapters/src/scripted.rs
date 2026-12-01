@@ -123,6 +123,17 @@ impl Adapter for ScriptedAdapter {
         }
     }
 
+    async fn set_model(&mut self, _model: &str, _effort: Option<&str>) -> Result<()> {
+        if !self.started {
+            return Err(Error::State("sessao nao iniciada".into()));
+        }
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: &str) -> Result<()> {
+        Ok(())
+    }
+
     async fn interrupt(&mut self) -> Result<()> {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(p) = pending {

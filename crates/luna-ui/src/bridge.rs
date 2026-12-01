@@ -1,22 +1,27 @@
 //! Ponte entre a thread do GPUI e o daemon (`luna`) via `luna_ipc::Client` tipado.
 
-use crate::models;
+use crate::models::CliErrorInfo;
 use luna_ipc::{client::ServerMessage, Client, Endpoint};
 use luna_protocol::{
-    api::{SessionCreateParams, SessionInfo},
+    api::{ModelInfo, SessionCreateParams, SessionInfo, WorkspaceInfo, WorkspaceUpdateParams},
     Decision, Event,
 };
-use std::{collections::HashMap, io, path::PathBuf, time::Duration};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
+pub const CLIS: [&str; 4] = ["claude", "codex", "opencode", "antigravity"];
+
 pub enum BridgeCmd {
-    CreateSession {
-        cli: String,
-        cwd: String,
-        model: Option<String>,
-        effort: Option<String>,
-        allow_all: bool,
-    },
+    OpenWorkspace { path: String },
+    SelectWorkspace { workspace_id: String },
+    CloseWorkspace { workspace_id: String },
+    SelectSessionTab { workspace_id: String, session_id: String },
+    CreateSession { cli: String, cwd: String, workspace_id: Option<String> },
+    ResumeSession { session_id: String, cli: String, cwd: String, session_ref: String },
+    LoadModels { cli: String, refresh: bool },
+    SetModel { session_id: String, model: String, effort: Option<String> },
+    SetPermissionMode { session_id: String, mode: String },
+    RenameSession { session_id: String, title: String },
     Prompt { session_id: String, text: String },
     Interrupt { session_id: String },
     RespondPermission { session_id: String, id: String, decision: Decision },
@@ -24,26 +29,53 @@ pub enum BridgeCmd {
 }
 
 pub enum BridgeMsg {
-    Connected { daemon_version: String, sessions: Vec<SessionInfo> },
-    ModelsLoaded(HashMap<String, Vec<String>>),
-    SessionCreated { session: SessionInfo },
-    DaemonEvent { session_id: String, seq: u64, event: Event },
-    SessionClosed { session_id: String },
+    Connected {
+        daemon_version: String,
+        workspaces: Vec<WorkspaceInfo>,
+        active_workspace_id: Option<String>,
+        sessions: Vec<SessionInfo>,
+    },
+    ModelsLoaded {
+        cli: String,
+        result: Result<Vec<ModelInfo>, CliErrorInfo>,
+    },
+    WorkspaceOpened {
+        workspace: WorkspaceInfo,
+    },
+    WorkspaceClosed {
+        workspace_id: String,
+    },
+    SessionCreated {
+        session: SessionInfo,
+    },
+    CreateSessionFailed {
+        error: CliErrorInfo,
+    },
+    SessionResumedNative {
+        session: SessionInfo,
+    },
+    SessionResumedPlanB {
+        old_session_id: String,
+        new_session: SessionInfo,
+    },
+    ResumeFailed {
+        session_id: String,
+        error: CliErrorInfo,
+    },
+    DaemonEvent {
+        session_id: String,
+        seq: Option<u64>,
+        event: Event,
+    },
+    SessionClosed {
+        session_id: String,
+    },
     EventsLagged,
     Error(String),
 }
 
 pub fn spawn_bridge(ui_tx: async_channel::Sender<BridgeMsg>) -> mpsc::UnboundedSender<BridgeCmd> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let models_tx = ui_tx.clone();
-    std::thread::Builder::new()
-        .name("luna-model-discovery".into())
-        .spawn(move || {
-            let discovered = models::discover_all();
-            let _ = models_tx.send_blocking(BridgeMsg::ModelsLoaded(discovered));
-        })
-        .ok();
-
     std::thread::Builder::new()
         .name("luna-ipc-bridge".into())
         .spawn(move || {
@@ -111,6 +143,7 @@ async fn run_bridge(mut cmds: mpsc::UnboundedReceiver<BridgeCmd>, ui: async_chan
             return;
         }
     };
+    let client = Arc::new(client);
 
     let hello = match client.hello("luna-app", env!("CARGO_PKG_VERSION")).await {
         Ok(h) => h,
@@ -120,16 +153,34 @@ async fn run_bridge(mut cmds: mpsc::UnboundedReceiver<BridgeCmd>, ui: async_chan
         }
     };
 
+    let ws_list = client.workspace_list(false).await.unwrap_or(luna_protocol::api::WorkspaceListResult {
+        workspaces: Vec::new(),
+        active_workspace_id: None,
+    });
     let sessions = client.session_list().await.unwrap_or_default();
+
+    // Assina primeiro o historico de sessoes anteriores (plano B) e depois as sessoes atuais.
+    for s in &sessions {
+        if let Some(prev) = &s.previous_session_id {
+            let _ = client.events_subscribe(prev, 0).await;
+        }
+    }
     for s in &sessions {
         let _ = client.events_subscribe(&s.session_id, 0).await;
     }
+
     let _ = ui
         .send(BridgeMsg::Connected {
             daemon_version: hello.daemon_version,
+            workspaces: ws_list.workspaces,
+            active_workspace_id: ws_list.active_workspace_id,
             sessions,
         })
         .await;
+
+    for cli in CLIS {
+        spawn_models_query(client.clone(), cli.to_string(), false, ui.clone());
+    }
 
     loop {
         tokio::select! {
@@ -154,41 +205,185 @@ async fn run_bridge(mut cmds: mpsc::UnboundedReceiver<BridgeCmd>, ui: async_chan
             }
             cmd = cmds.recv() => {
                 let Some(cmd) = cmd else { break };
-                handle_cmd(&client, cmd, &ui).await;
+                handle_cmd(client.clone(), cmd, ui.clone()).await;
             }
         }
     }
 }
 
-async fn handle_cmd(client: &Client, cmd: BridgeCmd, ui: &async_channel::Sender<BridgeMsg>) {
+fn spawn_models_query(client: Arc<Client>, cli: String, refresh: bool, ui: async_channel::Sender<BridgeMsg>) {
+    tokio::spawn(async move {
+        let result = client
+            .models_list(&cli, None, refresh)
+            .await
+            .map_err(|e| CliErrorInfo::from_call_error(&e));
+        let _ = ui.send(BridgeMsg::ModelsLoaded { cli, result }).await;
+    });
+}
+
+async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Sender<BridgeMsg>) {
     match cmd {
-        BridgeCmd::CreateSession { cli, cwd, model, effort, allow_all } => {
-            let params = SessionCreateParams {
-                cli,
-                cwd,
-                model,
-                effort,
-                permission_mode: Some(if allow_all { "allow_all" } else { "ask" }.into()),
-            };
-            match client.session_create_with(params).await {
-                Ok(created) => {
-                    let _ = client.events_subscribe(&created.session_id, 0).await;
-                    let info = SessionInfo {
-                        session_id: created.session_id,
-                        cli: created.cli,
-                        cwd: created.cwd,
-                        session_ref: created.session_ref,
-                        state: luna_protocol::api::SessionState::Active,
-                        status: luna_protocol::State::Idle,
-                        last_seq: 0,
-                        turn_active: false,
-                        pending_permission: None,
-                    };
-                    let _ = ui.send(BridgeMsg::SessionCreated { session: info }).await;
+        BridgeCmd::OpenWorkspace { path } => match client.workspace_open(&path).await {
+            Ok(ws) => {
+                let _ = client
+                    .workspace_update(WorkspaceUpdateParams {
+                        workspace_id: ws.workspace_id.clone(),
+                        active: Some(true),
+                        position: None,
+                        active_session_id: None,
+                        session_order: None,
+                    })
+                    .await;
+                let _ = ui.send(BridgeMsg::WorkspaceOpened { workspace: ws }).await;
+            }
+            Err(e) => {
+                let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
+            }
+        },
+        BridgeCmd::SelectWorkspace { workspace_id } => {
+            let _ = client
+                .workspace_update(WorkspaceUpdateParams {
+                    workspace_id,
+                    active: Some(true),
+                    position: None,
+                    active_session_id: None,
+                    session_order: None,
+                })
+                .await;
+        }
+        BridgeCmd::CloseWorkspace { workspace_id } => match client.workspace_close(&workspace_id).await {
+            Ok(()) => {
+                let _ = ui.send(BridgeMsg::WorkspaceClosed { workspace_id }).await;
+            }
+            Err(e) => {
+                let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
+            }
+        },
+        BridgeCmd::SelectSessionTab { workspace_id, session_id } => {
+            let _ = client
+                .workspace_update(WorkspaceUpdateParams {
+                    workspace_id,
+                    active: None,
+                    position: None,
+                    active_session_id: Some(Some(session_id)),
+                    session_order: None,
+                })
+                .await;
+        }
+        BridgeCmd::CreateSession { cli, cwd, workspace_id } => {
+            tokio::spawn(async move {
+                let params = SessionCreateParams {
+                    cli: cli.clone(),
+                    cwd,
+                    workspace_id,
+                    model: None,
+                    effort: None,
+                    permission_mode: None,
+                };
+                match client.session_create_with(params).await {
+                    Ok(created) => {
+                        let _ = client.events_subscribe(&created.session_id, 0).await;
+                        let info = client
+                            .session_list_in(Some(&created.workspace_id))
+                            .await
+                            .ok()
+                            .and_then(|list| list.into_iter().find(|s| s.session_id == created.session_id))
+                            .unwrap_or_else(|| SessionInfo {
+                                session_id: created.session_id,
+                                workspace_id: created.workspace_id,
+                                cli: created.cli,
+                                cwd: created.cwd,
+                                session_ref: created.session_ref,
+                                state: luna_protocol::api::SessionState::Active,
+                                status: Some(luna_protocol::State::Idle),
+                                position: 0,
+                                title: None,
+                                model: None,
+                                effort: None,
+                                permission_mode: "allow_all".into(),
+                                previous_session_id: None,
+                                last_seq: 0,
+                                turn_active: false,
+                                pending_permission: None,
+                            });
+                        let _ = ui.send(BridgeMsg::SessionCreated { session: info }).await;
+                    }
+                    Err(e) => {
+                        let _ = ui
+                            .send(BridgeMsg::CreateSessionFailed {
+                                error: CliErrorInfo::from_call_error(&e),
+                            })
+                            .await;
+                    }
                 }
-                Err(e) => {
-                    let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
+            });
+        }
+        BridgeCmd::ResumeSession { session_id, cli, cwd, session_ref } => {
+            tokio::spawn(async move {
+                match client.session_resume(&cli, &cwd, &session_ref).await {
+                    Ok(resumed) => {
+                        let info = client
+                            .session_list_in(Some(&resumed.workspace_id))
+                            .await
+                            .ok()
+                            .and_then(|list| list.into_iter().find(|s| s.session_id == resumed.session_id))
+                            .unwrap_or_else(|| SessionInfo {
+                                session_id: resumed.session_id.clone(),
+                                workspace_id: resumed.workspace_id.clone(),
+                                cli: resumed.cli.clone(),
+                                cwd: resumed.cwd.clone(),
+                                session_ref: resumed.session_ref.clone(),
+                                state: luna_protocol::api::SessionState::Active,
+                                status: Some(luna_protocol::State::Idle),
+                                position: 0,
+                                title: None,
+                                model: None,
+                                effort: None,
+                                permission_mode: "allow_all".into(),
+                                previous_session_id: resumed.previous_session_id.clone(),
+                                last_seq: 0,
+                                turn_active: false,
+                                pending_permission: None,
+                            });
+                        let _ = client.events_subscribe(&resumed.session_id, 0).await;
+                        if resumed.previous_session_id.is_some() {
+                            let _ = ui
+                                .send(BridgeMsg::SessionResumedPlanB {
+                                    old_session_id: session_id,
+                                    new_session: info,
+                                })
+                                .await;
+                        } else {
+                            let _ = ui.send(BridgeMsg::SessionResumedNative { session: info }).await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ui
+                            .send(BridgeMsg::ResumeFailed {
+                                session_id,
+                                error: CliErrorInfo::from_call_error(&e),
+                            })
+                            .await;
+                    }
                 }
+            });
+        }
+        BridgeCmd::LoadModels { cli, refresh } => {
+            spawn_models_query(client, cli, refresh, ui);
+        }
+        BridgeCmd::SetModel { session_id, model, effort } => {
+            if let Err(e) = client.session_set_model(&session_id, &model, effort.as_deref()).await {
+                let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
+            }
+        }
+        BridgeCmd::SetPermissionMode { session_id, mode } => {
+            if let Err(e) = client.session_set_permission_mode(&session_id, &mode).await {
+                let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
+            }
+        }
+        BridgeCmd::RenameSession { session_id, title } => {
+            if let Err(e) = client.session_rename(&session_id, &title).await {
+                let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
             }
         }
         BridgeCmd::Prompt { session_id, text } => {

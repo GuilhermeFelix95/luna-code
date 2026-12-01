@@ -1,0 +1,13 @@
+{"type":"status","state":"working","detail":null}
+{"type":"raw","cli":"antigravity","payload":{"availableCommands":[],"sessionUpdate":"available_commands_update"}}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"usage_update","size":1048576,"used":0}}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"session_info_update","title":"Run Command Echo Ok Negado"}}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"usage_update","size":1048576,"used":10546}}
+{"type":"tool_started","id":"call_1805399414400019297","name":"run_command","input":{"CommandLine":"echo ok-negado","WaitMsBeforeAsync":5000,"toolSummary":"Echo ok-negado"}}
+{"type":"permission_requested","id":"1","tool":"run_command","detail":"echo ok-negado","options":["approve","approve_session","deny","cancel"]}
+{"type":"status","state":"waiting_permission","detail":null}
+{"type":"permission_resolved","id":"1","decision":"deny"}
+{"type":"status","state":"working","detail":null}
+{"type":"tool_finished","id":"call_1805399414400019297","status":"failed","output":"permission check failed for unsandboxed \"echo ok-negado\": user denied permission to run command:\necho ok-negado\nDo not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action."}
+{"type":"turn_finished","ok":true,"error":null}
+{"type":"status","state":"idle","detail":null}

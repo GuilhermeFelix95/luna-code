@@ -162,6 +162,7 @@ impl Client {
         self.session_create_with(SessionCreateParams {
             cli: cli.into(),
             cwd: cwd.into(),
+            workspace_id: None,
             model: None,
             effort: None,
             permission_mode: None,
@@ -173,12 +174,17 @@ impl Client {
         self.call(method::SESSION_CREATE, &params).await
     }
 
-    pub async fn session_resume(&self, cli: &str, cwd: &str, session_ref: &str) -> Result<SessionCreated, CallError> {
+    pub async fn session_resume(&self, cli: &str, cwd: &str, session_ref: &str) -> Result<SessionResumed, CallError> {
         self.call(method::SESSION_RESUME, &SessionResumeParams { cli: cli.into(), cwd: cwd.into(), session_ref: session_ref.into() }).await
     }
 
     pub async fn session_list(&self) -> Result<Vec<SessionInfo>, CallError> {
-        Ok(self.call::<_, SessionListResult>(method::SESSION_LIST, &json!({})).await?.sessions)
+        self.session_list_in(None).await
+    }
+
+    pub async fn session_list_in(&self, workspace_id: Option<&str>) -> Result<Vec<SessionInfo>, CallError> {
+        let p = SessionListParams { workspace_id: workspace_id.map(str::to_string) };
+        Ok(self.call::<_, SessionListResult>(method::SESSION_LIST, &p).await?.sessions)
     }
 
     pub async fn session_prompt(&self, session_id: &str, text: &str) -> Result<(), CallError> {
@@ -189,8 +195,44 @@ impl Client {
         self.call::<_, OkResult>(method::SESSION_INTERRUPT, &SessionIdParams { session_id: session_id.into() }).await.map(|_| ())
     }
 
+    pub async fn session_set_model(&self, session_id: &str, model: &str, effort: Option<&str>) -> Result<(), CallError> {
+        let p = SessionSetModelParams { session_id: session_id.into(), model: model.into(), effort: effort.map(str::to_string) };
+        self.call::<_, OkResult>(method::SESSION_SET_MODEL, &p).await.map(|_| ())
+    }
+
+    pub async fn session_set_permission_mode(&self, session_id: &str, mode: &str) -> Result<(), CallError> {
+        let p = SessionSetPermissionModeParams { session_id: session_id.into(), mode: mode.into() };
+        self.call::<_, OkResult>(method::SESSION_SET_PERMISSION_MODE, &p).await.map(|_| ())
+    }
+
+    pub async fn session_rename(&self, session_id: &str, title: &str) -> Result<(), CallError> {
+        let p = SessionRenameParams { session_id: session_id.into(), title: title.into() };
+        self.call::<_, OkResult>(method::SESSION_RENAME, &p).await.map(|_| ())
+    }
+
     pub async fn session_close(&self, session_id: &str) -> Result<(), CallError> {
         self.call::<_, OkResult>(method::SESSION_CLOSE, &SessionIdParams { session_id: session_id.into() }).await.map(|_| ())
+    }
+
+    pub async fn models_list(&self, cli: &str, cwd: Option<&str>, refresh: bool) -> Result<Vec<ModelInfo>, CallError> {
+        let p = ModelsListParams { cli: cli.into(), cwd: cwd.map(str::to_string), refresh };
+        Ok(self.call::<_, ModelsListResult>(method::MODELS_LIST, &p).await?.models)
+    }
+
+    pub async fn workspace_open(&self, path: &str) -> Result<WorkspaceInfo, CallError> {
+        Ok(self.call::<_, WorkspaceResult>(method::WORKSPACE_OPEN, &WorkspaceOpenParams { path: path.into() }).await?.workspace)
+    }
+
+    pub async fn workspace_list(&self, include_closed: bool) -> Result<WorkspaceListResult, CallError> {
+        self.call(method::WORKSPACE_LIST, &WorkspaceListParams { include_closed }).await
+    }
+
+    pub async fn workspace_update(&self, params: WorkspaceUpdateParams) -> Result<WorkspaceInfo, CallError> {
+        Ok(self.call::<_, WorkspaceResult>(method::WORKSPACE_UPDATE, &params).await?.workspace)
+    }
+
+    pub async fn workspace_close(&self, workspace_id: &str) -> Result<(), CallError> {
+        self.call::<_, OkResult>(method::WORKSPACE_CLOSE, &WorkspaceCloseParams { workspace_id: workspace_id.into() }).await.map(|_| ())
     }
 
     pub async fn permission_respond(&self, session_id: &str, id: &str, decision: Decision) -> Result<(), CallError> {

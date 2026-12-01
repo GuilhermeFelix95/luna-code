@@ -1,0 +1,9 @@
+{"type":"status","state":"working","detail":null}
+{"type":"raw","cli":"antigravity","payload":{"availableCommands":[],"sessionUpdate":"available_commands_update"}}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"usage_update","size":1048576,"used":0}}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"session_info_update","title":"Reply With Only OK"}}
+{"type":"message_delta","id":"a1","role":"assistant","text":"OK"}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"usage_update","size":1048576,"used":10554}}
+{"type":"message_final","id":"a1","role":"assistant","text":"OK"}
+{"type":"turn_finished","ok":true,"error":null}
+{"type":"status","state":"idle","detail":null}
