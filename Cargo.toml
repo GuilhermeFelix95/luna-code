@@ -20,6 +20,9 @@ luna-core = { path = "crates/luna-core" }
 # Terceiros: versoes definidas num lugar so.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", default-features = false }
+libc = "0.2"
+windows-sys = "0.61"
 
 [workspace.lints.cargo]
 # As dependencias entre crates foram declaradas antes do codigo (para a regra de arquitetura ja

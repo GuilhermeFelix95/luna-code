@@ -38,6 +38,6 @@ Regras (verificadas por `crates/luna-core/tests/architecture.rs`):
 | `spikes/spike/src/rpc.rs` (`classify`, `id_key`) | `luna-protocol::jsonrpc` | migrado |
 | `spikes/spike/src/rpc.rs` (`Rpc`, cliente) | `luna-adapters` | pendente |
 | `spikes/spike/src/{claude,codex,acp}.rs` | `luna-adapters` | pendente |
-| `spikes/spike/src/ipc.rs` | `luna-ipc` | pendente (falta socket Unix) |
+| `spikes/spike/src/ipc.rs` | `luna-ipc` | migrado. Windows: 9 testes passando. Unix (socket): implementado e compila para Linux e macOS (`cargo check` e `clippy`), **execução ainda não verificada** (precisa do CI em Linux e macOS) |
 | `spikes/spike/src/{daemon,client}.rs` | `luna-core`, `luna-cli` | pendente |
 | `spikes/spike-ui/src/{main,bin/connected}.rs`, `text_input.rs` | `luna-ui` | pendente (manter NOTICE) |

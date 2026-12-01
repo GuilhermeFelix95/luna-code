@@ -4,6 +4,8 @@
 - Transporte: named pipe no Windows, socket Unix em Linux e macOS. Sem porta de rede.
 - Acesso: só o mesmo usuário (ACL no named pipe, permissão 0600 no socket).
 - Windows (validado no spike S7): nome `\\.\pipe\luna-<SID do usuário>`; DACL protegido `D:P(A;;GA;;;<SID>)` (uma única ACE); `first_pipe_instance(true)` para impedir impostor; `reject_remote_clients(true)`. O DACL padrão do Windows concede leitura a Everyone e ao anônimo e **não** deve ser usado.
+- Unix (implementado em `luna-ipc`; execução pendente de CI): socket em `$XDG_RUNTIME_DIR/luna-<uid>/luna.sock` ou `<tmp>/luna-<uid>/luna.sock`; diretório 0700 do usuário (sem link simbólico) e socket 0600; o servidor descarta conexões cuja credencial do par não seja do usuário; o cliente confere o dono do socket e do servidor. Socket obsoleto de uma queda é recuperado; socket com alguém ouvindo gera `AddrInUse`. Caminho limitado a 100 bytes (`sun_path`).
+- Anti-impostor no Windows: o cliente confere que o dono do pipe é o usuário atual (ou o grupo Administrators, se o daemon rodar elevado) antes de usá-lo.
 - Reanexar: `events.subscribe` com `from=<seq>` reenvia o histórico e segue ao vivo, sem perder nem duplicar eventos.
 - Formato: JSON-RPC 2.0, uma mensagem por linha. Esquema publicado em OpenRPC (a definir).
 - O daemon sobe sozinho no primeiro uso; instância única por usuário.
