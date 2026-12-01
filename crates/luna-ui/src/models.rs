@@ -56,10 +56,10 @@ impl ModelsState {
 
     pub fn find_model<'a>(&'a self, id_or_name: Option<&str>) -> Option<&'a ModelInfo> {
         let list = self.models();
-        if let Some(target) = id_or_name {
-            if let Some(m) = list.iter().find(|m| m.id == target || m.name == target) {
-                return Some(m);
-            }
+        if let Some(target) = id_or_name
+            && let Some(m) = list.iter().find(|m| m.id == target || m.name == target)
+        {
+            return Some(m);
         }
         list.iter().find(|m| m.default).or_else(|| list.first())
     }

@@ -305,7 +305,7 @@ impl Core {
         let mut out: Vec<WorkspaceInfo> = open.into_iter().map(|w| w.to_info(active)).collect();
         if p.include_closed {
             let mut closed: Vec<&WorkspaceRow> = ws.by_id.values().filter(|w| w.state == WorkspaceState::Closed).collect();
-            closed.sort_by(|a, b| b.last_opened_at.cmp(&a.last_opened_at));
+            closed.sort_by_key(|a| std::cmp::Reverse(a.last_opened_at));
             out.extend(closed.into_iter().map(|w| w.to_info(active)));
         }
         WorkspaceListResult { workspaces: out, active_workspace_id: ws.active_id.clone() }
@@ -632,7 +632,7 @@ impl Core {
             let (mut adapter, mut rx) = match self.factory.create_with_options(&p.cli, path, &opts) {
                 Ok(pair) => pair,
                 Err(FactoryError::Unsupported(m)) => return Err(RpcFailure::new(error_code::CLI_UNSUPPORTED, m)),
-                Err(FactoryError::Adapter(e)) if matches!(e, AdapterError::Unsupported(_) | AdapterError::ResumeRejected(_)) => {
+                Err(FactoryError::Adapter(AdapterError::Unsupported(_) | AdapterError::ResumeRejected(_))) => {
                     return self.plano_b_replace(&s, &p.cli, &cwd).await;
                 }
                 Err(FactoryError::Adapter(e)) => return Err(adapter_failure(&p.cli, &e, vec![])),
@@ -644,7 +644,7 @@ impl Core {
                     Self::attach_pump(s.clone(), rx, true);
                     return Ok(resumed(&s, None));
                 }
-                Err(e) if matches!(e, AdapterError::Unsupported(_) | AdapterError::ResumeRejected(_)) => {
+                Err(AdapterError::Unsupported(_) | AdapterError::ResumeRejected(_)) => {
                     adapter.close().await;
                     // Plano B automatico: cria sessao nova ligada a anterior, reaplicando titulo, modelo, effort e permissao.
                     return self.plano_b_replace(&s, &p.cli, &cwd).await;
