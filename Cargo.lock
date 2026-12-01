@@ -46,6 +46,8 @@ dependencies = [
  "luna-core",
  "luna-ipc",
  "luna-protocol",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -55,7 +57,9 @@ dependencies = [
  "luna-adapters",
  "luna-ipc",
  "luna-protocol",
+ "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -64,6 +68,8 @@ version = "0.0.1"
 dependencies = [
  "libc",
  "luna-protocol",
+ "serde",
+ "serde_json",
  "tokio",
  "windows-sys",
 ]

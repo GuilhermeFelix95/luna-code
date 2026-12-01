@@ -1,10 +1,10 @@
 //! Eventos que o daemon publica para a GUI e para o `run`.
 //! O formato serializado (JSON) e parte do contrato: mudar nomes ou campos exige subir `PROTOCOL_VERSION`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     User,
@@ -13,7 +13,7 @@ pub enum Role {
     System,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Working,
@@ -22,7 +22,7 @@ pub enum State {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     SessionStarted { cli: String, session_ref: String, cwd: String },
@@ -38,13 +38,17 @@ pub enum Event {
     Raw { cli: String, payload: Value },
 }
 
-/// Decisao do usuario sobre um pedido de permissao.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Decisao do usuario sobre um pedido de permissao. No fio: `approve`, `approve_session`, `deny`, `cancel`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Decision {
+    #[serde(rename = "approve")]
     Approve,
+    #[serde(rename = "approve_session")]
     ApproveForSession,
+    #[serde(rename = "deny")]
     Deny,
     /// Nega e interrompe o turno.
+    #[serde(rename = "cancel")]
     Cancel,
 }
 
@@ -95,10 +99,43 @@ mod tests {
         assert_eq!(serde_json::to_value(&e).unwrap(), json!({ "type": "turn_finished", "ok": false, "error": "x" }));
     }
 
+    /// O que o daemon serializa, a UI precisa conseguir ler de volta, para todos os eventos.
+    #[test]
+    fn todo_evento_faz_ida_e_volta_pelo_json() {
+        let eventos = vec![
+            Event::SessionStarted { cli: "opencode".into(), session_ref: "ses_1".into(), cwd: "C:\\p".into() },
+            Event::MessageDelta { id: "a1".into(), role: Role::Assistant, text: "oi".into() },
+            Event::MessageFinal { id: "t1".into(), role: Role::Reasoning, text: "hm".into() },
+            Event::ToolStarted { id: "c1".into(), name: "edit".into(), input: json!({ "p": 1 }) },
+            Event::ToolFinished { id: "c1".into(), status: "completed".into(), output: Some("ok".into()) },
+            Event::ToolFinished { id: "c2".into(), status: "failed".into(), output: None },
+            Event::PermissionRequested { id: "0".into(), tool: "edit".into(), detail: "a".into(), options: vec!["approve".into()] },
+            Event::PermissionResolved { id: "0".into(), decision: "deny".into() },
+            Event::Status { state: State::WaitingPermission, detail: None },
+            Event::Status { state: State::Error, detail: Some("caiu".into()) },
+            Event::TurnFinished { ok: true, error: None },
+            Event::Raw { cli: "x".into(), payload: json!({ "a": [1, 2] }) },
+        ];
+        for e in eventos {
+            let volta: Event = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
+            assert_eq!(volta, e);
+        }
+    }
+
+    #[test]
+    fn evento_desconhecido_ou_malformado_e_erro_e_nao_panico() {
+        assert!(serde_json::from_value::<Event>(json!({ "type": "evento_novo" })).is_err());
+        assert!(serde_json::from_value::<Event>(json!({ "type": "status" })).is_err());
+        assert!(serde_json::from_value::<Event>(json!(42)).is_err());
+    }
+
     #[test]
     fn decisao_ida_e_volta() {
         for d in [Decision::Approve, Decision::ApproveForSession, Decision::Deny, Decision::Cancel] {
             assert_eq!(Decision::parse(d.as_str()), Some(d));
+            // O nome no fio (serde) e o de `as_str` precisam ser o mesmo.
+            assert_eq!(serde_json::to_value(d).unwrap(), json!(d.as_str()));
+            assert_eq!(serde_json::from_value::<Decision>(json!(d.as_str())).unwrap(), d);
         }
         assert_eq!(Decision::parse("talvez"), None);
         assert_eq!(Decision::parse(""), None);

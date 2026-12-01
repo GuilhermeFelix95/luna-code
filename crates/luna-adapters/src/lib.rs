@@ -11,12 +11,16 @@
 
 pub mod acp;
 mod adapter;
+mod any;
 pub mod fixture;
 mod process;
 mod record;
 mod rpc;
+mod scripted;
 
 pub use acp::{AcpAdapter, AcpOptions, Translator};
 pub use adapter::{Adapter, Error, Result};
+pub use any::AnyAdapter;
+pub use scripted::{Script, ScriptedAdapter, Step, Turn};
 pub use process::resolve_command;
 pub use record::Recorder;

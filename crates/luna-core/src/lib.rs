@@ -1,7 +1,19 @@
 //! Nucleo do daemon: dono dos processos das CLIs e do estado das sessoes.
 //!
-//! Responsabilidades: ciclo de vida das sessoes, historico de eventos (reanexar com `from`),
-//! regras de permissao, persistencia em SQLite e o servidor JSON-RPC do IPC.
-//! Nao conhece a UI e nao pode depender dela nem do GPUI.
+//! - [`Core`]: sessoes, permissoes e historico de eventos (reanexar com `from`). Sem E/S de rede.
+//! - [`serve`]: servidor JSON-RPC sobre o `luna-ipc` (specs/api/ipc-methods.md).
+//! - [`AdapterFactory`]: de onde vem o adaptador de cada CLI (trocavel em testes).
 //!
+//! Nao conhece a UI e nao pode depender dela nem do GPUI.
 //! Origem do codigo: validado em `spikes/spike/src/daemon.rs` (S7).
+
+mod core;
+mod error;
+mod factory;
+mod server;
+mod session;
+
+pub use crate::core::{Core, CoreConfig};
+pub use error::RpcFailure;
+pub use factory::{AdapterFactory, DefaultFactory, FactoryError};
+pub use server::serve;

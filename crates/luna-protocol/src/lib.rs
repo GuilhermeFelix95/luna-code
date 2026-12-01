@@ -3,6 +3,7 @@
 //! Sem E/S e sem runtime assincrono: so tipos e funcoes puras, faceis de testar.
 //! Especificacao: `specs/api/protocol.md`.
 
+pub mod api;
 pub mod events;
 pub mod jsonrpc;
 

@@ -226,6 +226,9 @@ async fn read_loop(stdout: ChildStdout, rpc: Arc<Rpc>, translator: Arc<Mutex<Tra
             }
         }
     }
+    // A CLI encerrou: quem espera resposta falha agora (soltar o remetente acorda o `request`), em vez
+    // de esperar o timeout. Ex.: config invalida faz o OpenCode sair antes de responder ao `initialize`.
+    rpc.pending.lock().await.clear();
     emit(&tx, vec![Event::Status { state: State::Error, detail: Some("o processo da CLI encerrou".into()) }]).await;
 }
 

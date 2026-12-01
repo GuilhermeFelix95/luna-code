@@ -8,28 +8,22 @@
 - Anti-impostor no Windows: o cliente confere que o dono do pipe é o usuário atual (ou o grupo Administrators, se o daemon rodar elevado) antes de usá-lo.
 - Reanexar: `events.subscribe` com `from=<seq>` reenvia o histórico e segue ao vivo, sem perder nem duplicar eventos.
 - Formato: JSON-RPC 2.0, uma mensagem por linha. Esquema publicado em OpenRPC (a definir).
-- O daemon sobe sozinho no primeiro uso; instância única por usuário.
+- O daemon sobe sozinho no primeiro uso (`luna run`); instância única por usuário. O início em segundo plano **não pode herdar a entrada, a saída e o erro do processo pai**: no Windows um filho herda todos os handles herdáveis, e quem captura a saída de `luna run` (um script, um pipe, a UI) ficaria bloqueado até o daemon terminar. Isso foi reproduzido por teste e corrigido em `luna_ipc::process::spawn_detached`.
 
-Métodos previstos (rascunho, a detalhar antes de implementar):
-- `session.create`, `session.list`, `session.resume`, `session.close`, `session.interrupt`
-- `session.prompt` (envia mensagem; resposta por stream de eventos)
-- `permission.respond` (resposta a um pedido de permissão)
-- `workspace.open`, `workspace.list`
-- `history.search`
-- `events.subscribe` (stream de eventos do contrato abaixo)
+Métodos, notificações, erros e garantias de ordem: [ipc-methods.md](ipc-methods.md).
 
 ## 2. Contrato de eventos do Luna (o que a GUI enxerga)
-A GUI e o `run` só leem estes eventos. Nenhum formato de CLI atravessa esta fronteira. O contrato é versionado.
+A GUI e o `run` só leem estes eventos. Nenhum formato de CLI atravessa esta fronteira. O contrato é versionado (`PROTOCOL_VERSION`). Os nomes abaixo são os do fio (campo `type`, em `snake_case`); o formato é fixado por testes em `luna-protocol`.
 
-| Evento | Conteúdo |
+| Evento (`type`) | Campos |
 |---|---|
-| `session.started` | id do Luna, referência da sessão da CLI (para retomar), cli, cwd |
-| `message.delta` / `message.final` | papel (`user`, `assistant`, `reasoning`, `system`), texto |
-| `tool.started` / `tool.finished` | id, nome, entrada, saída, status |
-| `permission.requested` / `permission.resolved` | id, ferramenta, detalhe, opções |
-| `status` | `working`, `waiting_permission`, `idle`, `error` |
-| `turn.finished` | resultado, erro, uso (se houver) |
-| `raw` | payload original da CLI, só para depuração e testes; a GUI ignora |
+| `session_started` | `cli`, `session_ref` (referência da sessão na CLI, para retomar), `cwd` |
+| `message_delta` / `message_final` | `id`, `role` (`user`, `assistant`, `reasoning`, `system`), `text`. O `final` substitui o texto acumulado dos `delta` de mesmo `id` |
+| `tool_started` / `tool_finished` | `id`, `name`, `input` / `status`, `output` |
+| `permission_requested` / `permission_resolved` | `id`, `tool`, `detail`, `options` / `id`, `decision` |
+| `status` | `state` (`working`, `waiting_permission`, `idle`, `error`), `detail` |
+| `turn_finished` | `ok`, `error` |
+| `raw` | `cli`, `payload`: dado original da CLI, só para depuração e testes; a GUI ignora |
 
 Regras:
 - Evento desconhecido da CLI vira `raw`, nunca derruba a GUI.

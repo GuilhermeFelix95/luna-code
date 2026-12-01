@@ -15,8 +15,8 @@ Motivo: o GPUI custou 8 min e 4,9 GB de build no spike. O daemon não deve carre
 |---|---|---|
 | `luna-protocol` | Contrato de eventos e JSON-RPC. Sem E/S, sem runtime | (nenhum crate do produto) |
 | `luna-adapters` | Um adaptador por CLI (Claude, Codex, ACP). Tradução pura separada da E/S do processo | `luna-protocol` |
-| `luna-ipc` | Named pipe (Windows) e socket Unix, restritos ao usuário. Único lugar com `unsafe` esperado | `luna-protocol` |
-| `luna-core` | Daemon: sessões, permissões, histórico, SQLite, servidor do IPC | `luna-protocol`, `luna-adapters`, `luna-ipc` |
+| `luna-ipc` | Transporte local (named pipe no Windows, socket Unix, restritos ao usuário), leitura de linhas com limite de tamanho, **cliente JSON-RPC tipado** (usado pela UI e pelo `luna run`) e início de processo em segundo plano. Único lugar com `unsafe` esperado | `luna-protocol` |
+| `luna-core` | Daemon: sessões, permissões, histórico de eventos (em memória; SQLite pendente) e servidor do IPC | `luna-protocol`, `luna-adapters`, `luna-ipc` |
 | `luna-cli` | Binário `luna` | `luna-protocol`, `luna-core`, `luna-ipc` |
 | `luna-ui` | Binário `luna-app` (GPUI) | `luna-protocol`, `luna-ipc` |
 
@@ -40,5 +40,5 @@ Regras (verificadas por `crates/luna-core/tests/architecture.rs`):
 | `spikes/spike/src/acp.rs` | `luna-adapters::acp` (OpenCode e Gemini) | migrado. Tradutor sem E/S (`Translator`) separado da E/S; 3 sessões reais do OpenCode 1.19.6 reproduzidas em teste; validado ao vivo no Windows. **Gemini não testado** (CLI não instalada) |
 | `spikes/spike/src/{claude,codex}.rs` | `luna-adapters` | pendente |
 | `spikes/spike/src/ipc.rs` | `luna-ipc` | migrado. Windows: 9 testes passando. Unix (socket): implementado e compila para Linux e macOS (`cargo check` e `clippy`), **execução ainda não verificada** (precisa do CI em Linux e macOS) |
-| `spikes/spike/src/{daemon,client}.rs` | `luna-core`, `luna-cli` | pendente |
+| `spikes/spike/src/{daemon,client}.rs` | `luna-core`, `luna-cli`, `luna-ipc::client` | migrado e **validado ao vivo** (Windows) com o OpenCode: `luna run` cria a sessão, outro `luna run --session` a continua e lembra do contexto, permissão aprovada e negada. Comandos: `daemon`, `status`, `shutdown`, `run`. Falta: persistência em SQLite, `workspace.*` e `history.search` |
 | `spikes/spike-ui/src/{main,bin/connected}.rs`, `text_input.rs` | `luna-ui` | pendente (manter NOTICE) |

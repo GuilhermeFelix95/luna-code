@@ -14,6 +14,10 @@
 
 use std::io;
 
+pub mod client;
+pub mod framing;
+pub mod process;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -24,6 +28,7 @@ use unix as platform;
 #[cfg(windows)]
 use windows as platform;
 
+pub use client::Client;
 pub use platform::{Connection, Listener};
 
 /// Endereco do daemon. Um por usuario; o mesmo valor serve ao servidor e aos clientes.
