@@ -5,7 +5,7 @@
 //! `control_response`.
 
 use crate::{Error, Result};
-use luna_protocol::{Decision, Event, Role, State};
+use luna_protocol::{api::ModelInfo, Decision, Event, Role, State};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -40,6 +40,47 @@ pub struct Translator {
 impl Translator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Extrai modelos da resposta `control_response` (`subtype: "initialize"`) do Claude Code.
+    /// Ordena modelos primarios primeiro e depois os marcados com `overflow: true`.
+    pub fn models_from_initialize(v: &Value) -> Result<Vec<ModelInfo>> {
+        let models = v["response"]["response"]["models"]
+            .as_array()
+            .or_else(|| v["models"].as_array())
+            .ok_or_else(|| Error::Protocol(format!("initialize sem models: {v}")))?;
+
+        let mut primary = Vec::new();
+        let mut overflow = Vec::new();
+        for item in models {
+            let Some(id) = item["value"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let name = item["displayName"].as_str().filter(|s| !s.is_empty()).unwrap_or(id).to_string();
+            let supports_effort = item["supportsEffort"].as_bool().unwrap_or(false);
+            let efforts = if supports_effort {
+                item["supportedEffortLevels"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|e| e.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let info = ModelInfo { id: id.to_string(), name, default: id == "default", efforts };
+            if item["overflow"].as_bool().unwrap_or(false) {
+                overflow.push(info);
+            } else {
+                primary.push(info);
+            }
+        }
+        primary.extend(overflow);
+        if primary.is_empty() {
+            return Err(Error::Protocol("initialize devolveu lista de modelos vazia".into()));
+        }
+        if !primary.iter().any(|m| m.default) {
+            primary[0].default = true;
+        }
+        Ok(primary)
     }
 
     /// O usuario enviou um prompt: comeca um turno.
@@ -321,5 +362,47 @@ mod tests {
         let cancelled = t.on_value(&json!({ "type": "control_cancel_request", "request_id": "r3" }));
         assert_eq!(cancelled.events, vec![Event::PermissionResolved { id: "r3".into(), decision: "cancelled".into() }]);
         assert!(matches!(t.respond_permission("r3", Decision::Approve), Err(Error::State(_))));
+    }
+
+    #[test]
+    fn extrai_modelos_do_initialize_ordenando_primarios_e_respeitando_supports_effort() {
+        let resp = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "probe-1",
+                "response": {
+                    "models": [
+                        {
+                            "value": "claude-haiku-4-5-20251001",
+                            "displayName": "Haiku 4.5",
+                            "overflow": true,
+                            "supportsThinkingOff": true
+                        },
+                        {
+                            "value": "default",
+                            "displayName": "Sonnet 5.5",
+                            "supportsEffort": true,
+                            "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                        },
+                        {
+                            "value": "fable",
+                            "displayName": "Fable 5.2",
+                            "supportsEffort": true,
+                            "supportedEffortLevels": ["low", "medium", "high"]
+                        }
+                    ]
+                }
+            }
+        });
+        let models = Translator::models_from_initialize(&resp).unwrap();
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "default");
+        assert!(models[0].default);
+        assert_eq!(models[0].name, "Sonnet 5.5");
+        assert_eq!(models[0].efforts, vec!["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(models[1].id, "fable");
+        assert_eq!(models[2].id, "claude-haiku-4-5-20251001");
+        assert!(models[2].efforts.is_empty());
     }
 }

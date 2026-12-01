@@ -1803,9 +1803,10 @@ impl LunaApp {
                 .info
                 .effort
                 .clone()
-                .filter(|e| efforts_list.iter().any(|x| x == e))
-                .or_else(|| efforts_list.first().cloned())
-                .unwrap_or_default();
+                .filter(|e| efforts_list.iter().any(|x| x == e));
+            let effort_label = current_effort
+                .as_deref()
+                .unwrap_or(self.tr("padrão", "default"));
 
             let mut ew = div().relative().child(
                 div()
@@ -1827,7 +1828,7 @@ impl LunaApp {
                                 cx.notify();
                             }))
                     })
-                    .child(format!("Effort: {current_effort} ▾")),
+                    .child(format!("Effort: {effort_label} ▾")),
             );
 
             if self.popover == Popover::Effort && !disabled && !turn_active {
@@ -1848,7 +1849,7 @@ impl LunaApp {
                     .gap_0p5()
                     .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()));
                 for (ei, e) in efforts_list.iter().enumerate() {
-                    let is_act = e == &current_effort;
+                    let is_act = current_effort.as_deref() == Some(e.as_str());
                     let eff_val = e.clone();
                     let sid_eff = sid.clone();
                     let mid_eff = model_id.clone();

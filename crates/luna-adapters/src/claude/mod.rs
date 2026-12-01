@@ -19,9 +19,10 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout},
     sync::{mpsc, Mutex as AsyncMutex},
 };
@@ -108,22 +109,62 @@ impl ClaudeAdapter {
         )
     }
 
-    /// Lista os aliases oficiais do Claude Code apos verificar que o binario existe no sistema.
+    /// Consulta a lista real de modelos do Claude Code via `control_request` (`initialize`).
     pub async fn probe_models(opts: &ClaudeOptions) -> Result<Vec<ModelInfo>> {
         let program = resolve_command(&opts.command);
-        let out = command(&program)
-            .arg("--version")
-            .stdin(Stdio::null())
+        let mut child = command(&program)
+            .args(["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json"])
+            .current_dir(&opts.cwd)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
-            .await
+            .kill_on_drop(true)
+            .spawn()
             .map_err(|source| Error::Spawn { command: program.display().to_string(), source })?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(Error::Protocol(format!("claude --version falhou ({}): {stderr}", out.status)));
+
+        let mut stdin = child.stdin.take().ok_or_else(|| Error::Protocol("sem stdin".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| Error::Protocol("sem stdout".into()))?;
+        let mut stderr = child.stderr.take().ok_or_else(|| Error::Protocol("sem stderr".into()))?;
+
+        let req = b"{\"type\":\"control_request\",\"request_id\":\"probe-1\",\"request\":{\"subtype\":\"initialize\"}}\n";
+        stdin.write_all(req).await?;
+        stdin.flush().await?;
+
+        let mut lines = BufReader::new(stdout).lines();
+        let res = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(line) = lines.next_line().await? {
+                let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if val["type"] != "control_response" {
+                    continue;
+                }
+                if val["response"]["request_id"] != "probe-1" {
+                    continue;
+                }
+                if val["response"]["subtype"] == "error" {
+                    let msg = val["response"]["error"].as_str().unwrap_or("erro no initialize").to_string();
+                    if looks_like_auth_error(&msg) {
+                        return Err(Error::NotAuthenticated { hint: "claude auth login".into() });
+                    }
+                    return Err(Error::Protocol(msg));
+                }
+                return Translator::models_from_initialize(&val);
+            }
+            let mut err_buf = String::new();
+            let _ = stderr.read_to_string(&mut err_buf).await;
+            if looks_like_auth_error(&err_buf) {
+                return Err(Error::NotAuthenticated { hint: "claude auth login".into() });
+            }
+            Err(Error::Protocol(format!("claude encerrou antes do initialize: {}", err_buf.trim())))
+        })
+        .await;
+
+        let _ = child.kill().await;
+        match res {
+            Ok(inner) => inner,
+            Err(_) => Err(Error::Timeout("claude initialize excedeu 8 s".into())),
         }
-        Ok(fixed_models())
     }
 
     async fn launch(&mut self, session_args: [&str; 2]) -> Result<()> {
@@ -306,11 +347,11 @@ async fn stderr_loop(stderr: ChildStderr, tx: mpsc::Sender<Event>) {
     }
 }
 
-/// Aliases oficiais do Claude Code (specs/api/protocol.md).
-pub fn fixed_models() -> Vec<ModelInfo> {
-    let efforts: Vec<String> = ["low", "medium", "high", "xhigh", "max"].into_iter().map(String::from).collect();
-    ["default", "best", "sonnet", "opus", "haiku", "sonnet[1m]", "opus[1m]"]
-        .into_iter()
-        .map(|id| ModelInfo { id: id.into(), name: id.into(), default: id == "default", efforts: efforts.clone() })
-        .collect()
+fn looks_like_auth_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("not logged in")
+        || lower.contains("please run /login")
+        || lower.contains("authentication")
+        || lower.contains("unauthorized")
+        || lower.contains("auth login")
 }
