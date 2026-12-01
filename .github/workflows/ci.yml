@@ -3,7 +3,17 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'specs/**'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'specs/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 # Permissao minima: o CI so le o repositorio.
 permissions:
@@ -22,8 +32,14 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+      - name: Dependencias Linux (GPUI)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       # A versao do Rust vem de rust-toolchain.toml (o rustup instala sozinha na primeira chamada).
-      - name: Testes
-        run: cargo test --workspace
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Testes
+        run: cargo test --workspace
