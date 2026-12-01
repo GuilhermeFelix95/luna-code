@@ -6,7 +6,7 @@
 //! final e montado ao fim do turno a partir dos chunks.
 
 use crate::{Error, Result};
-use luna_protocol::{Decision, Event, Role, State};
+use luna_protocol::{api::ModelInfo, Decision, Event, Role, State};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -110,6 +110,60 @@ impl Translator {
         }
     }
 
+    /// Requisicao para aplicar o modelo `wanted` a partir do `result` de `session/new`.
+    /// `None` se ja e o atual; `Err` se a CLI nao oferece o modelo. Opcoes planas ou agrupadas (`group`).
+    pub fn model_request(session_new_result: &Value, session_id: &str, wanted: &str) -> Result<Option<(&'static str, Value)>> {
+        config_request(session_new_result, session_id, "model", "modelo", wanted)
+    }
+
+    /// Como `model_request`, para o nivel de raciocinio (`configOptions` com `category == "thought_level"`).
+    pub fn effort_request(session_new_result: &Value, session_id: &str, wanted: &str) -> Result<Option<(&'static str, Value)>> {
+        config_request(session_new_result, session_id, "thought_level", "effort", wanted)
+    }
+
+    /// Extrai a lista de modelos de `configOptions` da resposta de `session/new` (ignora o bloco
+    /// legado `models`). Repete os niveis de `thought_level` em `efforts` de cada modelo.
+    pub fn models_from_session_new(session_new_result: &Value) -> Result<Vec<ModelInfo>> {
+        let opts = session_new_result["configOptions"]
+            .as_array()
+            .ok_or_else(|| Error::Protocol(format!("session/new sem configOptions: {session_new_result}")))?;
+        let model_opt = opts
+            .iter()
+            .find(|o| o["category"] == "model" || o["id"] == "model")
+            .ok_or_else(|| Error::Protocol("configOptions sem categoria 'model'".into()))?;
+        let current = model_opt["currentValue"].as_str();
+        let efforts: Vec<String> = opts
+            .iter()
+            .find(|o| o["category"] == "thought_level" || o["id"] == "thought_level")
+            .map(|o| flatten_options(o).into_iter().map(|(id, _)| id).collect())
+            .unwrap_or_default();
+        let models = flatten_options(model_opt)
+            .into_iter()
+            .map(|(id, name)| ModelInfo { default: current == Some(id.as_str()), id, name, efforts: efforts.clone() })
+            .collect();
+        Ok(models)
+    }
+
+    /// Requisicao para aplicar `permission_mode` (`"ask"` -> `"default"`, `"allow_all"` -> `"auto"`)
+    /// quando a CLI ACP anuncia `configOptions` com `category == "mode"` e o valor correspondente.
+    pub fn mode_request(session_new_result: &Value, session_id: &str, permission_mode: &str) -> Result<Option<(&'static str, Value)>> {
+        let wanted = match permission_mode {
+            "ask" => "default",
+            "allow_all" => "auto",
+            other => return Err(Error::Unsupported(format!("modo de permissao invalido: {other}"))),
+        };
+        let Some(opt) = session_new_result["configOptions"]
+            .as_array()
+            .and_then(|a| a.iter().find(|o| o["category"] == "mode" || o["id"] == "mode"))
+        else {
+            return Ok(None);
+        };
+        if !flatten_options(opt).iter().any(|(id, _)| id == wanted) {
+            return Ok(None);
+        }
+        config_request(session_new_result, session_id, "mode", "modo", wanted)
+    }
+
     /// Decisao do usuario sobre um pedido pendente. So consome o pedido se a decisao for aplicavel.
     pub fn respond_permission(&mut self, id: &str, decision: Decision) -> Result<PermissionReply> {
         let pending = self.permissions.get(id).ok_or_else(|| Error::State(format!("pedido de permissao desconhecido: {id}")))?;
@@ -194,6 +248,40 @@ fn permission_summary(tool_call: &Value) -> (String, String) {
         .map(str::to_string)
         .unwrap_or_else(|| tool_call.to_string());
     (tool, detail)
+}
+
+/// Achata opcoes planas ou agrupadas (`group`) de uma `configOption` em `(value, name)`.
+fn flatten_options(opt: &Value) -> Vec<(String, String)> {
+    let items = opt["options"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut out = vec![];
+    for o in items {
+        if let Some(group) = o["options"].as_array() {
+            for g in group {
+                if let Some(v) = g["value"].as_str() {
+                    out.push((v.to_string(), g["name"].as_str().unwrap_or(v).to_string()));
+                }
+            }
+        } else if let Some(v) = o["value"].as_str() {
+            out.push((v.to_string(), o["name"].as_str().unwrap_or(v).to_string()));
+        }
+    }
+    out
+}
+
+/// `session/set_config_option` para a opcao de `category`, validando `wanted` contra as opcoes oferecidas.
+fn config_request(result: &Value, session_id: &str, category: &str, what: &str, wanted: &str) -> Result<Option<(&'static str, Value)>> {
+    let opt = result["configOptions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|o| o["category"] == category || o["id"] == category))
+        .ok_or_else(|| Error::Unsupported(format!("a CLI nao anuncia opcao de {what} (configOptions category={category})")))?;
+    if opt["currentValue"] == wanted {
+        return Ok(None);
+    }
+    let found = flatten_options(opt).iter().any(|(v, _)| v == wanted);
+    if !found {
+        return Err(Error::Unsupported(format!("{what} '{wanted}' nao esta entre as opcoes oferecidas pela CLI")));
+    }
+    Ok(Some(("session/set_config_option", json!({ "sessionId": session_id, "configId": opt["id"], "value": wanted }))))
 }
 
 /// `session/update` -> eventos. Variante desconhecida ou malformada vira `Raw`, nunca erro.

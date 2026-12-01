@@ -9,11 +9,13 @@ use crate::{
 use luna_ipc::{framing, Connection, Listener};
 use luna_protocol::{
     api::{
-        error_code, method, notification, EventNotification, EventsLaggedNotification, HelloParams, OkResult, PermissionRespondParams,
-        SessionClosedNotification, SessionCreateParams, SessionIdParams, SessionPromptParams, SessionResumeParams, SubscribeParams,
-        SubscribeResult,
+        error_code, method, notification, EventNotification, EventsLaggedNotification, HelloParams, ModelsListParams, OkResult,
+        PermissionRespondParams, SessionClosedNotification, SessionCreateParams, SessionIdParams, SessionListParams, SessionPromptParams,
+        SessionRenameParams, SessionResumeParams, SessionSetModelParams, SessionSetPermissionModeParams, SubscribeParams, SubscribeResult,
+        WorkspaceCloseParams, WorkspaceListParams, WorkspaceOpenParams, WorkspaceUpdateParams,
     },
     jsonrpc::{classify, Incoming},
+    Event,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -161,7 +163,7 @@ async fn call(core: &Arc<Core>, conn: &mut Conn, name: &str, params: Value) -> R
         method::SHUTDOWN => return Ok((json_of(OkResult::yes())?, true)),
         method::SESSION_CREATE => json_of(core.create_session(parse::<SessionCreateParams>(params)?).await?)?,
         method::SESSION_RESUME => json_of(core.resume_session(parse::<SessionResumeParams>(params)?).await?)?,
-        method::SESSION_LIST => json_of(core.list_sessions())?,
+        method::SESSION_LIST => json_of(core.list_sessions(parse::<SessionListParams>(params)?))?,
         method::SESSION_PROMPT => {
             core.prompt(parse::<SessionPromptParams>(params)?).await?;
             json_of(OkResult::yes())?
@@ -170,12 +172,32 @@ async fn call(core: &Arc<Core>, conn: &mut Conn, name: &str, params: Value) -> R
             core.interrupt(&parse::<SessionIdParams>(params)?.session_id).await?;
             json_of(OkResult::yes())?
         }
+        method::SESSION_SET_MODEL => {
+            core.set_model(parse::<SessionSetModelParams>(params)?).await?;
+            json_of(OkResult::yes())?
+        }
+        method::SESSION_SET_PERMISSION_MODE => {
+            core.set_permission_mode(parse::<SessionSetPermissionModeParams>(params)?).await?;
+            json_of(OkResult::yes())?
+        }
+        method::SESSION_RENAME => {
+            core.rename_session(parse::<SessionRenameParams>(params)?)?;
+            json_of(OkResult::yes())?
+        }
         method::SESSION_CLOSE => {
             core.close_session(&parse::<SessionIdParams>(params)?.session_id).await?;
             json_of(OkResult::yes())?
         }
         method::PERMISSION_RESPOND => {
             core.respond_permission(parse::<PermissionRespondParams>(params)?).await?;
+            json_of(OkResult::yes())?
+        }
+        method::MODELS_LIST => json_of(core.list_models(parse::<ModelsListParams>(params)?).await?)?,
+        method::WORKSPACE_OPEN => json_of(core.open_workspace(parse::<WorkspaceOpenParams>(params)?)?)?,
+        method::WORKSPACE_LIST => json_of(core.list_workspaces(parse::<WorkspaceListParams>(params)?))?,
+        method::WORKSPACE_UPDATE => json_of(core.update_workspace(parse::<WorkspaceUpdateParams>(params)?)?)?,
+        method::WORKSPACE_CLOSE => {
+            core.close_workspace(parse::<WorkspaceCloseParams>(params)?).await?;
             json_of(OkResult::yes())?
         }
         method::EVENTS_SUBSCRIBE => json_of(subscribe(core, conn, parse::<SubscribeParams>(params)?)?)?,
@@ -202,7 +224,7 @@ fn subscribe(core: &Arc<Core>, conn: &mut Conn, p: SubscribeParams) -> Result<Su
     let result = SubscribeResult { replaying: snap.replay.len() as u64, first_seq: snap.first_seq, last_seq: snap.last_seq, truncated: snap.truncated };
     let (go_tx, go_rx) = oneshot::channel();
     conn.release_after_reply.push(go_tx);
-    let handle = tokio::spawn(forward(conn.writer.clone(), p.session_id.clone(), snap.replay, snap.live, p.from, go_rx));
+    let handle = tokio::spawn(forward(conn.writer.clone(), p.session_id.clone(), snap.replay, snap.pending_delta, snap.live, p.from, go_rx));
     conn.subscriptions.insert(p.session_id, handle);
     Ok(result)
 }
@@ -212,8 +234,8 @@ async fn notify<T: Serialize>(writer: &Writer, method: &str, params: T) -> io::R
     send(writer, &json!({ "jsonrpc": "2.0", "method": method, "params": params })).await
 }
 
-async fn notify_event(writer: &Writer, session_id: &str, l: &Logged) -> io::Result<()> {
-    notify(writer, notification::EVENT, EventNotification { session_id: session_id.to_string(), seq: l.seq, event: l.event.clone() }).await
+async fn notify_event(writer: &Writer, session_id: &str, seq: Option<u64>, event: Event) -> io::Result<()> {
+    notify(writer, notification::EVENT, EventNotification { session_id: session_id.to_string(), seq, event }).await
 }
 
 /// Entrega o historico e depois os eventos ao vivo de uma sessao a uma conexao, na ordem do `seq`.
@@ -222,6 +244,7 @@ async fn forward(
     writer: Writer,
     session_id: String,
     replay: Vec<Logged>,
+    pending_delta: Option<Event>,
     mut live: tokio::sync::broadcast::Receiver<Broadcast>,
     from: u64,
     go: oneshot::Receiver<()>,
@@ -231,19 +254,29 @@ async fn forward(
     }
     let mut last = from;
     for l in replay {
-        if notify_event(&writer, &session_id, &l).await.is_err() {
+        if notify_event(&writer, &session_id, Some(l.seq), l.event).await.is_err() {
             return;
         }
         last = l.seq;
     }
+    if let Some(delta) = pending_delta
+        && notify_event(&writer, &session_id, None, delta).await.is_err()
+    {
+        return;
+    }
     loop {
         match live.recv().await {
-            Ok(Broadcast::Event(l)) => {
-                if l.seq <= last {
+            Ok(Broadcast::Event { seq: Some(seq), event }) => {
+                if seq <= last {
                     continue; // ja entregue pelo historico
                 }
-                last = l.seq;
-                if notify_event(&writer, &session_id, &l).await.is_err() {
+                last = seq;
+                if notify_event(&writer, &session_id, Some(seq), event).await.is_err() {
+                    return;
+                }
+            }
+            Ok(Broadcast::Event { seq: None, event }) => {
+                if notify_event(&writer, &session_id, None, event).await.is_err() {
                     return;
                 }
             }

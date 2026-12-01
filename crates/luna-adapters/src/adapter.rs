@@ -8,11 +8,15 @@ use std::{fmt, io};
 pub enum Error {
     /// Nao foi possivel lancar a CLI (nao instalada, sem permissao...).
     Spawn { command: String, source: io::Error },
+    /// A CLI esta instalada, mas sem login (`data: { cli, hint }`).
+    NotAuthenticated { hint: String },
     Io(io::Error),
     /// A CLI respondeu com erro ou violou o protocolo.
     Protocol(String),
     /// A CLI nao suporta a operacao pedida (ex.: retomar sessao).
     Unsupported(String),
+    /// A CLI recusou retomar o `session_ref` informado (ativa plano B).
+    ResumeRejected(String),
     /// Chamada invalida para o estado atual (ex.: prompt antes de `start`).
     State(String),
     Timeout(String),
@@ -24,8 +28,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Spawn { command, source } => write!(f, "nao consegui lancar `{command}`: {source}"),
+            Error::NotAuthenticated { hint } => write!(f, "CLI nao autenticada (login: {hint})"),
             Error::Io(e) => write!(f, "erro de E/S: {e}"),
-            Error::Protocol(m) | Error::Unsupported(m) | Error::State(m) | Error::Timeout(m) | Error::Closed(m) => f.write_str(m),
+            Error::Protocol(m) | Error::Unsupported(m) | Error::ResumeRejected(m) | Error::State(m) | Error::Timeout(m) | Error::Closed(m) => {
+                f.write_str(m)
+            }
         }
     }
 }
@@ -56,6 +63,12 @@ pub trait Adapter {
     async fn resume(&mut self, session_ref: &str) -> Result<String>;
     async fn prompt(&mut self, text: &str) -> Result<()>;
     async fn respond_permission(&mut self, id: &str, decision: Decision) -> Result<()>;
+    async fn set_model(&mut self, _model: &str, _effort: Option<&str>) -> Result<()> {
+        Err(Error::Unsupported("set_model nao suportado por este adaptador".into()))
+    }
+    async fn set_permission_mode(&mut self, _mode: &str) -> Result<()> {
+        Err(Error::Unsupported("set_permission_mode nao suportado por este adaptador".into()))
+    }
     async fn interrupt(&mut self) -> Result<()>;
     async fn close(&mut self);
 }

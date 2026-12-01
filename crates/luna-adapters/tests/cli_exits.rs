@@ -12,6 +12,9 @@ fn options_que_sai_na_hora() -> AcpOptions {
         args: args.iter().map(|s| s.to_string()).collect(),
         cwd: std::env::temp_dir(),
         record_to: None,
+        model: None,
+        effort: None,
+        permission_mode: None,
     }
 }
 
@@ -29,7 +32,11 @@ async fn cli_que_sai_na_hora_falha_o_start_rapido_e_com_closed() {
 async fn executavel_inexistente_e_erro_de_spawn_com_o_nome() {
     let opts = AcpOptions { command: "programa-que-nao-existe-xyz".into(), ..options_que_sai_na_hora() };
     match AcpAdapter::spawn(opts) {
-        Err(Error::Spawn { command, .. }) => assert!(command.contains("programa-que-nao-existe-xyz")),
+        Err(Error::Spawn { command, source }) => {
+            assert!(command.contains("programa-que-nao-existe-xyz"));
+            // O daemon distingue "CLI nao instalada" (-32008) por este `kind`.
+            assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+        }
         Err(e) => panic!("erro inesperado: {e}"),
         Ok(_) => panic!("nao deveria iniciar"),
     }

@@ -26,6 +26,7 @@ pub enum State {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     SessionStarted { cli: String, session_ref: String, cwd: String },
+    SessionResumed { session_ref: String, cwd: String },
     MessageDelta { id: String, role: Role, text: String },
     MessageFinal { id: String, role: Role, text: String },
     ToolStarted { id: String, name: String, input: Value },
@@ -36,6 +37,14 @@ pub enum Event {
     TurnFinished { ok: bool, error: Option<String> },
     /// Payload original da CLI: so para depuracao e fixtures. A GUI ignora.
     Raw { cli: String, payload: Value },
+}
+
+impl Event {
+    /// Verdadeiro para eventos persistidos no SQLite (com `seq`).
+    /// `MessageDelta` e `Raw` sao volateis (`seq: null`) e ficam apenas em memoria.
+    pub fn is_persisted(&self) -> bool {
+        !matches!(self, Self::MessageDelta { .. } | Self::Raw { .. })
+    }
 }
 
 /// Decisao do usuario sobre um pedido de permissao. No fio: `approve`, `approve_session`, `deny`, `cancel`.
@@ -104,6 +113,7 @@ mod tests {
     fn todo_evento_faz_ida_e_volta_pelo_json() {
         let eventos = vec![
             Event::SessionStarted { cli: "opencode".into(), session_ref: "ses_1".into(), cwd: "C:\\p".into() },
+            Event::SessionResumed { session_ref: "ses_1".into(), cwd: "C:\\p".into() },
             Event::MessageDelta { id: "a1".into(), role: Role::Assistant, text: "oi".into() },
             Event::MessageFinal { id: "t1".into(), role: Role::Reasoning, text: "hm".into() },
             Event::ToolStarted { id: "c1".into(), name: "edit".into(), input: json!({ "p": 1 }) },
@@ -139,5 +149,15 @@ mod tests {
         }
         assert_eq!(Decision::parse("talvez"), None);
         assert_eq!(Decision::parse(""), None);
+    }
+
+    #[test]
+    fn apenas_eventos_finais_sao_persistidos() {
+        assert!(Event::SessionStarted { cli: "x".into(), session_ref: "r".into(), cwd: "/p".into() }.is_persisted());
+        assert!(Event::SessionResumed { session_ref: "r".into(), cwd: "/p".into() }.is_persisted());
+        assert!(Event::MessageFinal { id: "a1".into(), role: Role::Assistant, text: "ok".into() }.is_persisted());
+        assert!(Event::TurnFinished { ok: true, error: None }.is_persisted());
+        assert!(!Event::MessageDelta { id: "a1".into(), role: Role::Assistant, text: "o".into() }.is_persisted());
+        assert!(!Event::Raw { cli: "x".into(), payload: json!({}) }.is_persisted());
     }
 }

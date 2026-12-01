@@ -1,0 +1,461 @@
+//! Persistencia SQLite do daemon (`specs/database/schema.md`).
+//! Unico dono do banco: `luna-core`. Segredos conhecidos sao mascarados antes de gravar `session_event`.
+
+use crate::mask::mask_json;
+use luna_protocol::{
+    api::{WorkspaceInfo, WorkspaceState},
+    Event,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::{
+    path::Path,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceRow {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+    pub state: WorkspaceState,
+    pub position: u32,
+    pub active_session_id: Option<String>,
+    pub created_at: i64,
+    pub last_opened_at: i64,
+    pub closed_at: Option<i64>,
+}
+
+impl WorkspaceRow {
+    pub fn to_info(&self, active_id: Option<&str>) -> WorkspaceInfo {
+        WorkspaceInfo {
+            workspace_id: self.id.clone(),
+            path: self.path.clone(),
+            name: self.name.clone(),
+            state: self.state,
+            position: self.position,
+            active: self.state == WorkspaceState::Open && active_id == Some(self.id.as_str()),
+            active_session_id: self.active_session_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SessionRow {
+    pub id: String,
+    pub workspace_id: String,
+    pub cli: String,
+    pub cli_session_id: String,
+    pub cwd: String,
+    pub worktree_path: Option<String>,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: String,
+    pub previous_session_id: Option<String>,
+    pub position: u32,
+    pub created_at: i64,
+    pub closed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredEvent {
+    pub seq: u64,
+    pub event: Event,
+}
+
+pub(crate) struct LoadedState {
+    pub workspaces: Vec<WorkspaceRow>,
+    pub active_workspace_id: Option<String>,
+    pub sessions: Vec<SessionRow>,
+    pub max_workspace_num: u64,
+    pub max_session_num: u64,
+}
+
+pub(crate) struct Db {
+    conn: Mutex<Connection>,
+}
+
+pub(crate) fn now_unix() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+fn parse_num_id(prefix: char, id: &str) -> u64 {
+    id.strip_prefix(prefix).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+}
+
+impl Db {
+    pub fn open(path: Option<&Path>) -> Result<Self, String> {
+        let conn = match path {
+            Some(p) => {
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("falha ao criar pasta do banco: {e}"))?;
+                }
+                let c = Connection::open(p).map_err(|e| format!("falha ao abrir SQLite {}: {e}", p.display()))?;
+                c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+                    .map_err(|e| format!("falha ao configurar SQLite: {e}"))?;
+                c
+            }
+            None => Connection::open_in_memory().map_err(|e| format!("falha ao abrir SQLite em memoria: {e}"))?,
+        };
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS workspace (
+                id TEXT PRIMARY KEY,
+                path TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                state TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                active_session_id TEXT,
+                created_at INTEGER NOT NULL,
+                last_opened_at INTEGER NOT NULL,
+                closed_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS session (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL,
+                cli TEXT NOT NULL,
+                cli_session_id TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                worktree_path TEXT,
+                title TEXT,
+                model TEXT,
+                effort TEXT,
+                permission_mode TEXT NOT NULL,
+                previous_session_id TEXT,
+                position INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                closed_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS session_event (
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, seq)
+            );
+            CREATE TABLE IF NOT EXISTS permission_rule (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL,
+                cli TEXT NOT NULL,
+                pattern TEXT NOT NULL,
+                decision TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS setting (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )
+        .map_err(|e| format!("falha ao inicializar esquema SQLite: {e}"))?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn load_state(&self) -> Result<LoadedState, String> {
+        let conn = self.lock();
+        let mut ws_stmt = conn
+            .prepare(
+                "SELECT id, path, name, state, position, active_session_id, created_at, last_opened_at, closed_at
+                 FROM workspace ORDER BY position ASC, created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let workspaces: Vec<WorkspaceRow> = ws_stmt
+            .query_map([], |row| {
+                let state_str: String = row.get(3)?;
+                let state = if state_str == "closed" { WorkspaceState::Closed } else { WorkspaceState::Open };
+                Ok(WorkspaceRow {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    name: row.get(2)?,
+                    state,
+                    position: row.get::<_, i64>(4)? as u32,
+                    active_session_id: row.get(5)?,
+                    created_at: row.get(6)?,
+                    last_opened_at: row.get(7)?,
+                    closed_at: row.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let active_workspace_id: Option<String> = conn
+            .query_row("SELECT value FROM setting WHERE key = 'active_workspace_id'", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let mut sess_stmt = conn
+            .prepare(
+                "SELECT id, workspace_id, cli, cli_session_id, cwd, worktree_path, title, model, effort,
+                        permission_mode, previous_session_id, position, created_at, closed_at
+                 FROM session ORDER BY position ASC, created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let all_sessions: Vec<SessionRow> = sess_stmt
+            .query_map([], |row| {
+                Ok(SessionRow {
+                    id: row.get(0)?,
+                    workspace_id: row.get(1)?,
+                    cli: row.get(2)?,
+                    cli_session_id: row.get(3)?,
+                    cwd: row.get(4)?,
+                    worktree_path: row.get(5)?,
+                    title: row.get(6)?,
+                    model: row.get(7)?,
+                    effort: row.get(8)?,
+                    permission_mode: row.get(9)?,
+                    previous_session_id: row.get(10)?,
+                    position: row.get::<_, i64>(11)? as u32,
+                    created_at: row.get(12)?,
+                    closed_at: row.get(13)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let max_workspace_num = workspaces.iter().map(|w| parse_num_id('w', &w.id)).max().unwrap_or(0);
+        let max_session_num = all_sessions.iter().map(|s| parse_num_id('s', &s.id)).max().unwrap_or(0);
+        Ok(LoadedState { workspaces, active_workspace_id, sessions: all_sessions, max_workspace_num, max_session_num })
+    }
+
+    pub fn set_active_workspace_id(&self, id: Option<&str>) -> Result<(), String> {
+        let conn = self.lock();
+        match id {
+            Some(wid) => conn
+                .execute(
+                    "INSERT INTO setting (key, value) VALUES ('active_workspace_id', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![wid],
+                )
+                .map(|_| ()),
+            None => conn.execute("DELETE FROM setting WHERE key = 'active_workspace_id'", []).map(|_| ()),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn upsert_workspace(&self, w: &WorkspaceRow) -> Result<(), String> {
+        let conn = self.lock();
+        let state = match w.state {
+            WorkspaceState::Open => "open",
+            WorkspaceState::Closed => "closed",
+        };
+        conn.execute(
+            "INSERT INTO workspace (id, path, name, state, position, active_session_id, created_at, last_opened_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                path = excluded.path,
+                name = excluded.name,
+                state = excluded.state,
+                position = excluded.position,
+                active_session_id = excluded.active_session_id,
+                last_opened_at = excluded.last_opened_at,
+                closed_at = excluded.closed_at",
+            params![
+                w.id,
+                w.path,
+                w.name,
+                state,
+                w.position as i64,
+                w.active_session_id,
+                w.created_at,
+                w.last_opened_at,
+                w.closed_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn insert_session(&self, s: &SessionRow) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO session (id, workspace_id, cli, cli_session_id, cwd, worktree_path, title, model, effort,
+                                  permission_mode, previous_session_id, position, created_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                s.id,
+                s.workspace_id,
+                s.cli,
+                s.cli_session_id,
+                s.cwd,
+                s.worktree_path,
+                s.title,
+                s.model,
+                s.effort,
+                s.permission_mode,
+                s.previous_session_id,
+                s.position as i64,
+                s.created_at,
+                s.closed_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_session_ref(&self, id: &str, cli_session_id: &str) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute("UPDATE session SET cli_session_id = ?2 WHERE id = ?1", params![id, cli_session_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_session_title(&self, id: &str, title: Option<&str>) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute("UPDATE session SET title = ?2 WHERE id = ?1", params![id, title])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_session_model(&self, id: &str, model: Option<&str>, effort: Option<&str>) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute("UPDATE session SET model = ?2, effort = ?3 WHERE id = ?1", params![id, model, effort])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_session_permission_mode(&self, id: &str, mode: &str) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute("UPDATE session SET permission_mode = ?2 WHERE id = ?1", params![id, mode])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_session_positions(&self, ordered_ids: &[String]) -> Result<(), String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for (pos, id) in ordered_ids.iter().enumerate() {
+            tx.execute("UPDATE session SET position = ?2 WHERE id = ?1", params![id, pos as i64])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn close_session(&self, id: &str, closed_at: i64) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute("UPDATE session SET closed_at = ?2 WHERE id = ?1", params![id, closed_at])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Transacao atomica para o plano B de `session.resume`: fecha a sessao antiga, grava a nova
+    /// e atualiza `active_session_id` do workspace se apontava para a antiga.
+    pub fn apply_plano_b(&self, old_id: &str, closed_at: i64, new_session: &SessionRow, replace_active_ws: bool) -> Result<(), String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("UPDATE session SET closed_at = ?2 WHERE id = ?1", params![old_id, closed_at])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO session (id, workspace_id, cli, cli_session_id, cwd, worktree_path, title, model, effort,
+                                  permission_mode, previous_session_id, position, created_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                new_session.id,
+                new_session.workspace_id,
+                new_session.cli,
+                new_session.cli_session_id,
+                new_session.cwd,
+                new_session.worktree_path,
+                new_session.title,
+                new_session.model,
+                new_session.effort,
+                new_session.permission_mode,
+                new_session.previous_session_id,
+                new_session.position as i64,
+                new_session.created_at,
+                new_session.closed_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        if replace_active_ws {
+            tx.execute(
+                "UPDATE workspace SET active_session_id = ?2 WHERE id = ?1",
+                params![new_session.workspace_id, new_session.id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Grava um evento final com mascaramento de segredos e aplica rotacao em `max_log` eventos.
+    pub fn append_event(&self, session_id: &str, seq: u64, event: &Event, max_log: usize) -> Result<(), String> {
+        let mut val = serde_json::to_value(event).map_err(|e| e.to_string())?;
+        mask_json(&mut val);
+        let ty = val["type"].as_str().unwrap_or("unknown").to_string();
+        let payload = serde_json::to_string(&val).map_err(|e| e.to_string())?;
+        let now = now_unix();
+
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO session_event (session_id, seq, type, payload, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, seq as i64, ty, payload, now],
+        )
+        .map_err(|e| e.to_string())?;
+        let max_log = max_log.max(1) as u64;
+        if seq > max_log {
+            let cutoff = (seq - max_log) as i64;
+            tx.execute("DELETE FROM session_event WHERE session_id = ?1 AND seq <= ?2", params![session_id, cutoff])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn event_bounds(&self, session_id: &str) -> Result<(u64, u64), String> {
+        let conn = self.lock();
+        let (min_seq, max_seq): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT MIN(seq), MAX(seq) FROM session_event WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        match (min_seq, max_seq) {
+            (Some(a), Some(b)) => Ok((a as u64, b as u64)),
+            _ => Ok((1, 0)),
+        }
+    }
+
+    pub fn load_events(&self, session_id: &str, from: u64) -> Result<(Vec<StoredEvent>, u64, u64), String> {
+        let conn = self.lock();
+        let (min_seq, max_seq): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT MIN(seq), MAX(seq) FROM session_event WHERE session_id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let (first_seq, last_seq) = match (min_seq, max_seq) {
+            (Some(a), Some(b)) => (a as u64, b as u64),
+            _ => return Ok((vec![], 1, 0)),
+        };
+        let mut stmt = conn
+            .prepare("SELECT seq, payload FROM session_event WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC")
+            .map_err(|e| e.to_string())?;
+        let events = stmt
+            .query_map(params![session_id, from as i64], |r| {
+                let seq = r.get::<_, i64>(0)? as u64;
+                let payload: String = r.get(1)?;
+                Ok((seq, payload))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter_map(|(seq, payload)| serde_json::from_str::<Event>(&payload).ok().map(|event| StoredEvent { seq, event }))
+            .collect();
+        Ok((events, first_seq, last_seq))
+    }
+}

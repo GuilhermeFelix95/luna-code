@@ -12,12 +12,12 @@
 mod connect;
 mod run;
 
-use luna_core::{Core, DefaultFactory};
+use luna_core::{Core, CoreConfig, DefaultFactory};
 use luna_ipc::Listener;
-use std::process::ExitCode;
+use std::{path::PathBuf, process::ExitCode};
 
 fn usage() -> ExitCode {
-    eprintln!("uso:\n  luna daemon\n  luna status\n  luna shutdown\n  luna run --cli <opencode|gemini> [--cwd DIR] [--permission approve|deny|ask] [--raw] [--keep] \"prompt\"\n  luna --version");
+    eprintln!("uso:\n  luna daemon\n  luna status\n  luna shutdown\n  luna run --cli <opencode|antigravity|claude|codex> [--cwd DIR] [--permission approve|deny|ask] [--raw] [--keep] \"prompt\"\n  luna --version");
     ExitCode::from(2)
 }
 
@@ -44,11 +44,26 @@ async fn main() -> ExitCode {
     }
 }
 
+fn db_path() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    }?;
+    let name = match std::env::var("LUNA_ENDPOINT_SUFFIX") {
+        Ok(s) if !s.is_empty() => format!("luna-{s}.db"),
+        _ => "luna.db".to_string(),
+    };
+    Some(base.join("luna").join(name))
+}
+
 async fn daemon() -> Result<ExitCode, String> {
     let endpoint = connect::endpoint().map_err(|e| e.to_string())?;
     let listener = Listener::bind(&endpoint).map_err(|e| format!("nao consegui iniciar o daemon: {e}"))?;
     eprintln!("luna daemon: pid {} ouvindo em {}", std::process::id(), endpoint.as_str());
-    let core = Core::new(DefaultFactory);
+    let core = Core::with_config(DefaultFactory, CoreConfig { db_path: db_path(), ..CoreConfig::default() });
     let on_signal = core.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {

@@ -55,6 +55,21 @@ async fn erros_de_metodo_parametros_cli_e_pasta() {
     assert_eq!(code(c.events_subscribe("s999", 0).await.unwrap_err()), error_code::SESSION_NOT_FOUND);
 }
 
+/// CLI cujo programa nao existe: erro tipado `cli_not_installed` (-32008), nao o generico -32003.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_nao_instalada_tem_erro_tipado() {
+    let d = start_daemon().await;
+    let (c, _n) = connect(&d).await;
+    let err = c.session_create("ausente", &cwd()).await.unwrap_err();
+    assert_eq!(err.code(), Some(error_code::CLI_NOT_INSTALLED), "{err:?}");
+    assert!(
+        matches!(&err, CallError::Rpc(e) if e.data["cli"] == "ausente" && e.data["program"] == "agy-que-nao-existe"),
+        "data: {{ cli, program }}: {err:?}"
+    );
+    assert_eq!(code(c.session_resume("ausente", &cwd(), "ref").await.unwrap_err()), error_code::CLI_NOT_INSTALLED, "tambem ao retomar");
+    assert_eq!(c.session_list().await.unwrap().len(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prompt_vazio_e_recusado() {
     let d = start_daemon().await;
@@ -90,7 +105,7 @@ async fn fluxo_completo_com_permissao_aprovada() {
 
     c.permission_respond(&s.session_id, "0", Decision::Approve).await.unwrap();
     let resto = events_until(&mut n, is_turn_finished).await;
-    assert_contiguous(&resto, ate_pedido.last().unwrap().seq + 1);
+    assert_contiguous(&resto, ate_pedido.last().unwrap().seq.unwrap() + 1);
     assert!(resto.iter().any(|e| matches!(&e.event, Event::PermissionResolved { decision, .. } if decision == "approve")));
     assert!(resto.iter().any(|e| matches!(&e.event, Event::ToolFinished { status, .. } if status == "completed")));
     assert!(resto.last().map(|e| matches!(e.event, Event::TurnFinished { ok: true, .. })).unwrap());
@@ -98,8 +113,8 @@ async fn fluxo_completo_com_permissao_aprovada() {
     // O estado volta ao repouso e um novo turno e aceito.
     let ate_idle = events_until(&mut n, |e| matches!(e, Event::Status { state: State::Idle, .. })).await;
     let info = c.session_list().await.unwrap().remove(0);
-    assert_eq!((info.status, info.turn_active, info.pending_permission.is_none()), (State::Idle, false, true));
-    assert_eq!(info.last_seq, ate_idle.last().unwrap().seq);
+    assert_eq!((info.status, info.turn_active, info.pending_permission.is_none()), (Some(State::Idle), false, true));
+    assert_eq!(info.last_seq, ate_idle.last().unwrap().seq.unwrap());
     c.session_prompt(&s.session_id, "de novo").await.unwrap();
     let seg = events_until(&mut n, is_turn_finished).await;
     assert!(seg.iter().any(|e| matches!(&e.event, Event::MessageFinal { text, .. } if text == "segundo")));
@@ -158,21 +173,28 @@ async fn fechar_o_cliente_nao_encerra_a_sessao_e_outro_cliente_reanexa() {
     assert_eq!(lista[0].pending_permission.as_ref().map(|p| p.id.as_str()), Some("0"), "o pedido continua pendente");
 
     // O cliente B recebe o historico exatamente como o A viu (e mais o que o A ainda nao leu: depois do
-    // pedido de permissao vem o `status: waiting_permission`)...
+    // pedido de permissao vem o `status: waiting_permission`), alem do delta acumulado da mensagem em andamento...
     let sub = b.events_subscribe(&sid, 0).await.unwrap();
     assert_eq!(sub.replaying, lista[0].last_seq, "o historico inteiro e reenviado");
     let historico = events_until(&mut nb, |e| matches!(e, Event::Status { state: State::WaitingPermission, .. })).await;
-    assert_eq!(historico.len() as u64, sub.replaying);
-    let ate_o_pedido = &historico[..vistos_pelo_primeiro.len()];
+    let historico_pers: Vec<_> = historico.iter().filter(|e| e.seq.is_some()).collect();
+    let vistos_pers: Vec<_> = vistos_pelo_primeiro.iter().filter(|e| e.seq.is_some()).collect();
+    assert_eq!(historico_pers.len() as u64, sub.replaying);
     assert_eq!(
-        ate_o_pedido.iter().map(|e| (e.seq, e.event.clone())).collect::<Vec<_>>(),
-        vistos_pelo_primeiro.iter().map(|e| (e.seq, e.event.clone())).collect::<Vec<_>>()
+        historico_pers[..vistos_pers.len()].iter().map(|e| (e.seq, e.event.clone())).collect::<Vec<_>>(),
+        vistos_pers.iter().map(|e| (e.seq, e.event.clone())).collect::<Vec<_>>()
     );
+    // O delta acumulado da mensagem em andamento vem depois do replay, com seq: None.
+    let delta_acum = timeout(Duration::from_secs(5), nb.recv()).await.unwrap().unwrap().parse();
+    assert!(matches!(
+        delta_acum,
+        ServerMessage::Event(ref e) if e.seq.is_none() && matches!(&e.event, Event::MessageDelta { text, .. } if text == "Vou escrever.")
+    ), "esperava delta acumulado sem seq, veio {delta_acum:?}");
 
     // ...e pode decidir e acompanhar o resto ao vivo, sem lacuna.
     b.permission_respond(&sid, "0", Decision::Approve).await.unwrap();
     let resto = events_until(&mut nb, is_turn_finished).await;
-    assert_contiguous(&resto, historico.last().unwrap().seq + 1);
+    assert_contiguous(&resto, historico.last().unwrap().seq.unwrap() + 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -189,7 +211,7 @@ async fn reanexar_com_from_recebe_so_o_que_faltou() {
     let sub = b.events_subscribe(&s.session_id, corte).await.unwrap();
     assert_eq!(sub.replaying, sub.last_seq - corte, "so o que veio depois do corte");
     let parcial = events_until(&mut nb, |e| matches!(e, Event::Status { state: State::WaitingPermission, .. })).await;
-    assert_eq!(parcial.len() as u64, sub.replaying);
+    assert_eq!(parcial.iter().filter(|e| e.seq.is_some()).count() as u64, sub.replaying);
     assert_contiguous(&parcial, corte + 1);
     // from alem do fim: nada reenviado e sem erro.
     let sub = b.events_unsubscribe(&s.session_id).await.and(b.events_subscribe(&s.session_id, 9999).await).unwrap();
@@ -198,7 +220,7 @@ async fn reanexar_com_from_recebe_so_o_que_faltou() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn historico_alem_do_limite_marca_truncado() {
-    let d = start_daemon_with(CoreConfig { max_log_events: 4, broadcast_capacity: 4096 }).await;
+    let d = start_daemon_with(CoreConfig { max_log_events: 4, broadcast_capacity: 4096, ..CoreConfig::default() }).await;
     let (c, mut n) = connect(&d).await;
     let s = c.session_create("scripted", &cwd()).await.unwrap();
     c.events_subscribe(&s.session_id, 0).await.unwrap();
@@ -272,7 +294,7 @@ async fn fechar_a_sessao_avisa_os_assinantes_e_a_remove() {
 /// Um cliente lento perde eventos, recebe `events.lagged` e se recupera reassinando com `from`: sem lacunas.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cliente_lento_recebe_lagged_e_se_recupera() {
-    let d = start_daemon_with(CoreConfig { max_log_events: 50_000, broadcast_capacity: 8 }).await;
+    let d = start_daemon_with(CoreConfig { max_log_events: 50_000, broadcast_capacity: 8, ..CoreConfig::default() }).await;
     let (c, mut n) = connect(&d).await;
     let s = c.session_create("flood", &cwd()).await.unwrap();
     c.events_subscribe(&s.session_id, 0).await.unwrap();
@@ -284,7 +306,11 @@ async fn cliente_lento_recebe_lagged_e_se_recupera() {
     let last = loop {
         let m = timeout(Duration::from_secs(30), n.recv()).await.expect("travou").expect("conexao fechou").parse();
         match m {
-            ServerMessage::Event(e) => recebidos.push(e.seq),
+            ServerMessage::Event(e) => {
+                if let Some(seq) = e.seq {
+                    recebidos.push(seq);
+                }
+            }
             ServerMessage::EventsLagged(l) => break l.last_seq,
             other => panic!("inesperado: {other:?}"),
         }
@@ -299,7 +325,9 @@ async fn cliente_lento_recebe_lagged_e_se_recupera() {
         let m = timeout(Duration::from_secs(60), n.recv()).await.expect("travou na recuperacao").unwrap().parse();
         if let ServerMessage::Event(e) = m {
             let fim = matches!(e.event, Event::TurnFinished { .. });
-            resto.push(e.seq);
+            if let Some(seq) = e.seq {
+                resto.push(seq);
+            }
             if fim {
                 break;
             }
@@ -388,7 +416,9 @@ async fn varias_sessoes_simultaneas_tem_seq_independentes() {
             if is_turn_finished(&e.event) {
                 fim.insert(e.session_id.clone());
             }
-            por_sessao.entry(e.session_id).or_default().push(e.seq);
+            if let Some(seq) = e.seq {
+                por_sessao.entry(e.session_id).or_default().push(seq);
+            }
         }
     }
     // Depois do `permission_requested` (ja consumido na 1a fase) os seq continuam sem lacuna em cada sessao.

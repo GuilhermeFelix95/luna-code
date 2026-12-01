@@ -1,0 +1,8 @@
+{"type":"status","state":"working","detail":null}
+{"type":"raw","cli":"antigravity","payload":{"availableCommands":[],"sessionUpdate":"available_commands_update"}}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"session_info_update","title":"Simple Response Request"}}
+{"type":"message_delta","id":"a1","role":"assistant","text":"A palavra exata que eu respondi na mensagem anterior foi **OK**."}
+{"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"usage_update","size":1048576,"used":10866}}
+{"type":"message_final","id":"a1","role":"assistant","text":"A palavra exata que eu respondi na mensagem anterior foi **OK**."}
+{"type":"turn_finished","ok":true,"error":null}
+{"type":"status","state":"idle","detail":null}

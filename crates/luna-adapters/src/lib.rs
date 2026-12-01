@@ -1,4 +1,4 @@
-//! Adaptadores das CLIs: ACP (`opencode`, `gemini`), Claude Code (`claude`) e Codex (`codex`).
+//! Adaptadores das CLIs: ACP (`opencode`, `antigravity`), Claude Code (`claude`) e Codex (`codex`).
 //!
 //! Cada adaptador lanca a CLI real e traduz o canal estruturado dela para `luna_protocol::Event`.
 //! Regras de arquitetura:

@@ -38,3 +38,9 @@ reprodução mudar de resultado, entenda por quê antes de regenerar a referênc
 - `permission-approve`: pedido de permissão aprovado; o arquivo é escrito. Inclui o pedido
   `fs/write_text_file` que o OpenCode faz ao cliente mesmo sem a capacidade anunciada.
 - `permission-deny`: pedido negado; a ferramenta falha e o turno termina sem texto do assistente.
+
+## Cenarios atuais (`acp/antigravity-1.5.21`, gravado de `agy acp`)
+- `stream`: resposta de texto, sem ferramentas. `session/new` traz `configOptions` com `model`, `thought_level` e `mode` (o bloco legado `models` e ignorado).
+- `permission-approve`: pedido de permissao aprovado para `run_command`; o comando executa e o assistente responde.
+- `permission-deny`: pedido de permissao negado para `run_command`; a ferramenta falha (`status: failed`).
+- `resume`: retomada por `session/resume` com resposta lembrando da mensagem anterior.

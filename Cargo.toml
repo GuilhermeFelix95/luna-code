@@ -26,6 +26,7 @@ windows-sys = "0.61"
 gpui = "0.2.2"
 async-channel = "2"
 unicode-segmentation = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [workspace.lints.cargo]
 # As dependencias entre crates foram declaradas antes do codigo (para a regra de arquitetura ja

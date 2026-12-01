@@ -8,12 +8,14 @@
 //! Origem do codigo: validado em `spikes/spike/src/daemon.rs` (S7).
 
 mod core;
+mod db;
 mod error;
 mod factory;
+mod mask;
 mod server;
 mod session;
 
 pub use crate::core::{Core, CoreConfig};
 pub use error::RpcFailure;
-pub use factory::{AdapterFactory, DefaultFactory, FactoryError};
+pub use factory::{AdapterFactory, BoxFuture, DefaultFactory, FactoryError, SessionOptions};
 pub use server::serve;

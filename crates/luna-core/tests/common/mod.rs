@@ -4,13 +4,13 @@
 #![allow(dead_code)]
 
 use luna_adapters::{AnyAdapter, Error, Script, ScriptedAdapter, Step, Turn};
-use luna_core::{AdapterFactory, Core, CoreConfig, FactoryError};
+use luna_core::{AdapterFactory, BoxFuture, Core, CoreConfig, FactoryError};
 use luna_ipc::{
     client::{Client, Notification, ServerMessage},
     Endpoint, Listener,
 };
 use luna_protocol::{
-    api::EventNotification,
+    api::{EventNotification, ModelInfo},
     Event, Role,
 };
 use std::{
@@ -64,11 +64,11 @@ fn standard_script() -> Script {
 /// Um turno que emite muitos eventos grandes de uma vez (para forcar um cliente lento a ficar para tras).
 fn flood_script(events: usize, bytes: usize) -> Script {
     let payload = "x".repeat(bytes);
-    let steps = (0..events).map(|i| Step::Emit(Event::Raw { cli: "flood".into(), payload: serde_json::json!({ "i": i, "p": payload }) })).collect();
+    let steps = (0..events).map(|i| Step::Emit(Event::Status { state: luna_protocol::State::Working, detail: Some(format!("{i}:{payload}")) })).collect();
     Script { session_ref: "ses_flood".into(), turns: vec![Turn { steps }] }
 }
 
-/// CLIs de teste: `scripted` (padrao), `flood` (muitos eventos), `boom` (nao inicia). Outras: nao suportadas.
+/// CLIs de teste: `scripted` (padrao), `flood` (muitos eventos), `boom` (nao inicia), `ausente` (programa nao instalado). Outras: nao suportadas.
 pub struct TestFactory;
 
 impl AdapterFactory for TestFactory {
@@ -78,10 +78,31 @@ impl AdapterFactory for TestFactory {
             "scripted" => standard_script(),
             "flood" => flood_script(6_000, 2_000),
             "boom" => return Err(FactoryError::Adapter(Error::Protocol("a CLI nao iniciou".into()))),
+            "ausente" => {
+                let source = std::io::Error::from(std::io::ErrorKind::NotFound);
+                return Err(FactoryError::Adapter(Error::Spawn { command: "agy-que-nao-existe".into(), source }));
+            }
             other => return Err(FactoryError::Unsupported(format!("CLI nao suportada: {other}"))),
         };
         let (adapter, rx) = ScriptedAdapter::new(cli, &cwd, script);
         Ok((adapter.into(), rx))
+    }
+
+    fn list_models<'a>(&'a self, cli: &'a str, _cwd: &'a Path) -> BoxFuture<'a, Result<Vec<ModelInfo>, FactoryError>> {
+        Box::pin(async move {
+            match cli {
+                "scripted" => Ok(vec![
+                    ModelInfo { id: "m-padrao".into(), name: "Modelo Padrao".into(), default: true, efforts: vec!["low".into(), "high".into()] },
+                    ModelInfo { id: "m-sem-effort".into(), name: "Sem Effort".into(), default: false, efforts: vec![] },
+                ]),
+                "ausente" => {
+                    let source = std::io::Error::from(std::io::ErrorKind::NotFound);
+                    Err(FactoryError::Adapter(Error::Spawn { command: "agy-que-nao-existe".into(), source }))
+                }
+                "boom" => Err(FactoryError::Adapter(Error::Protocol("falha na sonda".into()))),
+                other => Err(FactoryError::Unsupported(format!("CLI nao suportada: {other}"))),
+            }
+        })
     }
 }
 
@@ -130,9 +151,15 @@ pub fn is_turn_finished(e: &Event) -> bool {
     matches!(e, Event::TurnFinished { .. })
 }
 
-/// Os `seq` devem ser 1, 2, 3... sem lacunas nem repeticoes (ou a partir de `first`).
+/// Os `seq` persistidos devem ser `first, first+1, ...` sem lacunas nem repeticoes; eventos volateis tem `seq: None`.
 pub fn assert_contiguous(events: &[EventNotification], first: u64) {
-    for (i, e) in events.iter().enumerate() {
-        assert_eq!(e.seq, first + i as u64, "lacuna ou repeticao no seq {}: {:?}", first + i as u64, events.iter().map(|e| e.seq).collect::<Vec<_>>());
+    let mut expected = first;
+    for e in events {
+        if e.event.is_persisted() {
+            assert_eq!(e.seq, Some(expected), "lacuna ou repeticao no seq {expected}: {:?}", events.iter().map(|e| e.seq).collect::<Vec<_>>());
+            expected += 1;
+        } else {
+            assert_eq!(e.seq, None, "evento volatil nao deve ter seq: {e:?}");
+        }
     }
 }

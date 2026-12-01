@@ -8,7 +8,7 @@ mod translate;
 pub use translate::{LineOutcome, PermissionReply, Translator};
 
 use crate::{process::{command, resolve_command}, record::Recorder, Adapter, Error, Result};
-use luna_protocol::{Decision, Event, State};
+use luna_protocol::{api::ModelInfo, Decision, Event, State};
 use serde_json::{json, Value};
 use std::{
     collections::hash_map::RandomState,
@@ -106,6 +106,24 @@ impl ClaudeAdapter {
             },
             rx,
         )
+    }
+
+    /// Lista os aliases oficiais do Claude Code apos verificar que o binario existe no sistema.
+    pub async fn probe_models(opts: &ClaudeOptions) -> Result<Vec<ModelInfo>> {
+        let program = resolve_command(&opts.command);
+        let out = command(&program)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|source| Error::Spawn { command: program.display().to_string(), source })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(Error::Protocol(format!("claude --version falhou ({}): {stderr}", out.status)));
+        }
+        Ok(fixed_models())
     }
 
     async fn launch(&mut self, session_args: [&str; 2]) -> Result<()> {
@@ -210,6 +228,40 @@ impl Adapter for ClaudeAdapter {
         Ok(())
     }
 
+    async fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<()> {
+        self.opts.model = Some(model.to_string());
+        self.opts.effort = effort.map(str::to_string);
+        if self.stdin.lock().await.is_some() {
+            let id = format!("req-{}", self.next_req.fetch_add(1, Ordering::Relaxed));
+            self.send(&json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": { "subtype": "set_model", "model": model }
+            }))
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, mode: &str) -> Result<()> {
+        let mapped = match mode {
+            "ask" => "default",
+            "allow_all" => "bypassPermissions",
+            other => return Err(Error::Unsupported(format!("modo de permissao invalido: {other}"))),
+        };
+        self.opts.permission_mode = mapped.to_string();
+        if self.stdin.lock().await.is_some() {
+            let id = format!("req-{}", self.next_req.fetch_add(1, Ordering::Relaxed));
+            self.send(&json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": { "subtype": "set_permission_mode", "mode": mapped }
+            }))
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn interrupt(&mut self) -> Result<()> {
         let id = format!("req-{}", self.next_req.fetch_add(1, Ordering::Relaxed));
         self.send(&json!({ "type": "control_request", "request_id": id, "request": { "subtype": "interrupt" } }))
@@ -252,4 +304,13 @@ async fn stderr_loop(stderr: ChildStderr, tx: mpsc::Sender<Event>) {
     while let Ok(Some(line)) = lines.next_line().await {
         emit(&tx, vec![Event::Raw { cli: CLI.into(), payload: json!({ "stderr": line }) }]).await;
     }
+}
+
+/// Aliases oficiais do Claude Code (specs/api/protocol.md).
+pub fn fixed_models() -> Vec<ModelInfo> {
+    let efforts: Vec<String> = ["low", "medium", "high", "xhigh", "max"].into_iter().map(String::from).collect();
+    ["default", "best", "sonnet", "opus", "haiku", "sonnet[1m]", "opus[1m]"]
+        .into_iter()
+        .map(|id| ModelInfo { id: id.into(), name: id.into(), default: id == "default", efforts: efforts.clone() })
+        .collect()
 }
