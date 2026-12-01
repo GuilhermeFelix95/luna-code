@@ -3,7 +3,7 @@
 
 use crate::{
     error::RpcFailure,
-    factory::{AdapterFactory, FactoryError},
+    factory::{AdapterFactory, FactoryError, SessionOptions},
     session::{Session, Snapshot},
 };
 use luna_adapters::{Adapter, Error as AdapterError};
@@ -93,7 +93,12 @@ impl Core {
     }
 
     pub async fn create_session(&self, p: SessionCreateParams) -> Result<SessionCreated, RpcFailure> {
-        let s = self.open(&p.cli, &p.cwd, None).await?;
+        let opts = SessionOptions {
+            model: p.model,
+            effort: p.effort,
+            permission_mode: p.permission_mode,
+        };
+        let s = self.open(&p.cli, &p.cwd, None, opts).await?;
         Ok(created(&s))
     }
 
@@ -103,11 +108,11 @@ impl Core {
         if let Some(s) = existing {
             return Ok(created(&s));
         }
-        let s = self.open(&p.cli, &p.cwd, Some(&p.session_ref)).await?;
+        let s = self.open(&p.cli, &p.cwd, Some(&p.session_ref), SessionOptions::default()).await?;
         Ok(created(&s))
     }
 
-    async fn open(&self, cli: &str, cwd: &str, resume: Option<&str>) -> Result<Arc<Session>, RpcFailure> {
+    async fn open(&self, cli: &str, cwd: &str, resume: Option<&str>, opts: SessionOptions) -> Result<Arc<Session>, RpcFailure> {
         let path = Path::new(cwd);
         if !path.is_absolute() {
             return Err(RpcFailure::invalid_params(format!("cwd deve ser um caminho absoluto: {cwd}")));
@@ -115,7 +120,7 @@ impl Core {
         if !path.is_dir() {
             return Err(RpcFailure::invalid_params(format!("cwd nao e uma pasta existente: {cwd}")));
         }
-        let (mut adapter, mut rx) = self.factory.create(cli, path).map_err(|e| match e {
+        let (mut adapter, mut rx) = self.factory.create_with_options(cli, path, &opts).map_err(|e| match e {
             FactoryError::Unsupported(m) => RpcFailure::new(error_code::CLI_UNSUPPORTED, m),
             FactoryError::Adapter(e) => RpcFailure::adapter_failed(e.to_string(), vec![]),
         })?;

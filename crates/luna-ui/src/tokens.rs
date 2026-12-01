@@ -1,0 +1,107 @@
+//! Tokens visuais da UI (`specs/ui/tokens.md`). Suporta Dark AMOLED e Light.
+
+use gpui::{px, rgb, rgba, Hsla, Pixels};
+use luna_protocol::State;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub bg_base: Hsla,
+    pub bg_surface: Hsla,
+    pub bg_surface_elevated: Hsla,
+    pub bg_code_block: Hsla,
+    pub border_subtle: Hsla,
+    pub border_hover: Hsla,
+    pub text_primary: Hsla,
+    pub text_primary_fg: Hsla,
+    pub text_muted: Hsla,
+    pub text_subtle: Hsla,
+    pub status_working: Hsla,
+    pub status_permission: Hsla,
+    pub status_idle: Hsla,
+    pub status_error: Hsla,
+    pub perm_border: Hsla,
+    pub allow_all_bg: Hsla,
+    pub allow_all_text: Hsla,
+    pub modal_backdrop: Hsla,
+}
+
+impl Palette {
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Dark => Self::dark(),
+            ThemeMode::Light => Self::light(),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            bg_base: rgb(0x000000).into(),
+            bg_surface: rgb(0x0A0B0E).into(),
+            bg_surface_elevated: rgb(0x12141A).into(),
+            bg_code_block: rgb(0x040507).into(),
+            border_subtle: rgba(0xFFFFFF14).into(),
+            border_hover: rgba(0xFFFFFF2E).into(),
+            text_primary: rgb(0xEEF3F8).into(),
+            text_primary_fg: rgb(0x050608).into(),
+            text_muted: rgb(0x848E9F).into(),
+            text_subtle: rgb(0x505866).into(),
+            status_working: rgb(0xEAB308).into(),
+            status_permission: rgb(0xF97316).into(),
+            status_idle: rgb(0x22C55E).into(),
+            status_error: rgb(0xEF4444).into(),
+            perm_border: rgba(0xF9731673).into(),
+            allow_all_bg: rgba(0xF9731624).into(),
+            allow_all_text: rgb(0xFDBA74).into(),
+            modal_backdrop: rgba(0x000000BD).into(),
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            bg_base: rgb(0xF6F8FA).into(),
+            bg_surface: rgb(0xFFFFFF).into(),
+            bg_surface_elevated: rgb(0xEAEFF4).into(),
+            bg_code_block: rgb(0xEEF2F6).into(),
+            border_subtle: rgba(0x0F172A1A).into(),
+            border_hover: rgba(0x0F172A38).into(),
+            text_primary: rgb(0x0F172A).into(),
+            text_primary_fg: rgb(0xF8FAFC).into(),
+            text_muted: rgb(0x475569).into(),
+            text_subtle: rgb(0x64748B).into(),
+            status_working: rgb(0xCA8A04).into(),
+            status_permission: rgb(0xEA580C).into(),
+            status_idle: rgb(0x16A34A).into(),
+            status_error: rgb(0xDC2626).into(),
+            perm_border: rgba(0xEA580C73).into(),
+            allow_all_bg: rgba(0xEA580C1F).into(),
+            allow_all_text: rgb(0xC2410C).into(),
+            modal_backdrop: rgba(0x0F172A7A).into(),
+        }
+    }
+
+    pub fn status_color(&self, state: State) -> Hsla {
+        match state {
+            State::Working => self.status_working,
+            State::WaitingPermission => self.status_permission,
+            State::Idle => self.status_idle,
+            State::Error => self.status_error,
+        }
+    }
+}
+
+pub const TEXT_PRIMARY: u32 = 0xEEF3F8;
+pub const TEXT_SUBTLE: u32 = 0x505866;
+pub const SELECTION_BG: u32 = 0xEEF3F828;
+
+pub const SIDEBAR_WIDTH: Pixels = px(244.);
+pub const SIDEBAR_RAIL_WIDTH: Pixels = px(44.);
+pub const CHAT_MAX_WIDTH: Pixels = px(680.);

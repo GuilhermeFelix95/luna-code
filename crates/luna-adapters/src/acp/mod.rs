@@ -8,7 +8,7 @@ mod translate;
 
 pub use translate::{PermissionReply, RequestOutcome, Translator};
 
-use crate::{process::resolve_command, record::Recorder, rpc::Rpc, Adapter, Error, Result};
+use crate::{process::{command, resolve_command}, record::Recorder, rpc::Rpc, Adapter, Error, Result};
 use luna_protocol::{
     jsonrpc::{classify, id_key, Incoming},
     Decision, Event, State,
@@ -22,7 +22,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::{Child, ChildStderr, ChildStdout, Command},
+    process::{Child, ChildStderr, ChildStdout},
     sync::mpsc,
 };
 
@@ -77,7 +77,7 @@ impl AcpAdapter {
     /// Lanca a CLI. Deve ser chamado dentro de um runtime tokio. Devolve o adaptador e o canal de eventos.
     pub fn spawn(opts: AcpOptions) -> Result<(Self, mpsc::Receiver<Event>)> {
         let program = resolve_command(&opts.command);
-        let mut child = Command::new(&program)
+        let mut child = command(&program)
             .args(&opts.args)
             .current_dir(&opts.cwd)
             .stdin(Stdio::piped())
