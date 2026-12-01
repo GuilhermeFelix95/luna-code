@@ -118,10 +118,20 @@ fn dacl_sddl(handle: RawHandle) -> io::Result<String> {
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(rc as i32));
         }
+        let result = sd_to_sddl(sd);
+        LocalFree(sd);
+        result
+    }
+}
+
+/// Converte um descritor de seguranca em SDDL (so o DACL), do jeito do Windows: ele abrevia contas
+/// conhecidas (`LA` = Administrator local, `SY` = LocalSystem...).
+fn sd_to_sddl(sd: *mut c_void) -> io::Result<String> {
+    // SAFETY: `sd` e um descritor valido; a string devolvida e liberada com LocalFree.
+    unsafe {
         let mut out: *mut u16 = null_mut();
         let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut out, null_mut());
         let err = last_error("ConvertSecurityDescriptorToStringSecurityDescriptorW");
-        LocalFree(sd);
         if ok == 0 {
             return Err(err);
         }
@@ -154,6 +164,11 @@ impl UserOnlyAcl {
         }
         let attrs = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
         Ok(Self { sd, attrs })
+    }
+
+    /// O DACL que pedimos, escrito pelo Windows (referencia para a auditoria).
+    fn sddl(&self) -> io::Result<String> {
+        sd_to_sddl(self.sd)
     }
 }
 
@@ -207,15 +222,25 @@ impl Listener {
 
     /// Le de volta o DACL aplicado pelo Windows ao pipe.
     pub fn audit(&self) -> io::Result<Audit> {
-        let sddl = dacl_sddl(self.next.as_raw_handle())?;
-        let sid = current_user_sid()?;
-        let aces = sddl.matches("(A;").count() + sddl.matches("(D;").count();
-        let aberto = [";WD)", ";AN)", ";BU)", ";AU)", "S-1-1-0", "S-1-5-7"].iter().any(|p| sddl.contains(p));
-        Ok(Audit {
-            restricted_to_current_user: aces == 1 && sddl.contains(&sid) && !aberto,
-            details: format!("DACL {sddl}; usuario {sid}; {aces} ACE(s)"),
-        })
+        let aplicado = dacl_sddl(self.next.as_raw_handle())?;
+        let esperado = self.acl.sddl()?;
+        let (restricted, aces) = dacl_restricted_to(&aplicado, &esperado);
+        Ok(Audit { restricted_to_current_user: restricted, details: format!("DACL aplicado {aplicado}; esperado {esperado}; {aces} ACE(s)") })
     }
+}
+
+/// O trustee (quem recebe o acesso) de cada ACE de um DACL em SDDL. Uma ACE e
+/// `(tipo;flags;direitos;guid;guid-herdado;trustee[;condicao])`.
+fn trustees(sddl: &str) -> Vec<&str> {
+    sddl.split('(').skip(1).filter_map(|ace| ace.split(')').next()?.split(';').nth(5)).collect()
+}
+
+/// Diz se o DACL aplicado concede acesso somente a quem o DACL esperado concede (o usuario atual).
+/// Compara os trustees, ja que o Windows abrevia contas conhecidas e o texto do SID pode nao aparecer.
+/// Devolve tambem o numero de ACEs do DACL aplicado.
+fn dacl_restricted_to(aplicado: &str, esperado: &str) -> (bool, usize) {
+    let (a, e) = (trustees(aplicado), trustees(esperado));
+    (a.len() == 1 && e.len() == 1 && a[0] == e[0], a.len())
 }
 
 pub async fn connect(name: &str) -> io::Result<Connection> {
@@ -295,5 +320,53 @@ mod tests {
     fn sid_do_usuario_tem_formato_valido() {
         let sid = current_user_sid().unwrap();
         assert!(sid.starts_with("S-1-5-"), "SID inesperado: {sid}");
+    }
+
+    const USUARIO: &str = "S-1-5-21-2315611937-1800655502-2561009274-1001";
+
+    /// O DACL aplicado vem com FA (o Windows traduz o GA que pedimos); o esperado, com GA.
+    #[test]
+    fn dacl_de_uma_ace_do_usuario_e_restrito() {
+        let esperado = format!("D:P(A;;GA;;;{USUARIO})");
+        assert_eq!(dacl_restricted_to(&format!("D:P(A;;FA;;;{USUARIO})"), &esperado), (true, 1));
+    }
+
+    /// Regressao do CI (GitHub Actions, windows-latest): o usuario era o Administrator embutido
+    /// (RID 500) e o Windows escreveu `LA` no lugar do SID. A auditoria marcava, errado, como nao restrito.
+    #[test]
+    fn dacl_com_alias_do_windows_e_restrito_quando_o_esperado_tem_o_mesmo_alias() {
+        assert_eq!(dacl_restricted_to("D:P(A;;FA;;;LA)", "D:P(A;;GA;;;LA)"), (true, 1));
+        assert_eq!(dacl_restricted_to("D:P(A;;FA;;;SY)", "D:P(A;;GA;;;SY)"), (true, 1));
+    }
+
+    #[test]
+    fn dacl_padrao_do_windows_nao_e_restrito() {
+        let padrao = format!("D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{USUARIO})(A;;FR;;;WD)(A;;FR;;;AN)");
+        assert_eq!(dacl_restricted_to(&padrao, &format!("D:P(A;;GA;;;{USUARIO})")), (false, 5));
+    }
+
+    #[test]
+    fn dacl_de_outra_conta_nao_e_restrito() {
+        let esperado = format!("D:P(A;;GA;;;{USUARIO})");
+        assert!(!dacl_restricted_to("D:P(A;;FA;;;S-1-5-21-1-2-3-1002)", &esperado).0);
+        // Um alias de outra conta nao pode passar por "o usuario atual".
+        assert!(!dacl_restricted_to("D:P(A;;FA;;;LA)", &esperado).0);
+        assert!(!dacl_restricted_to(&format!("D:P(A;;FA;;;{USUARIO})"), "D:P(A;;GA;;;LA)").0);
+    }
+
+    #[test]
+    fn dacl_para_todos_ou_anonimo_nao_e_restrito() {
+        let esperado = format!("D:P(A;;GA;;;{USUARIO})");
+        for aberto in ["D:P(A;;FA;;;WD)", "D:P(A;;FA;;;AN)", "D:P(A;;FA;;;BU)", "D:P(A;;FA;;;AU)"] {
+            assert!(!dacl_restricted_to(aberto, &esperado).0, "{aberto}");
+        }
+    }
+
+    #[test]
+    fn extrai_o_trustee_de_cada_ace() {
+        assert_eq!(trustees("D:P(A;;FA;;;LA)"), vec!["LA"]);
+        assert_eq!(trustees("D:(A;;FA;;;SY)(A;;FR;;;WD)"), vec!["SY", "WD"]);
+        assert!(trustees("D:").is_empty());
+        assert!(trustees("lixo (sem;campos)").is_empty());
     }
 }
