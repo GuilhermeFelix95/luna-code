@@ -119,16 +119,29 @@ pub const SIDEBAR_RAIL_WIDTH: Pixels = px(44.);
 pub const RIGHT_PANEL_DEFAULT_WIDTH: f32 = 320.0;
 pub const RIGHT_PANEL_MIN_WIDTH: f32 = 220.0;
 pub const RIGHT_PANEL_MAX_WIDTH: f32 = 560.0;
+/// Fração da janela que o painel sobreposto (estreita) pode ocupar (`ui/design.md` Decisões 20).
+pub const RIGHT_PANEL_OVERLAY_MAX_RATIO: f32 = 0.9;
 /// Largura da alça de redimensionar o painel direito (px).
 pub const RIGHT_RESIZE_HANDLE_WIDTH: f32 = 5.0;
 pub const CHAT_MAX_WIDTH: Pixels = px(680.);
+/// Chat nunca abaixo de ~360 px na janela larga (`ui/design.md` P12).
+pub const CHAT_MIN_WIDTH: f32 = 360.0;
+/// Janela até esta largura (px) é estreita; a partir de 928 px é larga (`ui/design.md` Decisões 2).
+pub const NARROW_MAX_WINDOW_WIDTH: f32 = 927.0;
+/// Largura mínima da janela (`ui/design.md` Decisões 20).
+pub const WINDOW_MIN_WIDTH: f32 = 640.0;
 
 /// Sombra `shadow-popover` (menus: «/» e o do commit). `tokens.md` §4.1.
 pub fn sombra_popover() -> BoxShadow {
     BoxShadow { color: hsla(0., 0., 0., 0.6), offset: point(px(0.), px(12.)), blur_radius: px(32.), spread_radius: px(0.) }
 }
 
-/// Sombra `shadow-card` (balão de cotas; painel direito sobreposto). `tokens.md` §4.1.
+/// Sombra `shadow-card` (balão de cotas). `tokens.md` §4.1.
 pub fn sombra_card() -> BoxShadow {
     BoxShadow { color: hsla(0., 0., 0., 0.6), offset: point(px(0.), px(16.)), blur_radius: px(40.), spread_radius: px(0.) }
+}
+
+/// Sombra do painel direito sobreposto (janela estreita): `shadow-card` com deslocamento `-16px 0 40px` (`ui/design.md` P12).
+pub fn sombra_painel_direito() -> BoxShadow {
+    BoxShadow { color: hsla(0., 0., 0., 0.6), offset: point(px(-16.), px(0.)), blur_radius: px(40.), spread_radius: px(0.) }
 }

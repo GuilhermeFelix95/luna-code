@@ -448,6 +448,17 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 | Aria do fundo escurecido † | Fechar painel | Close panel |
 | Aria do rail direito † | Painel direito | Right panel |
 
+**Decisões de implementação da P12 (G3; padrão, revisável):**
+- Altura mínima da janela: sem mínimo (só a largura mínima de 640 px).
+- Iniciais do rail: as 2 primeiras letras do nome do workspace.
+- Badge de contagem do rail: pílula de 15 px, 11 px, fundo `text-primary` e texto invertido, deslocada para fora do canto superior direito do ícone.
+- Sombra do painel sobreposto: deslocamento `-16px 0 40px` (P12 prevalece sobre o §4.1 de `tokens.md`).
+- O fundo escurecido cobre a janela inteira exceto o rail direito (escurece também a sidebar esquerda).
+- Ctrl+B e o botão de expandir na janela estreita só alteram a preferência; o efeito aparece quando a janela alarga.
+- Esc fecha o painel só na janela estreita.
+- O fundo escurecido aparece e some sem fade (a spec só define o slide do painel).
+- Não validado na GUI: sobreposição e clique no fundo, sombra, badge, iniciais longas, Esc com foco em campo, slide ao cruzar 928 px, janela de 640 px.
+
 ## P13. Notificações
 
 > Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção F).
@@ -609,7 +620,7 @@ Outras escolhas de implementação, sem texto na spec:
 1. **Foco de teclado nas ações de linha** (G2.5): mostrar a camada de ações no foco, além do hover.
 2. **Badge de extensão 8,5 px** (Pendência 4): confirmar entre 8,5 px e 11 px (G2.6).
 3. **Estilos de tooltip, checkbox e botões de lote** (G2.15): confirmar em design próprio.
-4. **Badge de contagem do rail** (`99+`, `tokens.md` §4.2): fica para a entrega G3.
+4. **Badge de contagem do rail** (`99+`, `tokens.md` §4.2): entregue na G3 (P12).
 5. **Validação na GUI:** rolagem preservada, hover que cancela a confirmação, layout em 220 px, Ctrl+Enter e Esc no menu. Os testes automáticos cobrem só a lógica pura (ver G2.18 a G2.23).
 
 ## Pendências (mockup de 2026-12-02)
