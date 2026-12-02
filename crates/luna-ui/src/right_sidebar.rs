@@ -69,6 +69,7 @@ impl LunaApp {
 
     fn toggle_right_tab(&mut self, tab: RightTab, cx: &mut Context<Self>) {
         if self.right_tab == Some(tab) {
+            self.right_last_tab = Some(tab);
             self.right_tab = None;
         } else {
             self.sync_right_workspace();
@@ -78,6 +79,7 @@ impl LunaApp {
                 RightTab::Terminal => self.ensure_terminal(cx),
             }
             self.right_tab = Some(tab);
+            self.right_last_tab = Some(tab);
         }
         cx.notify();
     }
@@ -133,8 +135,11 @@ impl LunaApp {
         cx.notify();
     }
 
-    pub(crate) fn render_right_panel(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let tab = self.right_tab?;
+    pub(crate) fn render_right_panel(&mut self, width: f32, p: Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let tab = self.right_tab.or(self.right_last_tab)?;
+        if width <= 0.5 {
+            return None;
+        }
         self.sync_right_workspace();
 
         let (title, sub) = match tab {
@@ -212,15 +217,21 @@ impl LunaApp {
         Some(
             div()
                 .flex_none()
-                .w(px(320.))
+                .w(px(width))
                 .h_full()
+                .overflow_hidden()
                 .bg(p.bg_surface)
                 .border_l_1()
                 .border_color(p.border_subtle)
-                .flex()
-                .flex_col()
-                .child(header)
-                .child(body),
+                .child(
+                    div()
+                        .w(px(320.))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(header)
+                        .child(body),
+                ),
         )
     }
 

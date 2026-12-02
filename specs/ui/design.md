@@ -9,7 +9,7 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 
 ## Telas e Componentes do MVP
 
-### 1. Sidebar (`244 px` expandida / `44 px` rail)
+### 1. Sidebar (`244 px` expandida / `44 px` rail, transição slide `200 ms` ease-out)
 - **Topo:** ícone oficial da Lua Crescente + `Luna Code`, botão de busca (`Ctrl+K`) e botão de recolher para rail de `44 px` (`Ctrl+B`).
 - **Seção `Spaces`:** lista dos workspaces/pastas abertos com botão `+` (abre o modal **Nova sessão** com seletor nativo de pastas).
 - **Seção `Agents`:** lista das sessões com ícone oficial da CLI, nome do workspace + título automático (gerado pelo 1º prompt; `"Nova conversa"` antes disso), ponto de estado e ações de **Renomear** e **Excluir** no hover.
@@ -24,7 +24,7 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
   - **Card de permissão** fixo acima do composer quando houver pedido pendente.
   - **Composer** com balões ancorados para **Modelo** (lista vinda de `models.list` do daemon, não descoberta pela UI; com scroll e sem opção "Padrão") e **Effort** (`low`, `medium`, `high`), além do botão **Pedir aprovação / Permitir tudo**.
 
-### 3. Sidebar Direita (`44 px` rail + `320 px` painel)
+### 3. Sidebar Direita (`44 px` rail + `320 px` painel, transição slide `200 ms` ease-out)
 - **Rail direito (`44 px`, sempre visível):** ícones para **Arquivos**, **Git** (com badge quando há alterações) e **Terminal**. Clicar em um ícone abre ou alterna o painel direito diretamente naquela seção; clicar novamente no ícone ativo recolhe o painel.
 - **Arquivos:** árvore de arquivos da pasta do workspace ativo (ignorando `.git`, `target`, `node_modules`) e expandir/recolher pastas. Clicar em um arquivo abre-o na área central em **split view** ao lado do chat, com edição por linha e salvamento (`Salvar` / `Ctrl+S`).
 - **Git / Alterações:** quando o workspace é repositório Git, exibe branch, lista de alterações, diff colorido, stage/unstage e commit rápido; quando não há Git, calcula o diff via snapshot local da sessão.
