@@ -23,6 +23,8 @@ mod syntax;
 mod tab_beam;
 mod terminal;
 mod text_input;
+mod text_layout;
+mod text_lines;
 mod tokens;
 
 use anim::SlideAnim;
@@ -53,7 +55,7 @@ use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
 };
-use text_input::{SubmitEvent, TextInput};
+use text_input::{BlankChanged, SubmitEvent, TextInput};
 use tokens::{Palette, ThemeMode};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -142,7 +144,7 @@ impl LunaApp {
 
         let text_col = if prefs.theme == ThemeMode::Light { 0x0F172A } else { 0xEEF3F8 };
         let composer = cx.new(|cx| {
-            let mut t = TextInput::new(cx, "Enviar instrucao... (Enter envia)");
+            let mut t = TextInput::new_multiline(cx, "Enviar instrucao... (Enter envia)", 8);
             t.set_text_color(text_col, cx);
             t
         });
@@ -177,8 +179,14 @@ impl LunaApp {
             t
         });
 
-        cx.subscribe(&composer, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
-            this.send_prompt(ev.0.clone(), cx);
+        cx.subscribe(&composer, |this: &mut LunaApp, _, _: &SubmitEvent, cx| {
+            this.send_composer(cx);
+        })
+        .detach();
+
+        // Enviar fica habilitado so com texto: o dock precisa redesenhar ao esvaziar/preencher.
+        cx.subscribe(&composer, |_: &mut LunaApp, _, _: &BlankChanged, cx| {
+            cx.notify();
         })
         .detach();
 
@@ -346,6 +354,28 @@ impl LunaApp {
             self.sync_list_len(true);
         }
         cx.notify();
+    }
+
+    /// Envia o texto do composer (Enter ou botao Enviar). Sem texto, ou com a sessao
+    /// inativa, nao faz nada e o texto permanece no campo.
+    fn send_composer(&mut self, cx: &mut Context<Self>) {
+        if !self.composer_enabled() {
+            return;
+        }
+        let text = self.composer.read(cx).text();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.composer.update(cx, |inp, cx| inp.set_text("", cx));
+        self.send_prompt(text, cx);
+    }
+
+    /// Ha sessao selecionada, ativa e fora de retomada: o composer aceita envio.
+    fn composer_enabled(&self) -> bool {
+        self.state
+            .borrow()
+            .selected()
+            .is_some_and(|s| !s.is_inactive() && !s.resuming)
     }
 
     fn dispatch_next_queued(&mut self, session_id: &str, cx: &mut Context<Self>) {
@@ -3019,12 +3049,34 @@ impl LunaApp {
             .map(|s| (s.context_used, s.context_limit))
             .unwrap_or((0, 200_000));
 
+        // Enviar (P8): fica na linha de controles, circulo de 28 px; habilitado so com texto.
+        let can_send = !disabled && !self.composer.read(cx).is_blank();
+        let send_btn = div()
+            .id("btn-send")
+            .flex_none()
+            .size(px(28.))
+            .rounded(px(14.))
+            .bg(if can_send { p.text_primary } else { p.bg_surface_elevated })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(can_send, |d| {
+                d.cursor_pointer()
+                    .hover(|st| st.opacity(0.9))
+                    .on_click(cx.listener(|this, _, _, cx| this.send_composer(cx)))
+            })
+            .child(icon(
+                "icons/send.svg",
+                px(14.),
+                if can_send { p.text_primary_fg } else { p.text_subtle },
+            ));
+
         let composer_box = div()
             .flex()
             .flex_col()
             .gap_2()
             .px_3()
-            .py_2()
+            .py_2p5()
             .rounded(px(10.))
             .bg(p.bg_surface)
             .border_1()
@@ -3033,7 +3085,7 @@ impl LunaApp {
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap_2p5()
                     .child(div().flex_1().min_w_0().child(self.composer.clone()))
                     .when(turn_active, |d| {
@@ -3062,27 +3114,6 @@ impl LunaApp {
                                 .child(self.tr("Interromper", "Stop")),
                         )
                     })
-                    .child(
-                        div()
-                            .id("btn-send")
-                            .flex_none()
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .bg(p.text_primary)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(!disabled, |d| {
-                                d.cursor_pointer()
-                                    .hover(|st| st.opacity(0.9))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let text = this.composer.read(cx).text();
-                                        this.composer.update(cx, |inp, cx| inp.set_text("", cx));
-                                        this.send_prompt(text, cx);
-                                    }))
-                            })
-                            .child(icon("icons/send.svg", px(14.), p.text_primary_fg)),
-                    ),
             )
             .child(
                 div()
@@ -3102,7 +3133,14 @@ impl LunaApp {
                             .children(effort_wrap)
                             .child(render_context_ring(ctx_used, ctx_limit, p)),
                     )
-                    .child(perm_toggle),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(perm_toggle)
+                            .child(send_btn),
+                    ),
             );
 
         dock_inner = dock_inner.child(composer_box);

@@ -12,8 +12,9 @@ GPUI (crate `gpui`) e seus exemplos
   https://github.com/zed-industries/zed
   Uso: o campo de texto do Luna (crates/luna-ui, quando migrado de
   spikes/spike-ui/src/text_input.rs) e derivado de `examples/input.rs` do crate
-  gpui 0.2.2. Mudancas: visibilidade publica, evento de envio (Enter) e atalhos
-  com Ctrl no lugar de Cmd. Manter este aviso e a atribuicao no arquivo derivado.
+  gpui 0.2.2. Mudancas: visibilidade publica, evento de envio (Enter), atalhos
+  com Ctrl no lugar de Cmd, e modo multilinha (quebra automatica, rolagem e
+  Shift+Enter, P8). Manter este aviso e a atribuicao no arquivo derivado.
 
 Agent Client Protocol (esquema)
   Licenca: Apache-2.0
