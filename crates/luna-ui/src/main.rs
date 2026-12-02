@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anim;
 mod bridge;
 mod changes;
 mod file_editor;
@@ -19,6 +20,7 @@ mod terminal;
 mod text_input;
 mod tokens;
 
+use anim::SlideAnim;
 use bridge::{spawn_bridge, BridgeCmd, BridgeMsg, CLIS};
 use file_editor::FileEditorState;
 use files::FilesState;
@@ -89,6 +91,9 @@ struct LunaApp {
     settings_section: SettingsSection,
     popover: Popover,
     right_tab: Option<RightTab>,
+    right_last_tab: Option<RightTab>,
+    left_anim: SlideAnim,
+    right_anim: SlideAnim,
     files_state: FilesState,
     git_state: GitState,
     term_state: TerminalState,
@@ -172,6 +177,7 @@ impl LunaApp {
         })
         .detach();
 
+        let left_init = if prefs.sidebar_rail { 44.0 } else { 244.0 };
         Self {
             state,
             prefs,
@@ -189,6 +195,9 @@ impl LunaApp {
             settings_section: SettingsSection::Themes,
             popover: Popover::None,
             right_tab: None,
+            right_last_tab: None,
+            left_anim: SlideAnim::new(left_init),
+            right_anim: SlideAnim::new(0.0),
             files_state: FilesState::default(),
             git_state: GitState::default(),
             term_state: TerminalState::default(),
@@ -844,12 +853,28 @@ fn render_compact_row(
 }
 
 impl Render for LunaApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
-        let sidebar = self.render_sidebar(p, cx);
+        let left_target = if self.prefs.sidebar_rail { 44.0 } else { 244.0 };
+        self.left_anim.set_target(left_target);
+        let right_target = if self.right_tab.is_some() { 320.0 } else { 0.0 };
+        self.right_anim.set_target(right_target);
+
+        let (left_w, left_busy) = self.left_anim.step();
+        let (right_w, right_busy) = self.right_anim.step();
+        if left_busy || right_busy {
+            window.request_animation_frame();
+        }
+
+        let sidebar = div()
+            .flex_none()
+            .w(px(left_w))
+            .h_full()
+            .overflow_hidden()
+            .child(self.render_sidebar(p, cx));
         let main = self.render_main(p, cx);
         let split_editor = self.render_split_editor(p, cx);
-        let right_panel = self.render_right_panel(p, cx);
+        let right_panel = self.render_right_panel(right_w, p, cx);
         let right_rail = self.render_right_rail(p, cx);
         let modal = self.render_modal(p, cx);
 
