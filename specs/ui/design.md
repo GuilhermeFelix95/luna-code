@@ -665,6 +665,7 @@ Outras escolhas de implementação, sem texto na spec:
 - **G2.21 Rolagem ao atualizar:** ao atualizar a lista, o painel mantém o item do topo; se a lista encolheu, volta ao último item. *(padrão, revisável)*
 - **G2.22 Cabeçalho de seção desabilitado:** botões de ação desabilitados não recolhem a seção. *(padrão, revisável)*
 - **G2.23 Caminho fora do repositório:** o diff recusa caminho fora do repositório (`..` ou absoluto), pela mesma validação do backend de preparar e descartar. *(padrão, revisável)*
+- **G2.24 Atualização ao voltar o foco:** com o painel Git aberto, a lista atualiza sozinha quando a janela do app volta a ficar ativa (mesma leitura do botão Atualizar: coalescida, em segundo plano, preserva a rolagem — G2.21). Painel fechado ou outra aba da sidebar direita: não lê o Git. Não há atualização periódica nem observação de arquivos. *(decisão do usuário)*
 
 **Pendências do painel Git (G2):**
 
