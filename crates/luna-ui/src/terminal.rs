@@ -1,9 +1,9 @@
-//! Terminal interativo real (PTY) na sidebar direita usando `portable-pty`.
+//! Terminal interativo persistente na sidebar direita (stdio pipes com sessao continua).
 
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
 };
 
 const MAX_LINES: usize = 800;
@@ -14,8 +14,8 @@ pub struct TerminalState {
     pub output: String,
     pub running: bool,
     pub error: Option<String>,
-    writer: Option<Box<dyn Write + Send>>,
-    _master: Option<Box<dyn MasterPty + Send>>,
+    stdin: Option<ChildStdin>,
+    child: Option<Child>,
 }
 
 impl TerminalState {
@@ -30,103 +30,76 @@ impl TerminalState {
         self.stop();
         self.cwd = Some(cwd.to_path_buf());
         self.error = None;
+        self.output = format!("{} >\n", cwd.display());
 
-        let pty_system = native_pty_system();
-        let pair = match pty_system.openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        }) {
-            Ok(p) => p,
-            Err(e) => {
-                self.error = Some(format!("falha ao abrir PTY: {e}"));
-                return None;
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("powershell.exe");
+            c.args(["-NoLogo", "-NoProfile", "-NoExit", "-Command", "-"]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                c.creation_flags(CREATE_NO_WINDOW);
             }
-        };
-
-        let shell = if cfg!(windows) {
-            "powershell.exe".to_string()
+            c
         } else {
-            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+            let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+            Command::new(sh)
         };
-        let mut cmd = CommandBuilder::new(&shell);
-        if cfg!(windows) {
-            cmd.arg("-NoLogo");
-        }
-        cmd.cwd(cwd);
 
-        let mut child = match pair.slave.spawn_command(cmd) {
+        cmd.current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 self.error = Some(format!("falha ao iniciar shell: {e}"));
                 return None;
             }
         };
-        drop(pair.slave);
 
-        let mut reader = match pair.master.try_clone_reader() {
-            Ok(r) => r,
-            Err(e) => {
-                self.error = Some(format!("falha ao ler PTY: {e}"));
-                return None;
-            }
-        };
-        let writer = match pair.master.take_writer() {
-            Ok(w) => w,
-            Err(e) => {
-                self.error = Some(format!("falha ao escrever no PTY: {e}"));
-                return None;
-            }
-        };
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
 
-        self.writer = Some(writer);
-        self._master = Some(pair.master);
+        self.stdin = stdin;
+        self.child = Some(child);
         self.running = true;
 
         let (tx, rx) = async_channel::unbounded();
-        std::thread::Builder::new()
-            .name("luna-pty-reader".into())
-            .spawn(move || {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                            if tx.send_blocking(TerminalEvent::Output(chunk)).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let _ = child.wait();
-                let _ = tx.send_blocking(TerminalEvent::Exited);
-            })
-            .ok();
+
+        if let Some(out) = stdout {
+            spawn_pipe_reader(out, tx.clone(), true);
+        }
+        if let Some(err) = stderr {
+            spawn_pipe_reader(err, tx, false);
+        }
 
         Some(rx)
     }
 
     pub fn stop(&mut self) {
-        self.writer = None;
-        self._master = None;
+        self.stdin = None;
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         self.running = false;
     }
 
     pub fn send_line(&mut self, line: &str) {
-        let Some(w) = self.writer.as_mut() else { return };
-        let eol = if cfg!(windows) { "\r\n" } else { "\n" };
-        let _ = w.write_all(line.as_bytes());
-        let _ = w.write_all(eol.as_bytes());
-        let _ = w.flush();
+        self.append_output(&format!("> {line}\n"));
+        let Some(w) = self.stdin.as_mut() else { return };
+        if w.write_all(line.as_bytes()).is_err() || w.write_all(b"\n").is_err() || w.flush().is_err() {
+            self.running = false;
+        }
     }
 
-    pub fn send_ctrl_c(&mut self) {
-        if let Some(w) = self.writer.as_mut() {
-            let _ = w.write_all(&[0x03]);
-            let _ = w.flush();
-        }
+    pub fn interrupt_restart(&mut self, cwd: &Path) -> Option<async_channel::Receiver<TerminalEvent>> {
+        self.append_output("\n^C\n");
+        self.start(cwd)
     }
 
     pub fn clear(&mut self) {
@@ -149,6 +122,39 @@ impl TerminalState {
             }
         }
     }
+}
+
+impl Drop for TerminalState {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    tx: async_channel::Sender<TerminalEvent>,
+    notify_exit: bool,
+) {
+    std::thread::Builder::new()
+        .name("luna-term-reader".into())
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if tx.send_blocking(TerminalEvent::Output(chunk)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if notify_exit {
+                let _ = tx.send_blocking(TerminalEvent::Exited);
+            }
+        })
+        .ok();
 }
 
 pub enum TerminalEvent {
@@ -188,11 +194,7 @@ pub fn strip_ansi(input: &str) -> String {
                 }
                 None => {}
             },
-            '\r' => {
-                if chars.peek() != Some(&'\n') {
-                    // Ignora carriage return solitario usado por spinners/prompts.
-                }
-            }
+            '\r' => {}
             '\x00'..='\x08' | '\x0b'..='\x0c' | '\x0e'..='\x1a' | '\x1c'..='\x1f' => {}
             other => out.push(other),
         }
@@ -208,5 +210,29 @@ mod tests {
     fn limpa_sequencias_ansi_csi_e_osc() {
         let raw = "\x1b]0;PowerShell\x07\x1b[32mPS C:\\app>\x1b[0m cargo test\r\nok\r\n";
         assert_eq!(strip_ansi(raw), "PS C:\\app> cargo test\nok\n");
+    }
+
+    #[test]
+    fn shell_inicia_e_responde_comando() {
+        let mut term = TerminalState::default();
+        let cwd = std::env::temp_dir();
+        let rx = term.start(&cwd).expect("shell deve iniciar");
+        term.send_line("Write-Output LUNA_TERM_OK");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut collected = String::new();
+        while std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(TerminalEvent::Output(chunk)) => {
+                    collected.push_str(&strip_ansi(&chunk));
+                    if collected.contains("LUNA_TERM_OK") {
+                        break;
+                    }
+                }
+                Ok(TerminalEvent::Exited) => break,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(40)),
+            }
+        }
+        term.stop();
+        assert!(collected.contains("LUNA_TERM_OK"), "saida recebida: {collected:?}");
     }
 }

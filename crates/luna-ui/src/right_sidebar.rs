@@ -570,7 +570,10 @@ impl LunaApp {
                             .cursor_pointer()
                             .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.term_state.send_ctrl_c();
+                                let cwd = this.terminal_cwd();
+                                if let Some(rx) = this.term_state.interrupt_restart(&cwd) {
+                                    this.spawn_terminal_reader(rx, cx);
+                                }
                                 cx.notify();
                             }))
                             .child("Ctrl+C"),
