@@ -26,6 +26,8 @@ mod prefs;
 mod question_card;
 mod quotas;
 mod right_sidebar;
+mod slash_menu;
+mod slash_menu_view;
 mod state;
 mod syntax;
 mod tab_beam;
@@ -46,7 +48,8 @@ use git_panel::{GitState, RefreshJob};
 use git_view::GitUi;
 use gpui::{
     actions, div, list, prelude::*, px, rgb, rgba, size, App, Application, AsyncApp, Bounds, Context, Entity, FocusHandle,
-    Focusable, KeyBinding, ListAlignment, ListState, PathPromptOptions, SharedString, TitlebarOptions, WeakEntity, Window,
+    Focusable, KeyBinding, ListAlignment, ListState, PathPromptOptions, ScrollHandle, SharedString, TitlebarOptions, WeakEntity,
+    Window,
     WindowBounds, WindowOptions,
 };
 use icons::{cli_badge, cli_brand_color, cli_display_name, icon, LunaAssets};
@@ -68,7 +71,8 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-use text_input::{BlankChanged, SubmitEvent, TextInput};
+use slash_menu::EstadoSlash;
+use text_input::{BlankChanged, NavEvent, SubmitEvent, TextChanged, TextInput};
 use tokens::{sombra_card, Palette, ThemeMode};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -110,6 +114,9 @@ struct LunaApp {
     /// Auto scroll: `true` enquanto o chat acompanha o fim (ver `chat_scroll`).
     seguir_fim: Rc<RefCell<SeguirFim>>,
     composer: Entity<TextInput>,
+    /// Menu «/» e card de comando (P9, P10): estado e rolagem da lista do menu.
+    slash: EstadoSlash,
+    slash_scroll: ScrollHandle,
     search_input: Entity<TextInput>,
     /// Resultado do Ctrl+K entre frames (ver `CacheBusca`). `RefCell`: o render é `&self`.
     search_cache: RefCell<CacheBusca>,
@@ -214,6 +221,20 @@ impl LunaApp {
         })
         .detach();
 
+        // Menu «/» (P9): cada edição reabre o menu se o Esc o fechou e atualiza o modo do campo.
+        cx.subscribe(&composer, |this: &mut LunaApp, _, _: &TextChanged, cx| {
+            this.slash.ao_mudar_texto();
+            this.sincroniza_slash(cx);
+            cx.notify();
+        })
+        .detach();
+
+        // Setas, Enter e Tab com o menu aberto chegam aqui, não ao campo.
+        cx.subscribe(&composer, |this: &mut LunaApp, _, ev: &NavEvent, cx| {
+            this.nav_slash(ev.0, cx);
+        })
+        .detach();
+
         cx.subscribe(&rename_input, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
             this.commit_rename(ev.0.clone(), cx);
         })
@@ -262,6 +283,8 @@ impl LunaApp {
             list_state,
             seguir_fim,
             composer,
+            slash: EstadoSlash::default(),
+            slash_scroll: ScrollHandle::new(),
             search_input,
             search_cache: RefCell::new(CacheBusca::default()),
             rename_input,
@@ -460,18 +483,21 @@ impl LunaApp {
         cx.notify();
     }
 
-    /// Envia o texto do composer (Enter ou botao Enviar). Sem texto, ou com a sessao
-    /// inativa, nao faz nada e o texto permanece no campo.
+    /// Envia o texto do composer (Enter ou botao Enviar). Sem texto nem card, ou com a sessao
+    /// inativa, nao faz nada e o texto permanece no campo. Com card, envia `/nome args` (P10).
     fn send_composer(&mut self, cx: &mut Context<Self>) {
         if !self.composer_enabled() {
             return;
         }
-        let text = self.composer.read(cx).text();
-        if text.trim().is_empty() {
+        let args = self.composer.read(cx).text();
+        let card = self.slash.card.clone();
+        if !slash_menu::pode_enviar(card.as_deref(), &args) {
             return;
         }
+        let texto = slash_menu::monta_prompt(card.as_deref(), &args);
+        self.slash.card = None;
         self.composer.update(cx, |inp, cx| inp.set_text("", cx));
-        self.send_prompt(text, cx);
+        self.send_prompt(texto, cx);
     }
 
     /// Ha sessao selecionada, ativa e fora de retomada: o composer aceita envio.
@@ -896,6 +922,11 @@ impl LunaApp {
     }
 
     fn close_overlays(&mut self, _: &CloseModal, window: &mut Window, cx: &mut Context<Self>) {
+        // Esc fecha primeiro o menu «/» (P9), sem mexer no resto.
+        if self.fecha_menu_slash(cx) {
+            cx.notify();
+            return;
+        }
         let menu_commit = self.fecha_menu_commit();
         if self.modal != Modal::None || self.popover != Popover::None || menu_commit {
             self.modal = Modal::None;
@@ -3224,8 +3255,13 @@ impl LunaApp {
             .map(|s| (s.context_used, s.context_limit))
             .unwrap_or((0, 200_000));
 
-        // Enviar (P8): fica na linha de controles, circulo de 28 px; habilitado so com texto.
-        let can_send = !disabled && !self.composer.read(cx).is_blank();
+        // Menu «/» e card (P9, P10): o modo do campo acompanha o estado a cada render.
+        self.sincroniza_slash(cx);
+        let texto_campo = self.composer.read(cx).text();
+        let card = self.slash.card.clone();
+
+        // Enviar (P8): fica na linha de controles, circulo de 28 px; habilitado com texto ou card.
+        let can_send = !disabled && slash_menu::pode_enviar(card.as_deref(), &texto_campo);
         let send_btn = div()
             .id("btn-send")
             .flex_none()
@@ -3246,6 +3282,10 @@ impl LunaApp {
                 if can_send { p.text_primary_fg } else { p.text_subtle },
             ));
 
+        // Card acima do campo, dentro da caixa (P10); menu acima da caixa, com a largura dela (P9).
+        let card_el = card.as_deref().map(|nome| self.render_card_comando(nome, p, cx));
+        let menu = self.slash_visivel(&texto_campo).then(|| self.render_slash_menu(&texto_campo, p, cx));
+
         let composer_box = div()
             .flex()
             .flex_col()
@@ -3257,6 +3297,7 @@ impl LunaApp {
             .border_1()
             .border_color(p.border_subtle)
             .when(disabled, |d| d.opacity(0.55))
+            .when_some(card_el, |d, el| d.child(el))
             .child(
                 div()
                     .flex()
@@ -3318,7 +3359,9 @@ impl LunaApp {
                     ),
             );
 
-        dock_inner = dock_inner.child(composer_box);
+        // Caixa e menu num bloco relativo: o menu fica acima da caixa sem empurrar o chat.
+        let composer_bloco = div().relative().w_full().when_some(menu, |d, m| d.child(m)).child(composer_box);
+        dock_inner = dock_inner.child(composer_bloco);
 
         div()
             .flex()

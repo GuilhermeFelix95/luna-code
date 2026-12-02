@@ -320,6 +320,17 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 |---|---|---|
 | Aria do X do card | Remover comando {nome} | Remove command {name} |
 
+**Decisões de implementação do menu «/» e do card no composer (PR 11; padrão, revisável):**
+- O menu só abre com sessão selecionada e composer habilitado; "sem espaço" inclui quebra de linha.
+- O nome aparece com barra (`/review`) no menu e no card. O card é único por composer (não por sessão).
+- Enter com o menu aberto e nada a escolher não faz nada. Botão Enviar e Ctrl+Enter com o menu aberto enviam o texto literal (ex.: `/rev`), sem card.
+- Tab escolhe o item com o menu aberto; com o menu fechado mantém o comportamento anterior.
+- Estilos sem valor na spec: cabeçalho de grupo 11 px `text-subtle`; ajuda de teclado 11 px `text-subtle`; etiqueta de origem com raio 4 px; card no composer com fundo `bg-elev` e raio 6 px; contorno inativo do item transparente.
+- Spinner de "Carregando comandos...": anel estático de 10 px (o app não tem animação de spinner).
+- O aria do X ("Remover comando {nome}") não existe no gpui 0.2.2: vira tooltip com o mesmo texto. `hint` do comando não é exibido.
+- Nesta etapa o texto enviado é `/nome argumentos` e a bolha no chat ainda é texto simples (card no chat e feixe: PR seguinte).
+- Não validado na GUI: posição e rolagem do menu, truncamento, foco após clique, Tab, estados Carregando e Vazio.
+
 ## P11. Painel Git
 
 > Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção D). Referência de comportamento e estrutura: Orca (licença MIT). Nenhum texto, ícone ou código do Orca foi copiado. Largura: 320 px padrão, 220 px mínimo (P12).
