@@ -7,6 +7,8 @@ on:
       - '**.md'
       - 'specs/**'
   pull_request:
+    # `ready_for_review` dispara o CI quando um PR em rascunho (draft) fica pronto.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - '**.md'
       - 'specs/**'
@@ -25,6 +27,8 @@ env:
 jobs:
   test:
     name: test (${{ matrix.os }})
+    # PR em rascunho nao roda o CI; push em main e PR pronto rodam sempre.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
