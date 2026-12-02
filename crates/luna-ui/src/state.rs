@@ -84,11 +84,16 @@ impl SessionView {
     }
 
     pub fn title_or_default(&self, lang: Lang) -> String {
+        self.title_or_default_ref(lang).to_string()
+    }
+
+    /// Mesmo texto de `title_or_default`, sem copiar (usado a cada frame pela busca).
+    pub fn title_or_default_ref(&self, lang: Lang) -> &str {
         match &self.info.title {
-            Some(t) if !t.trim().is_empty() => t.clone(),
+            Some(t) if !t.trim().is_empty() => t,
             _ => match lang {
-                Lang::PtBr => "Nova conversa".into(),
-                Lang::En => "New conversation".into(),
+                Lang::PtBr => "Nova conversa",
+                Lang::En => "New conversation",
             },
         }
     }
@@ -527,22 +532,102 @@ impl AppState {
         })
     }
 
-    pub fn search_hits(&self, query: &str, lang: Lang) -> Vec<(&SessionView, String)> {
+    /// Sessões que casam com `query` (título, CLI ou texto de item), na ordem dos workspaces.
+    /// Para em `limit` resultados: a busca não percorre o restante depois disso.
+    pub fn search_hits(&self, query: &str, lang: Lang, limit: usize) -> Vec<(&SessionView, String)> {
         let q = query.trim().to_lowercase();
-        let mut out = Vec::new();
-        for ws in &self.workspaces {
-            for id in &ws.session_ids {
-                let Some(s) = self.sessions.get(id) else { continue };
-                let title = s.title_or_default(lang);
-                if q.is_empty() || title.to_lowercase().contains(&q) || s.info.cli.to_lowercase().contains(&q) {
-                    out.push((s, format!("{} · {}", ws.info.name, title)));
-                } else if let Some(hit) = s.items.iter().find(|m| m.text.to_lowercase().contains(&q)) {
-                    let snippet: String = hit.text.chars().take(48).collect();
-                    out.push((s, format!("{title} · {snippet}")));
+        self.workspaces
+            .iter()
+            .flat_map(|ws| ws.session_ids.iter().map(move |id| (ws, id)))
+            .filter_map(|(ws, id)| {
+                let s = self.sessions.get(id)?;
+                let title = s.title_or_default_ref(lang);
+                if contains_ci(title, &q) || contains_ci(&s.info.cli, &q) {
+                    return Some((s, format!("{} · {}", ws.info.name, title)));
                 }
-            }
+                let hit = s.items.iter().find(|m| contains_ci(&m.text, &q))?;
+                let snippet: String = hit.text.chars().take(48).collect();
+                Some((s, format!("{title} · {snippet}")))
+            })
+            .take(limit)
+            .collect()
+    }
+}
+
+/// Quantidade de resultados que o Ctrl+K mostra.
+pub const LIMITE_BUSCA: usize = 12;
+
+/// Resultado da busca já reduzido a dados próprios (não guarda referência aos itens).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HitBusca {
+    pub session_id: String,
+    pub workspace_id: String,
+    pub cli: String,
+    pub label: String,
+}
+
+/// Resultado da busca guardado entre frames. Recalcula quando a consulta ou o idioma mudam,
+/// quando alguma sessão do resultado sumiu, ou após `invalida` (o chamador a chama em todo `BridgeMsg`).
+#[derive(Default)]
+pub struct CacheBusca {
+    entrada: Option<(String, Lang, Vec<HitBusca>)>,
+}
+
+impl CacheBusca {
+    pub fn invalida(&mut self) {
+        self.entrada = None;
+    }
+
+    pub fn hits(&mut self, st: &AppState, query: &str, lang: Lang) -> &[HitBusca] {
+        let valida = self.entrada.as_ref().is_some_and(|(q, l, hits)| {
+            q == query && *l == lang && hits.iter().all(|h| st.sessions.contains_key(&h.session_id))
+        });
+        if !valida {
+            let hits = st
+                .search_hits(query, lang, LIMITE_BUSCA)
+                .into_iter()
+                .map(|(s, label)| HitBusca {
+                    session_id: s.info.session_id.clone(),
+                    workspace_id: s.info.workspace_id.clone(),
+                    cli: s.info.cli.clone(),
+                    label,
+                })
+                .collect();
+            self.entrada = Some((query.to_string(), lang, hits));
         }
-        out
+        match &self.entrada {
+            Some((_, _, hits)) => hits.as_slice(),
+            None => &[],
+        }
+    }
+}
+
+/// Equivale a `haystack.to_lowercase().contains(needle)` sem alocar a versao minuscula do texto.
+/// `str::to_lowercase` converte char a char, exceto o `Σ` final de palavra: com `Σ` cai no caminho exato.
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let agulha = needle.as_bytes();
+    if haystack.is_ascii() {
+        // Minusculas ASCII mantem o byte; a agulha e comparada como esta (sem assumir caixa).
+        return haystack.as_bytes().windows(agulha.len()).any(|w| {
+            w.iter().zip(agulha).all(|(h, n)| h.to_ascii_lowercase() == *n)
+        });
+    }
+    if haystack.contains('Σ') {
+        return haystack.to_lowercase().contains(needle);
+    }
+    let minusculas = haystack.chars().flat_map(char::to_lowercase);
+    let mut inicios = minusculas.clone();
+    loop {
+        let mut h = inicios.clone();
+        if needle.chars().all(|c| h.next() == Some(c)) {
+            return true;
+        }
+        if inicios.next().is_none() {
+            return false;
+        }
     }
 }
 
@@ -846,5 +931,119 @@ mod tests {
         assert_eq!(faixa, linhas_na_lista..linhas_na_lista + 2);
         let ids: std::collections::HashSet<_> = s.items.iter().map(|i| i.id.clone()).collect();
         assert_eq!(ids.len(), s.items.len(), "ids de linha duplicados");
+    }
+
+    #[test]
+    fn contains_ci_casos_basicos() {
+        assert!(contains_ci("Olá Mundo", "mundo"));
+        assert!(contains_ci("ABC", "abc"));
+        assert!(contains_ci("ABC", "bc"));
+        assert!(!contains_ci("ABC", "BC"), "agulha e comparada como veio (o chamador minusculiza)");
+        assert!(!contains_ci("abc", "abd"));
+        assert!(!contains_ci("ab", "abc"), "needle maior que haystack");
+        assert!(contains_ci("qualquer", ""), "needle vazio sempre casa");
+        assert!(contains_ci("", ""));
+        assert!(!contains_ci("", "a"));
+    }
+
+    #[test]
+    fn contains_ci_acentos_pt_br() {
+        assert!(contains_ci("Ação de graças", "ação"));
+        assert!(contains_ci("AÇÃO", "ação"));
+        assert!(contains_ci("ação", "ação"));
+        assert!(!contains_ci("acao", "ação"), "acento nao e letra simples");
+    }
+
+    #[test]
+    fn contains_ci_igual_a_to_lowercase_contains() {
+        // Alfabeto com caixa alta/baixa, acentos, Σ (final de palavra), İ (vira 2 chars), ß e combinante.
+        let alfabeto = ['a', 'A', 'ç', 'Ç', 'İ', 'ß', 'Σ', 'σ', 'ς', ' ', '\u{307}'];
+        let mut todas = vec![String::new()];
+        let mut nivel = vec![String::new()];
+        for _ in 0..3 {
+            nivel = nivel.iter().flat_map(|s| alfabeto.iter().map(move |c| format!("{s}{c}"))).collect();
+            todas.extend(nivel.iter().cloned());
+        }
+        let agulhas: Vec<String> = todas.iter().filter(|s| s.chars().count() <= 2).cloned().collect();
+        for h in &todas {
+            for n in &agulhas {
+                let esperado = h.to_lowercase().contains(n.as_str());
+                assert_eq!(contains_ci(h, n), esperado, "haystack={h:?} needle={n:?}");
+            }
+        }
+    }
+
+    fn estado_com_sessoes(n: u32) -> AppState {
+        let infos = (0..n)
+            .map(|i| {
+                let mut s = sample_info(&format!("s{i}"));
+                s.position = i;
+                s
+            })
+            .collect();
+        let mut st = AppState::default();
+        st.sync_snapshot(vec![sample_ws("w1", "C:/work/luna", None)], Some("w1".into()), infos);
+        st
+    }
+
+    #[test]
+    fn search_hits_respeita_limite_ordem_e_snippet_de_48_chars() {
+        let mut st = estado_com_sessoes(5);
+        for i in 0..5 {
+            let sid = format!("s{i}");
+            st.rename_session(&sid, format!("Sessao {i}"));
+            st.sessions.get_mut(&sid).expect("sessao existe").push_user(format!("{} palavra", "a".repeat(60)));
+        }
+
+        let hits = st.search_hits(" PALAVRA ", Lang::PtBr, 3);
+        let ids: Vec<&str> = hits.iter().map(|(s, _)| s.info.session_id.as_str()).collect();
+        assert_eq!(ids, ["s0", "s1", "s2"], "limite corta na ordem do workspace");
+        assert_eq!(hits[0].1, format!("Sessao 0 · {}", "a".repeat(48)), "snippet tem 48 chars");
+        assert_eq!(st.search_hits(" PALAVRA ", Lang::PtBr, 99).len(), 5);
+        assert_eq!(st.search_hits("", Lang::PtBr, 2).len(), 2, "consulta vazia lista ate o limite");
+    }
+
+    #[test]
+    fn search_hits_casa_titulo_com_nome_do_workspace() {
+        let mut st = estado_com_sessoes(2);
+        st.rename_session("s1", "Sessao 1".into());
+        let hits = st.search_hits("sessao 1", Lang::PtBr, 12);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, "luna · Sessao 1");
+    }
+
+    #[test]
+    fn cache_busca_refaz_so_quando_consulta_sessao_ou_invalidacao_mudam() {
+        let mut st = estado_com_sessoes(2);
+        st.rename_session("s0", "Pagamentos".into());
+        st.rename_session("s1", "Pagamentos v2".into());
+        let mut cache = CacheBusca::default();
+        assert_eq!(cache.hits(&st, "pagamentos", Lang::PtBr).len(), 2);
+
+        st.remove_session("s1");
+        let hits = cache.hits(&st, "pagamentos", Lang::PtBr);
+        assert_eq!(hits.len(), 1, "sessao removida sai do cache sem invalidacao");
+        assert_eq!(hits[0].session_id, "s0");
+
+        assert_eq!(cache.hits(&st, "nada", Lang::PtBr).len(), 0, "outra consulta recalcula");
+
+        st.sync_snapshot(
+            vec![sample_ws("w1", "C:/work/luna", None)],
+            Some("w1".into()),
+            vec![sample_info("s0"), sample_info("s3")],
+        );
+        // `sync_snapshot` troca o `info` das sessões existentes: o título volta a ser preenchido aqui.
+        st.rename_session("s0", "Pagamentos".into());
+        st.rename_session("s3", "Pagamentos v3".into());
+        cache.invalida();
+        assert_eq!(cache.hits(&st, "pagamentos", Lang::PtBr).len(), 2, "invalidacao explicita refaz");
+    }
+
+    #[test]
+    fn cache_busca_considera_idioma_do_titulo_padrao() {
+        let st = estado_com_sessoes(1);
+        let mut cache = CacheBusca::default();
+        assert_eq!(cache.hits(&st, "nova", Lang::PtBr).len(), 1);
+        assert_eq!(cache.hits(&st, "nova", Lang::En).len(), 0);
     }
 }
