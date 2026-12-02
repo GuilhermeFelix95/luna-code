@@ -3,7 +3,7 @@
 
 use crate::tokens::Palette;
 use gpui::{div, prelude::*, px, FontStyle, FontWeight, HighlightStyle, SharedString, StyledText};
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -81,7 +81,19 @@ pub enum MdBlock {
     CodeBlock { lang: SharedString, code: SharedString },
     ListItem { ordered_index: Option<u64>, depth: usize, content: StyledTextData },
     BlockQuote(Vec<MdBlock>),
+    Table { aligns: Vec<ColAlign>, header: Vec<StyledTextData>, rows: Vec<Vec<StyledTextData>> },
     Rule,
+}
+
+/// Alinhamentos, cabeçalho e linhas de uma tabela durante o parse.
+type TabelaEmConstrucao = (Vec<ColAlign>, Vec<StyledTextData>, Vec<Vec<StyledTextData>>);
+
+/// Alinhamento de uma coluna de tabela (`:--`, `:-:`, `--:`; sem marcador = esquerda).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColAlign {
+    Left,
+    Center,
+    Right,
 }
 
 #[derive(Default)]
@@ -116,7 +128,7 @@ impl InlineBuf {
 }
 
 pub fn parse_blocks(input: &str) -> Vec<MdBlock> {
-    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
     let parser = Parser::new_ext(input, opts);
 
     let mut root: Vec<MdBlock> = Vec::new();
@@ -135,6 +147,9 @@ pub fn parse_blocks(input: &str) -> Vec<MdBlock> {
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut in_item = false;
     let mut item_index: Option<u64> = None;
+    // Tabela em construção: alinhamentos, cabeçalho, linhas e a linha corrente.
+    let mut tabela: Option<TabelaEmConstrucao> = None;
+    let mut linha: Vec<StyledTextData> = Vec::new();
 
     let push_block = |blk: MdBlock, root: &mut Vec<MdBlock>, quotes: &mut [Vec<MdBlock>]| {
         if let Some(q) = quotes.last_mut() {
@@ -186,6 +201,19 @@ pub fn parse_blocks(input: &str) -> Vec<MdBlock> {
                         cur
                     });
                 }
+                Tag::Table(aligns) => {
+                    let aligns = aligns
+                        .iter()
+                        .map(|a| match a {
+                            Alignment::Center => ColAlign::Center,
+                            Alignment::Right => ColAlign::Right,
+                            _ => ColAlign::Left,
+                        })
+                        .collect();
+                    tabela = Some((aligns, Vec::new(), Vec::new()));
+                    linha.clear();
+                }
+                Tag::TableHead | Tag::TableRow => linha.clear(),
                 Tag::BlockQuote(_) => quote_stack.push(Vec::new()),
                 Tag::Strong => style.bold = true,
                 Tag::Emphasis => style.italic = true,
@@ -261,6 +289,22 @@ pub fn parse_blocks(input: &str) -> Vec<MdBlock> {
                         && !children.is_empty()
                     {
                         push_block(MdBlock::BlockQuote(children), &mut root, &mut quote_stack);
+                    }
+                }
+                TagEnd::TableCell => linha.push(inline.take()),
+                TagEnd::TableHead => {
+                    if let Some((_, header, _)) = tabela.as_mut() {
+                        *header = std::mem::take(&mut linha);
+                    }
+                }
+                TagEnd::TableRow => {
+                    if let Some((_, _, rows)) = tabela.as_mut() {
+                        rows.push(std::mem::take(&mut linha));
+                    }
+                }
+                TagEnd::Table => {
+                    if let Some((aligns, header, rows)) = tabela.take() {
+                        push_block(MdBlock::Table { aligns, header, rows }, &mut root, &mut quote_stack);
                     }
                 }
                 TagEnd::Strong => style.bold = false,
@@ -413,8 +457,92 @@ fn render_block(block: &MdBlock, p: Palette) -> gpui::Div {
             }
             q
         }
+        MdBlock::Table { aligns, header, rows } => render_tabela(aligns, header, rows, p),
         MdBlock::Rule => div().w_full().h(px(1.)).my_1().bg(p.border_subtle),
     }
+}
+
+/// Largura mínima/máxima de uma coluna de tabela e padding horizontal da célula (`ui/design.md` P15).
+const COL_MIN: f32 = 72.;
+const COL_MAX: f32 = 320.;
+const CEL_PAD_X: f32 = 10.;
+/// Largura média estimada de um caractere a 12,5 px (o gpui não tem layout de tabela).
+const CHAR_W: f32 = 7.;
+
+/// Largura de cada coluna pelo conteúdo (maior célula da coluna), entre `COL_MIN` e `COL_MAX`.
+pub fn larguras_colunas(header: &[StyledTextData], rows: &[Vec<StyledTextData>]) -> Vec<f32> {
+    let n = rows.iter().map(Vec::len).chain([header.len()]).max().unwrap_or(0);
+    (0..n)
+        .map(|c| {
+            let maior = std::iter::once(header)
+                .chain(rows.iter().map(Vec::as_slice))
+                .filter_map(|l| l.get(c))
+                .map(|d| d.text.lines().map(|l| l.chars().count()).max().unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            (maior as f32 * CHAR_W + 2. * CEL_PAD_X).clamp(COL_MIN, COL_MAX)
+        })
+        .collect()
+}
+
+fn render_tabela(aligns: &[ColAlign], header: &[StyledTextData], rows: &[Vec<StyledTextData>], p: Palette) -> gpui::Div {
+    let larguras = larguras_colunas(header, rows);
+    let celula = |d: Option<&StyledTextData>, c: usize, cabecalho: bool, ultima_linha: bool| {
+        let mut el = div()
+            .w(px(larguras[c]))
+            .flex_none()
+            .px(px(CEL_PAD_X))
+            .py(px(6.))
+            .text_size(px(12.5))
+            .text_color(p.text_primary)
+            .border_color(p.border_subtle);
+        el = match aligns.get(c).copied().unwrap_or(ColAlign::Left) {
+            ColAlign::Left => el,
+            ColAlign::Center => el.text_center(),
+            ColAlign::Right => el.text_right(),
+        };
+        if c > 0 {
+            el = el.border_l_1();
+        }
+        if !ultima_linha {
+            el = el.border_b_1();
+        }
+        if cabecalho {
+            el = el.font_weight(FontWeight::SEMIBOLD).bg(p.bg_surface_elevated).whitespace_nowrap();
+        }
+        match d {
+            Some(d) if !d.text.is_empty() => el.child(to_styled_text(d, p)),
+            _ => el,
+        }
+    };
+    let linha = |cells: &[StyledTextData], cabecalho: bool, ultima: bool| {
+        let mut l = div().flex().flex_none();
+        for c in 0..larguras.len() {
+            l = l.child(celula(cells.get(c), c, cabecalho, ultima));
+        }
+        l
+    };
+    let mut corpo = div().flex().flex_col().flex_none().child(linha(header, true, rows.is_empty()));
+    for (i, r) in rows.iter().enumerate() {
+        corpo = corpo.child(linha(r, false, i + 1 == rows.len()));
+    }
+    // O id vem do conteúdo: o gpui guarda o estado de rolagem por id.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&(header.iter().map(|d| d.text.as_ref()).collect::<Vec<_>>(), rows.len()), &mut h);
+    let id = ("md-tabela", std::hash::Hasher::finish(&h) as usize);
+    // Linha flex: a caixa fica com a largura do conteúdo (não estica) e encolhe até a coluna do chat.
+    div().w_full().flex().child(
+        div()
+            .id(id)
+            .min_w_0()
+            .max_w_full()
+            .overflow_x_scroll()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border_subtle)
+            .bg(p.bg_surface)
+            .child(corpo),
+    )
 }
 
 pub fn render_markdown(text: &str, p: Palette) -> gpui::Div {
@@ -502,5 +630,79 @@ mod tests {
         }
         assert!(cache_len() <= PARSE_CACHE_MAX, "cache com {} entradas", cache_len());
         assert_eq!(*parse_cached("mensagem 0"), parse_blocks("mensagem 0"));
+    }
+
+    fn cel(blocks: &[MdBlock]) -> (&Vec<ColAlign>, &Vec<StyledTextData>, &Vec<Vec<StyledTextData>>) {
+        match &blocks[0] {
+            MdBlock::Table { aligns, header, rows } => (aligns, header, rows),
+            outro => panic!("esperava tabela, veio {outro:?}"),
+        }
+    }
+
+    #[test]
+    fn tabela_gfm_vira_bloco_com_cabecalho_linhas_e_alinhamento() {
+        let md = "| Nome | Qtd | Obs |
+|:--|--:|:-:|
+| **a** | 1 | `x` |
+| b | 22 | |
+";
+        let blocks = parse_blocks(md);
+        assert_eq!(blocks.len(), 1);
+        let (aligns, header, rows) = cel(&blocks);
+        assert_eq!(aligns, &vec![ColAlign::Left, ColAlign::Right, ColAlign::Center]);
+        let nomes: Vec<&str> = header.iter().map(|d| d.text.as_ref()).collect();
+        assert_eq!(nomes, ["Nome", "Qtd", "Obs"]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0].text.as_ref(), "a");
+        assert!(rows[0][0].spans[0].1.bold, "negrito dentro da célula");
+        assert!(rows[0][2].spans[0].1.code, "código inline dentro da célula");
+        assert_eq!(rows[1][2].text.as_ref(), "", "célula vazia fica vazia");
+    }
+
+    #[test]
+    fn tabela_so_com_cabecalho_nao_tem_linhas_e_texto_ao_redor_continua() {
+        let blocks = parse_blocks("Antes
+
+| A | B |
+|---|---|
+
+Depois");
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(blocks[0], MdBlock::Paragraph(_)));
+        let (_, header, rows) = cel(&blocks[1..]);
+        assert_eq!(header.len(), 2);
+        assert!(rows.is_empty());
+        assert!(matches!(blocks[2], MdBlock::Paragraph(_)));
+    }
+
+    #[test]
+    fn larguras_seguem_o_conteudo_entre_minimo_e_maximo() {
+        let md = "| a | descricao media | x |
+|---|---|---|
+| b | y | "
+            .to_string()
+            + &"z".repeat(100)
+            + " |
+";
+        let blocks = parse_blocks(&md);
+        let (_, header, rows) = cel(&blocks);
+        let w = larguras_colunas(header, rows);
+        assert_eq!(w.len(), 3);
+        assert_eq!(w[0], COL_MIN, "coluna curta usa o mínimo");
+        assert!(w[1] > COL_MIN && w[1] < COL_MAX, "coluna média pelo conteúdo: {}", w[1]);
+        assert_eq!(w[2], COL_MAX, "coluna longa usa o máximo");
+    }
+
+    #[test]
+    fn render_tabela_nao_entra_em_panico_com_linha_curta() {
+        let blocks = parse_blocks("| A | B | C |
+|---|---|---|
+| 1 |
+");
+        let _ = render_markdown("| A | B | C |
+|---|---|---|
+| 1 |
+", crate::tokens::Palette::dark());
+        assert!(matches!(blocks[0], MdBlock::Table { .. }));
     }
 }

@@ -675,6 +675,23 @@ Outras escolhas de implementação, sem texto na spec:
 4. **Badge de contagem do rail** (`99+`, `tokens.md` §4.2): entregue na G3 (P12).
 5. **Validação na GUI:** rolagem preservada, hover que cancela a confirmação, layout em 220 px, Ctrl+Enter e Esc no menu. Os testes automáticos cobrem só a lógica pura (ver G2.18 a G2.23).
 
+## P15. Tabela Markdown no chat
+
+> Aprovada pelo usuário em 2026-12-02 (mockup "Tabela Markdown Luna", artifact `Dg4ZbkBCbnQCSkRebRtc6t`). Aplica-se ao texto do assistente (P3). Só tema Dark.
+
+**Problema:** sem suporte a tabelas, as linhas viram um parágrafo corrido com `|` cru.
+
+**Componente:** bloco de tabela dentro da coluna do chat (680 px). Tabela GFM: cabeçalho + linhas de dados.
+- **Caixa:** fundo `bg-surface`, borda `border-subtle` de 1 px, raio 8 px. A caixa rola na horizontal quando as colunas não cabem; a página nunca rola na horizontal.
+- **Cabeçalho:** fundo `bg-surface-elevated`, 12,5 px semibold, `text-primary`, sem quebra de linha, divisória inferior de 1 px `border-subtle`.
+- **Células:** 12,5 px, `text-primary`, padding 6 px vertical e 10 px horizontal, alinhadas ao topo. Divisórias de 1 px `border-subtle` entre linhas e entre colunas (sem borda após a última linha). Sem zebra e sem hover.
+- **Largura das colunas:** pelo conteúdo, mínimo 72 px e máximo 320 px por coluna. Texto maior que o máximo quebra em várias linhas (é conteúdo do assistente, não controle de ação). A tabela tem a largura natural das colunas; se for menor que a coluna do chat, não estica.
+- **Alinhamento:** segue o Markdown (`:--` esquerda, `:-:` centro, `--:` direita); sem marcador, esquerda. O cabeçalho usa o alinhamento da coluna.
+- **Conteúdo da célula:** negrito (`text-bold-accent`), itálico, tachado e código inline seguem as regras do Markdown do chat. Célula vazia fica vazia. Sem link clicável nem imagem nesta versão.
+- **Estados:** tabela só com cabeçalho mostra só o cabeçalho. Não existe tabela sem cabeçalho em GFM.
+
+**Fora do escopo:** ordenar, redimensionar colunas, copiar tabela, `<br>` dentro de célula.
+
 ## Pendências (mockup de 2026-12-02)
 
 > Itens em aberto. O restante foi resolvido em **Decisões (2026-12-02)**.
