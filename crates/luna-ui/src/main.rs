@@ -10,6 +10,7 @@ mod chat_scroll;
 mod diff_view;
 mod file_editor;
 mod files;
+mod git_ops;
 mod git_panel;
 mod icons;
 mod markdown;
@@ -32,7 +33,8 @@ use bridge::{spawn_bridge, BridgeCmd, BridgeMsg, CLIS};
 use chat_scroll::{ancorar_no_fim, plano_de_insercao, SeguirFim};
 use file_editor::FileEditorState;
 use files::FilesState;
-use git_panel::GitState;
+use git_ops::DiffJob;
+use git_panel::{GitState, RefreshJob};
 use gpui::{
     actions, div, list, prelude::*, px, rgb, rgba, size, App, Application, AsyncApp, Bounds, Context, Entity, FocusHandle,
     Focusable, KeyBinding, ListAlignment, ListState, PathPromptOptions, SharedString, TitlebarOptions, WeakEntity, Window,
@@ -356,6 +358,60 @@ impl LunaApp {
         cx.notify();
     }
 
+    /// Roda `trabalho` numa thread de fundo e entrega o resultado a `aplica` na UI. Pânico vira `Err`.
+    pub(crate) fn spawn_bg<T: Send + 'static>(
+        cx: &mut Context<Self>,
+        trabalho: impl FnOnce() -> T + Send + 'static,
+        aplica: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(trabalho))
+                .map_err(|_| "falha interna ao ler o Git".to_string());
+            let _ = tx.send_blocking(r);
+        });
+        cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| {
+            let r = rx.recv().await.unwrap_or_else(|_| Err("falha interna ao ler o Git".to_string()));
+            let _ = this.update(cx, |app, cx| aplica(app, r, cx));
+        })
+        .detach();
+    }
+
+    /// Atualiza o painel Git em segundo plano. Leituras concorrentes são coalescidas (ver `GitState`).
+    pub(crate) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        let job = self.git_state.begin_refresh();
+        self.inicia_refresh_git(job, cx);
+    }
+
+    fn inicia_refresh_git(&mut self, job: Option<RefreshJob>, cx: &mut Context<Self>) {
+        let Some(job) = job else { return };
+        let root = job.root.clone();
+        Self::spawn_bg(cx, move || job.run(), move |app, res, cx| {
+            let proximo = app.git_state.finish_refresh(&root, res.and_then(|r| r));
+            app.inicia_refresh_git(proximo, cx);
+            app.pede_diffs_git(cx);
+            cx.notify();
+        });
+    }
+
+    /// Diffs que o painel e o cartão do chat precisam após uma leitura (seleção e blocos expandidos).
+    fn pede_diffs_git(&mut self, cx: &mut Context<Self>) {
+        for job in self.git_state.diff_jobs_apos_refresh(&self.expanded_changes) {
+            self.inicia_diff_git(job, cx);
+        }
+    }
+
+    /// Carrega um diff em segundo plano e aplica no estado do Git (ignorado se o alvo mudou).
+    pub(crate) fn inicia_diff_git(&mut self, job: DiffJob, cx: &mut Context<Self>) {
+        let aplicar = job.clone();
+        Self::spawn_bg(cx, move || job.run(), move |app, res, cx| {
+            if let Ok(lines) = res {
+                app.git_state.apply_diff(&aplicar, lines);
+            }
+            cx.notify();
+        });
+    }
+
     fn send_prompt(&mut self, raw: String, cx: &mut Context<Self>) {
         let text = raw.trim().to_string();
         if text.is_empty() {
@@ -590,7 +646,7 @@ impl LunaApp {
                 if let Some(wid) = active_wid {
                     self.resume_workspace_sessions(&wid);
                 }
-                self.sync_right_workspace();
+                self.sync_right_workspace(cx);
                 self.sync_list_len(true);
                 cx.notify();
             }
@@ -612,7 +668,7 @@ impl LunaApp {
                     st.deve_abrir_modal_nova_sessao(&wid, pedido)
                 };
                 self.resume_workspace_sessions(&wid);
-                self.sync_right_workspace();
+                self.sync_right_workspace(cx);
                 self.sync_list_len(true);
                 if abre_modal {
                     self.open_new_session(cx);
@@ -712,8 +768,8 @@ impl LunaApp {
                     if is_selected {
                         drop(st);
                         if turn_done {
-                            self.sync_right_workspace();
-                            self.git_state.refresh();
+                            self.sync_right_workspace(cx);
+                            self.refresh_git(cx);
                             self.dispatch_next_queued(&session_id, cx);
                         }
                         self.sincroniza_itens();
@@ -729,8 +785,8 @@ impl LunaApp {
                 }
                 drop(st);
                 if turn_done {
-                    self.sync_right_workspace();
-                    self.git_state.refresh();
+                    self.sync_right_workspace(cx);
+                    self.refresh_git(cx);
                     self.dispatch_next_queued(&session_id, cx);
                 }
                 cx.notify();
@@ -2455,6 +2511,9 @@ impl LunaApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !this.expanded_changes.remove(&rel_toggle) {
                         this.expanded_changes.insert(rel_toggle.clone());
+                        if let Some(job) = this.git_state.summary_job(&rel_toggle) {
+                            this.inicia_diff_git(job, cx);
+                        }
                     }
                     cx.notify();
                 }))

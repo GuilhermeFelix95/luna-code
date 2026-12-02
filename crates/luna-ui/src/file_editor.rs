@@ -105,7 +105,7 @@ impl LunaApp {
         if let Err(e) = self.file_editor.save() {
             self.file_editor.saved_notice = Some(e);
         } else {
-            self.git_state.refresh();
+            self.refresh_git(cx);
         }
         cx.notify();
     }

@@ -1,16 +1,26 @@
-//! Painel Git da sidebar direita: branch, status, diff colorido, stage e commit.
+//! Estado do painel Git da sidebar direita. Leituras e comandos rodam fora do thread de UI (`git_ops`);
+//! aqui ficam só o estado, a seleção e a coalescência dos refresh (sem GPUI, testável).
 
-use crate::changes::{FileDiffSummary, WorkspaceSnapshot};
+use crate::{
+    changes::{FileDiffSummary, WorkspaceSnapshot},
+    git_ops::{DiffJob, DiffTarget, GitFile, GitSnapshot, CODE_UNTRACKED},
+};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
-    process::Command,
+    sync::Arc,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GitFile {
-    pub path: String,
-    pub code: String,
-    pub staged: bool,
+/// Leitura do estado a rodar em segundo plano (`run`), entregue depois a `finish_refresh`.
+pub struct RefreshJob {
+    pub root: PathBuf,
+    fallback: Arc<WorkspaceSnapshot>,
+}
+
+impl RefreshJob {
+    pub fn run(&self) -> Result<GitSnapshot, String> {
+        crate::git_ops::read_git_snapshot(&self.root, &self.fallback)
+    }
 }
 
 #[derive(Default)]
@@ -18,277 +28,327 @@ pub struct GitState {
     pub root: Option<PathBuf>,
     pub is_repo: bool,
     pub branch: String,
+    /// Preparados, depois alterações, depois conflitos (ordem da lista).
     pub files: Vec<GitFile>,
     pub summaries: Vec<FileDiffSummary>,
     pub selected: Option<(String, bool)>,
     pub diff_lines: Vec<String>,
     pub feedback: Option<String>,
-    snapshot: WorkspaceSnapshot,
+    pub loading: bool,
+    pub error: bool,
+    pending: bool,
+    snapshot: Arc<WorkspaceSnapshot>,
 }
 
 impl GitState {
-    pub fn sync_root(&mut self, root: Option<&Path>) {
+    /// Troca a pasta. Devolve `true` quando mudou; quem chama deve pedir um refresh.
+    pub fn sync_root(&mut self, root: Option<&Path>) -> bool {
         let next = root.map(Path::to_path_buf);
         if self.root == next {
-            return;
+            return false;
         }
         self.root = next;
         self.selected = None;
         self.diff_lines.clear();
         self.feedback = None;
-        self.snapshot.sync_root(root);
-        self.refresh();
+        // Baseline do snapshot local (fora de repositório). Captura síncrona, como antes.
+        let mut snapshot = WorkspaceSnapshot::default();
+        snapshot.sync_root(root);
+        self.snapshot = Arc::new(snapshot);
+        true
     }
 
-    pub fn refresh(&mut self) {
+    /// Pede uma leitura. `Some` = rodar o job em segundo plano e entregar o resultado a `finish_refresh`.
+    /// Com leitura em andamento, marca uma nova (pendente) e devolve `None`: nunca empilha.
+    pub fn begin_refresh(&mut self) -> Option<RefreshJob> {
+        if self.loading {
+            self.pending = true;
+            return None;
+        }
         let Some(root) = self.root.clone() else {
-            self.is_repo = false;
-            self.branch.clear();
-            self.files.clear();
-            self.summaries.clear();
-            self.diff_lines.clear();
-            return;
+            self.limpa();
+            return None;
         };
-        let Ok(top) = run_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]) else {
-            self.is_repo = false;
-            self.branch.clear();
-            self.summaries = self.snapshot.diff();
-            self.files = self
-                .summaries
+        self.loading = true;
+        Some(RefreshJob { root, fallback: Arc::clone(&self.snapshot) })
+    }
+
+    /// Recebe o resultado de uma leitura. Resultado de pasta antiga é descartado. Devolve novo job se havia pendência.
+    pub fn finish_refresh(&mut self, root: &Path, res: Result<GitSnapshot, String>) -> Option<RefreshJob> {
+        self.loading = false;
+        if self.root.as_deref() == Some(root) {
+            self.aplica(res);
+        } else {
+            // A pasta mudou durante a leitura: este resultado é de outra pasta.
+            self.pending = true;
+        }
+        if std::mem::take(&mut self.pending) { self.begin_refresh() } else { None }
+    }
+
+    /// Seleciona um arquivo. `Some` = carregar o diff em segundo plano e entregar a `apply_diff`.
+    pub fn select_file(&mut self, path: &str, staged: bool) -> Option<DiffJob> {
+        self.selected = Some((path.to_string(), staged));
+        self.diff_lines.clear();
+        if !self.is_repo {
+            // Fora de repositório o diff já vem do snapshot local.
+            self.copia_diff_do_resumo();
+            return None;
+        }
+        let root = self.root.clone()?;
+        Some(DiffJob { root, path: path.to_string(), target: DiffTarget::Selection { staged } })
+    }
+
+    /// Jobs de diff a rodar após um refresh: a seleção atual e os blocos expandidos do chat.
+    pub fn diff_jobs_apos_refresh(&self, expandidos: &HashSet<String>) -> Vec<DiffJob> {
+        if !self.is_repo {
+            return Vec::new();
+        }
+        let Some(root) = self.root.clone() else { return Vec::new() };
+        let mut jobs = Vec::new();
+        if let Some((path, staged)) = &self.selected {
+            jobs.push(DiffJob { root: root.clone(), path: path.clone(), target: DiffTarget::Selection { staged: *staged } });
+        }
+        jobs.extend(
+            self.summaries
                 .iter()
-                .map(|s| GitFile {
-                    path: s.rel_path.clone(),
-                    code: s.code.clone(),
-                    staged: false,
-                })
-                .collect();
-            if let Some((path, _)) = self.selected.clone() {
-                if let Some(found) = self.summaries.iter().find(|s| s.rel_path == path) {
-                    self.diff_lines = found.diff_lines.clone();
-                } else {
+                .filter(|s| expandidos.contains(&s.rel_path))
+                .map(|s| DiffJob { root: root.clone(), path: s.rel_path.clone(), target: DiffTarget::Summary { untracked: s.code == CODE_UNTRACKED } }),
+        );
+        jobs
+    }
+
+    /// Job do diff de um bloco do cartão de alterações (ao expandir).
+    pub fn summary_job(&self, path: &str) -> Option<DiffJob> {
+        if !self.is_repo {
+            return None;
+        }
+        let root = self.root.clone()?;
+        let resumo = self.summaries.iter().find(|s| s.rel_path == path)?;
+        Some(DiffJob { root, path: path.to_string(), target: DiffTarget::Summary { untracked: resumo.code == CODE_UNTRACKED } })
+    }
+
+    /// Aplica um diff carregado; ignora se a seleção ou a pasta mudaram enquanto lia.
+    pub fn apply_diff(&mut self, job: &DiffJob, lines: Vec<String>) {
+        if self.root.as_deref() != Some(job.root.as_path()) {
+            return;
+        }
+        match job.target {
+            DiffTarget::Selection { staged } => {
+                if self.selected.as_ref().is_some_and(|(p, s)| *p == job.path && *s == staged) {
+                    self.diff_lines = lines;
+                }
+            }
+            DiffTarget::Summary { .. } => {
+                if let Some(resumo) = self.summaries.iter_mut().find(|s| s.rel_path == job.path) {
+                    resumo.diff_lines = lines;
+                }
+            }
+        }
+    }
+
+    /// Mensagem do retorno de uma operação (vazio = sem banner).
+    pub fn registra_resultado(&mut self, res: Result<String, String>) {
+        self.feedback = match res {
+            Ok(msg) if msg.is_empty() => None,
+            Ok(msg) => Some(msg),
+            Err(e) => Some(e),
+        };
+    }
+
+    fn aplica(&mut self, res: Result<GitSnapshot, String>) {
+        match res {
+            Ok(snap) => {
+                self.error = false;
+                self.is_repo = snap.is_repo;
+                self.branch = snap.branch;
+                self.files = snap.staged.into_iter().chain(snap.changes).chain(snap.conflicts).collect();
+                self.summaries = snap.summaries;
+                let sumiu = self.selected.as_ref().is_some_and(|(p, s)| !self.files.iter().any(|f| f.path == *p && f.staged == *s));
+                if sumiu {
                     self.selected = None;
                     self.diff_lines.clear();
+                } else if !self.is_repo {
+                    self.copia_diff_do_resumo();
                 }
-            }
-            return;
-        };
-        self.is_repo = true;
-        self.branch = top.trim().to_string();
-        self.files = run_git(&root, &["status", "--porcelain=v1", "-uall"])
-            .map(|out| parse_porcelain(&out))
-            .unwrap_or_default();
-        self.summaries = self.build_git_summaries(&root);
-
-        if let Some((path, staged)) = self.selected.clone() {
-            if self.files.iter().any(|f| f.path == path && f.staged == staged) {
-                self.load_diff(&root, &path, staged);
-            } else {
-                self.selected = None;
-                self.diff_lines.clear();
-            }
-        }
-    }
-
-    fn build_git_summaries(&self, root: &Path) -> Vec<FileDiffSummary> {
-        let mut counts: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
-        for args in [&["diff", "--numstat"][..], &["diff", "--cached", "--numstat"][..]] {
-            if let Ok(out) = run_git(root, args) {
-                for line in out.lines() {
-                    let parts: Vec<&str> = line.split('\t').collect();
-                    if parts.len() == 3 {
-                        let a = parts[0].parse::<usize>().unwrap_or(0);
-                        let r = parts[1].parse::<usize>().unwrap_or(0);
-                        let entry = counts.entry(parts[2].to_string()).or_insert((0, 0));
-                        entry.0 += a;
-                        entry.1 += r;
-                    }
-                }
-            }
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
-        for f in &self.files {
-            if !seen.insert(f.path.clone()) {
-                continue;
-            }
-            let (mut added, removed) = counts.get(&f.path).copied().unwrap_or((0, 0));
-            let diff_lines = if f.code == "?" {
-                let full = root.join(&f.path);
-                if let Ok(c) = std::fs::read_to_string(&full) {
-                    let ls: Vec<String> = c.lines().take(120).map(|l| format!("+{l}")).collect();
-                    added = c.lines().count();
-                    ls
-                } else {
-                    Vec::new()
-                }
-            } else {
-                let raw = run_git(root, &["diff", "HEAD", "--", &f.path])
-                    .or_else(|_| run_git(root, &["diff", "--", &f.path]))
-                    .unwrap_or_default();
-                raw.lines().take(120).map(str::to_string).collect()
-            };
-            let name = Path::new(&f.path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| f.path.clone());
-            out.push(FileDiffSummary {
-                name,
-                rel_path: f.path.clone(),
-                code: f.code.clone(),
-                added,
-                removed,
-                diff_lines,
-            });
-        }
-        out
-    }
-
-    pub fn select_file(&mut self, path: &str, staged: bool) {
-        self.selected = Some((path.to_string(), staged));
-        if !self.is_repo {
-            if let Some(found) = self.summaries.iter().find(|s| s.rel_path == path) {
-                self.diff_lines = found.diff_lines.clone();
-            }
-            return;
-        }
-        if let Some(root) = self.root.clone() {
-            self.load_diff(&root, path, staged);
-        }
-    }
-
-    pub fn toggle_stage(&mut self, path: &str, currently_staged: bool) {
-        let Some(root) = self.root.clone() else { return };
-        let res = if currently_staged {
-            run_git(&root, &["restore", "--staged", "--", path])
-        } else {
-            run_git(&root, &["add", "--", path])
-        };
-        if let Err(e) = res {
-            self.feedback = Some(e);
-        } else {
-            self.feedback = None;
-        }
-        self.refresh();
-    }
-
-    pub fn stage_all(&mut self) {
-        let Some(root) = self.root.clone() else { return };
-        if let Err(e) = run_git(&root, &["add", "-A"]) {
-            self.feedback = Some(e);
-        } else {
-            self.feedback = None;
-        }
-        self.refresh();
-    }
-
-    pub fn commit(&mut self, raw_msg: &str) -> bool {
-        let msg = raw_msg.trim();
-        if msg.is_empty() {
-            self.feedback = Some("Digite uma mensagem de commit.".into());
-            return false;
-        }
-        let Some(root) = self.root.clone() else { return false };
-        match run_git(&root, &["commit", "-m", msg]) {
-            Ok(_) => {
-                self.feedback = Some("Commit criado.".into());
-                self.refresh();
-                true
             }
             Err(e) => {
-                self.feedback = Some(e);
-                false
+                eprintln!("git: falha ao ler o estado: {e}");
+                self.error = true;
+                self.limpa_listas();
             }
         }
     }
 
-    fn load_diff(&mut self, root: &Path, path: &str, staged: bool) {
-        let args: &[&str] = if staged {
-            &["diff", "--cached", "--", path]
-        } else {
-            &["diff", "--", path]
-        };
-        let out = run_git(root, args).unwrap_or_default();
-        if !out.trim().is_empty() {
-            self.diff_lines = out.lines().take(200).map(str::to_string).collect();
-            return;
-        }
-        let full = root.join(path);
-        if let Ok(content) = std::fs::read_to_string(&full) {
-            self.diff_lines = content.lines().take(120).map(|l| format!("+{l}")).collect();
-        } else {
-            self.diff_lines = vec!["(sem diff textual)".into()];
+    fn copia_diff_do_resumo(&mut self) {
+        let Some((path, _)) = &self.selected else { return };
+        if let Some(found) = self.summaries.iter().find(|s| s.rel_path == *path) {
+            self.diff_lines = found.diff_lines.clone();
         }
     }
-}
 
-pub fn parse_porcelain(out: &str) -> Vec<GitFile> {
-    let mut files = Vec::new();
-    for line in out.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let x = line.chars().next().unwrap_or(' ');
-        let y = line.chars().nth(1).unwrap_or(' ');
-        let raw_path = line[3..].trim();
-        let path = raw_path.split(" -> ").last().unwrap_or(raw_path).to_string();
-
-        if x == '?' && y == '?' {
-            files.push(GitFile {
-                path,
-                code: "?".into(),
-                staged: false,
-            });
-            continue;
-        }
-        if x != ' ' {
-            files.push(GitFile {
-                path: path.clone(),
-                code: x.to_string(),
-                staged: true,
-            });
-        }
-        if y != ' ' {
-            files.push(GitFile {
-                path,
-                code: y.to_string(),
-                staged: false,
-            });
-        }
+    fn limpa(&mut self) {
+        self.is_repo = false;
+        self.error = false;
+        self.limpa_listas();
     }
-    files
-}
 
-fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(cwd);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().map_err(|e| format!("falha ao rodar git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { "erro no git".into() } else { err })
+    fn limpa_listas(&mut self) {
+        self.branch.clear();
+        self.files.clear();
+        self.summaries.clear();
+        self.diff_lines.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_ops::CODE_CONFLICT;
+
+    fn pasta() -> PathBuf {
+        std::env::temp_dir().join("luna-git-panel-inexistente")
+    }
+
+    fn arquivo(path: &str, code: &str, staged: bool) -> GitFile {
+        GitFile { path: path.into(), code: code.into(), staged }
+    }
+
+    fn snap(staged: Vec<GitFile>, changes: Vec<GitFile>, conflicts: Vec<GitFile>) -> GitSnapshot {
+        GitSnapshot { is_repo: true, branch: "main".into(), staged, changes, conflicts, summaries: Vec::new() }
+    }
+
+    fn com_repo() -> GitState {
+        let mut g = GitState::default();
+        g.sync_root(Some(&pasta()));
+        g
+    }
 
     #[test]
-    fn interpreta_porcelain_staged_unstaged_e_untracked() {
-        let raw = "M  src/main.rs\n M src/lib.rs\nMM src/both.rs\n?? novo.txt\n";
-        let files = parse_porcelain(raw);
-        assert_eq!(files.len(), 5);
-        assert_eq!(files[0], GitFile { path: "src/main.rs".into(), code: "M".into(), staged: true });
-        assert_eq!(files[1], GitFile { path: "src/lib.rs".into(), code: "M".into(), staged: false });
-        assert_eq!(files[2], GitFile { path: "src/both.rs".into(), code: "M".into(), staged: true });
-        assert_eq!(files[3], GitFile { path: "src/both.rs".into(), code: "M".into(), staged: false });
-        assert_eq!(files[4], GitFile { path: "novo.txt".into(), code: "?".into(), staged: false });
+    fn sync_root_reporta_so_quando_muda() {
+        let mut g = GitState::default();
+        assert!(g.sync_root(Some(&pasta())));
+        assert!(!g.sync_root(Some(&pasta())));
+        assert!(g.sync_root(None));
+    }
+
+    #[test]
+    fn begin_sem_pasta_nao_pede_leitura_e_nao_fica_carregando() {
+        let mut g = GitState::default();
+        assert!(g.begin_refresh().is_none());
+        assert!(!g.loading);
+    }
+
+    #[test]
+    fn refresh_coalesce_no_maximo_uma_pendente() {
+        let mut g = com_repo();
+        let job = g.begin_refresh().expect("primeira leitura");
+        assert!(g.loading);
+        assert!(g.begin_refresh().is_none(), "com leitura em andamento não empilha");
+        assert!(g.begin_refresh().is_none());
+        let proximo = g.finish_refresh(&job.root, Ok(snap(vec![], vec![], vec![])));
+        assert!(proximo.is_some(), "a pendência vira UMA nova leitura");
+        assert!(g.loading);
+        assert!(g.finish_refresh(&job.root, Ok(snap(vec![], vec![], vec![]))).is_none());
+        assert!(!g.loading);
+    }
+
+    #[test]
+    fn resultado_de_pasta_antiga_e_descartado() {
+        let mut g = com_repo();
+        let antiga = g.begin_refresh().expect("leitura");
+        let nova = std::env::temp_dir().join("luna-git-panel-outra");
+        assert!(g.sync_root(Some(&nova)));
+        let proximo = g.finish_refresh(&antiga.root, Ok(snap(vec![arquivo("x.rs", "M", true)], vec![], vec![])));
+        assert!(g.files.is_empty(), "lista de outra pasta não pode aparecer");
+        let job = proximo.expect("a pasta nova precisa de leitura");
+        assert_eq!(job.root, nova);
+    }
+
+    #[test]
+    fn erro_de_leitura_marca_erro_e_libera_a_proxima() {
+        let mut g = com_repo();
+        let job = g.begin_refresh().expect("leitura");
+        assert!(g.finish_refresh(&job.root, Err("falha".into())).is_none());
+        assert!(g.error);
+        assert!(!g.loading);
+        assert!(g.files.is_empty());
+        assert!(g.begin_refresh().is_some(), "depois do erro uma nova leitura roda");
+    }
+
+    #[test]
+    fn resultado_ok_limpa_o_erro_e_ordena_preparados_alteracoes_conflitos() {
+        let mut g = com_repo();
+        let job = g.begin_refresh().expect("leitura");
+        g.finish_refresh(&job.root, Err("falha".into()));
+        let job = g.begin_refresh().expect("leitura");
+        g.finish_refresh(
+            &job.root,
+            Ok(snap(
+                vec![arquivo("p.rs", "M", true)],
+                vec![arquivo("a.rs", "M", false), arquivo("n.txt", CODE_UNTRACKED, false)],
+                vec![arquivo("c.rs", CODE_CONFLICT, false)],
+            )),
+        );
+        assert!(!g.error);
+        let caminhos: Vec<&str> = g.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(caminhos, vec!["p.rs", "a.rs", "n.txt", "c.rs"]);
+    }
+
+    #[test]
+    fn selecao_some_quando_o_arquivo_some() {
+        let mut g = com_repo();
+        let job = g.begin_refresh().expect("leitura");
+        g.finish_refresh(&job.root, Ok(snap(vec![], vec![arquivo("a.rs", "M", false)], vec![])));
+        g.select_file("a.rs", false);
+        g.apply_diff(&DiffJob { root: pasta(), path: "a.rs".into(), target: DiffTarget::Selection { staged: false } }, vec!["+x".into()]);
+        assert_eq!(g.diff_lines, vec!["+x".to_string()]);
+        let job = g.begin_refresh().expect("leitura");
+        g.finish_refresh(&job.root, Ok(snap(vec![], vec![], vec![])));
+        assert!(g.selected.is_none());
+        assert!(g.diff_lines.is_empty());
+    }
+
+    #[test]
+    fn select_em_repo_pede_diff_e_so_aplica_na_mesma_selecao() {
+        let mut g = com_repo();
+        let job = g.begin_refresh().expect("leitura");
+        g.finish_refresh(&job.root, Ok(snap(vec![arquivo("a.rs", "M", true)], vec![arquivo("a.rs", "M", false)], vec![])));
+        let pedido = g.select_file("a.rs", true).expect("diff sob demanda");
+        assert_eq!(pedido.target, DiffTarget::Selection { staged: true });
+        // Seleção trocada antes da leitura terminar: o resultado antigo é ignorado.
+        g.select_file("a.rs", false);
+        g.apply_diff(&pedido, vec!["+antigo".into()]);
+        assert!(g.diff_lines.is_empty());
+        let atual = g.select_file("a.rs", false).expect("diff sob demanda");
+        g.apply_diff(&atual, vec!["+novo".into()]);
+        assert_eq!(g.diff_lines, vec!["+novo".to_string()]);
+    }
+
+    #[test]
+    fn diff_jobs_apos_refresh_traz_selecao_e_blocos_expandidos() {
+        let mut g = com_repo();
+        let job = g.begin_refresh().expect("leitura");
+        let resumo = |p: &str| FileDiffSummary { name: p.into(), rel_path: p.into(), code: "M".into(), added: 1, removed: 0, diff_lines: vec![] };
+        let mut s = snap(vec![], vec![arquivo("a.rs", "M", false), arquivo("b.rs", "M", false)], vec![]);
+        s.summaries = vec![resumo("a.rs"), resumo("b.rs")];
+        g.finish_refresh(&job.root, Ok(s));
+        g.select_file("a.rs", false);
+        let expandidos: HashSet<String> = ["b.rs".to_string()].into_iter().collect();
+        let jobs = g.diff_jobs_apos_refresh(&expandidos);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].target, DiffTarget::Selection { staged: false });
+        assert_eq!(jobs[1].path, "b.rs");
+        assert_eq!(jobs[1].target, DiffTarget::Summary { untracked: false });
+    }
+
+    #[test]
+    fn registra_resultado_mostra_erro_e_sucesso_sem_banner_vazio() {
+        let mut g = GitState::default();
+        g.registra_resultado(Ok("Commit criado.".into()));
+        assert_eq!(g.feedback.as_deref(), Some("Commit criado."));
+        g.registra_resultado(Ok(String::new()));
+        assert!(g.feedback.is_none());
+        g.registra_resultado(Err("falhou".into()));
+        assert_eq!(g.feedback.as_deref(), Some("falhou"));
     }
 }
