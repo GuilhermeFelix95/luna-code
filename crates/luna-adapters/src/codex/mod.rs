@@ -296,7 +296,7 @@ async fn read_loop(
             }
         }
     }
-    rpc.pending.lock().await.clear();
+    rpc.close().await;
     emit(&tx, vec![Event::Status { state: State::Error, detail: Some("o processo da CLI encerrou".into()) }]).await;
 }
 

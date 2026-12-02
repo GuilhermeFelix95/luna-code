@@ -218,7 +218,11 @@ mod tests {
         let cwd = std::env::temp_dir();
         let rx = term.start(&cwd).expect("shell deve iniciar");
         term.send_line("echo LUNA_TERM_OK");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        // O PowerShell nao emite nada antes do primeiro comando, e a linha fica no stdin ate ele subir. O prazo e so
+        // o limite para falhar: o teste retorna assim que o marcador chega (~1 s sem carga). Medido em Windows com
+        // 32 shells em paralelo e 6 processos de CPU: a subida levou de 11 s a 21 s, e 8 s falhava em 74 de 96
+        // execucoes (saida vazia), sem perder o comando.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut collected = String::new();
         while std::time::Instant::now() < deadline {
             match rx.try_recv() {

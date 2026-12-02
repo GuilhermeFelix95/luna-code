@@ -4,7 +4,7 @@
 use crate::{
     core::MODELS_CACHE_TTL_SECS,
     error::RpcFailure,
-    session::{Broadcast, Logged},
+    session::{Broadcast, Snapshot},
     Core,
 };
 use luna_ipc::{framing, Connection, Listener};
@@ -23,7 +23,10 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     io,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -65,7 +68,21 @@ pub async fn serve(core: Arc<Core>, mut listener: Listener) -> io::Result<()> {
     Ok(())
 }
 
-type Subscriptions = Arc<StdMutex<HashMap<String, JoinHandle<()>>>>;
+/// Assinatura de uma sessao numa conexao. `ended` e marcado ANTES de o encaminhador escrever `events.lagged` ou
+/// `session.closed`: quando o cliente le o aviso, a assinatura ja conta como encerrada, mesmo que a tarefa ainda
+/// nao tenha terminado. Assim a reassinatura imediata nao recebe `already_subscribed`.
+struct Subscription {
+    handle: JoinHandle<()>,
+    ended: Arc<AtomicBool>,
+}
+
+impl Subscription {
+    fn is_over(&self) -> bool {
+        self.ended.load(Ordering::SeqCst) || self.handle.is_finished()
+    }
+}
+
+type Subscriptions = Arc<StdMutex<HashMap<String, Subscription>>>;
 
 struct CallOutcome {
     value: Value,
@@ -146,7 +163,7 @@ async fn handle_connection(core: Arc<Core>, conn: Connection, mut stop: watch::R
         }
     }
     tasks.abort_all();
-    let drained: Vec<JoinHandle<()>> = subscriptions.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, h)| h).collect();
+    let drained: Vec<JoinHandle<()>> = subscriptions.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, s)| s.handle).collect();
     if *stop.borrow() {
         // Encerramento do daemon: as sessoes ja foram fechadas e cada encaminhador esta entregando
         // `session.closed`; espera (com limite) antes de soltar a conexao.
@@ -239,8 +256,8 @@ async fn call(core: &Arc<Core>, writer: &Writer, subscriptions: &Subscriptions, 
         }
         method::EVENTS_UNSUBSCRIBE => {
             let sid = parse::<SessionIdParams>(params)?.session_id;
-            if let Some(h) = subscriptions.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid) {
-                h.abort();
+            if let Some(s) = subscriptions.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid) {
+                s.handle.abort();
             }
             json_of(OkResult::yes())?
         }
@@ -256,8 +273,8 @@ fn subscribe(
     p: SubscribeParams,
 ) -> Result<(SubscribeResult, oneshot::Sender<()>), RpcFailure> {
     let mut subs = subscriptions.lock().unwrap_or_else(|e| e.into_inner());
-    // Uma assinatura que terminou sozinha (lagged ou sessao fechada) nao conta como ativa.
-    if subs.get(&p.session_id).is_some_and(|h| h.is_finished()) {
+    // Uma assinatura que ja terminou sozinha (lagged ou sessao fechada) nao conta como ativa.
+    if subs.get(&p.session_id).is_some_and(Subscription::is_over) {
         subs.remove(&p.session_id);
     }
     if subs.contains_key(&p.session_id) {
@@ -266,8 +283,9 @@ fn subscribe(
     let snap = core.subscribe(&p)?;
     let result = SubscribeResult { replaying: snap.replay.len() as u64, first_seq: snap.first_seq, last_seq: snap.last_seq, truncated: snap.truncated };
     let (go_tx, go_rx) = oneshot::channel();
-    let handle = tokio::spawn(forward(writer.clone(), p.session_id.clone(), snap.replay, snap.pending_delta, snap.live, p.from, go_rx));
-    subs.insert(p.session_id, handle);
+    let ended = Arc::new(AtomicBool::new(false));
+    let handle = tokio::spawn(forward(writer.clone(), p.session_id.clone(), snap, p.from, go_rx, ended.clone()));
+    subs.insert(p.session_id, Subscription { handle, ended });
     Ok((result, go_tx))
 }
 
@@ -282,15 +300,8 @@ async fn notify_event(writer: &Writer, session_id: &str, seq: Option<u64>, event
 
 /// Entrega o historico e depois os eventos ao vivo de uma sessao a uma conexao, na ordem do `seq`.
 /// Espera o sinal `go` (a resposta do `subscribe` ja foi escrita) para nao ultrapassa-la.
-async fn forward(
-    writer: Writer,
-    session_id: String,
-    replay: Vec<Logged>,
-    pending_delta: Option<Event>,
-    mut live: tokio::sync::broadcast::Receiver<Broadcast>,
-    from: u64,
-    go: oneshot::Receiver<()>,
-) {
+async fn forward(writer: Writer, session_id: String, snap: Snapshot, from: u64, go: oneshot::Receiver<()>, ended: Arc<AtomicBool>) {
+    let Snapshot { replay, pending_delta, mut live, .. } = snap;
     if go.await.is_err() {
         return;
     }
@@ -323,14 +334,63 @@ async fn forward(
                 }
             }
             Ok(Broadcast::Closed) => {
+                ended.store(true, Ordering::SeqCst);
                 let _ = notify(&writer, notification::SESSION_CLOSED, SessionClosedNotification { session_id }).await;
                 return;
             }
             Err(RecvError::Lagged(_)) => {
+                ended.store(true, Ordering::SeqCst);
                 let _ = notify(&writer, notification::EVENTS_LAGGED, EventsLaggedNotification { session_id, last_seq: last }).await;
                 return;
             }
             Err(RecvError::Closed) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luna_ipc::{framing::MAX_LINE_BYTES, Endpoint, Listener};
+    use luna_protocol::State;
+    use std::time::Duration;
+    use tokio::{io::BufReader, sync::broadcast};
+
+    /// Encaminhador que nasce atrasado: o canal ao vivo ja estourou (3 eventos com capacidade 1), entao o primeiro
+    /// `recv` vira `Lagged`. Ao ler o `events.lagged` no cliente, a assinatura tem de contar como encerrada, mesmo que
+    /// a tarefa ainda nao tenha terminado. E isso que impede a reassinatura imediata de receber `already_subscribed`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lagged_marca_a_assinatura_antes_de_avisar() {
+        let endpoint = Endpoint::with_suffix(&format!("srvlag{}", std::process::id())).unwrap();
+        let mut listener = Listener::bind(&endpoint).unwrap();
+        let (client, server) = tokio::time::timeout(Duration::from_secs(10), async {
+            let (c, s) = tokio::join!(luna_ipc::connect(&endpoint), listener.accept());
+            (c.unwrap(), s.unwrap())
+        })
+        .await
+        .expect("conexao local nao estabelecida");
+        let (_, write) = tokio::io::split(server);
+        let writer: Writer = Arc::new(Mutex::new(write));
+
+        let (tx, rx) = broadcast::channel::<Broadcast>(1);
+        for seq in 1..=3u64 {
+            let _ = tx.send(Broadcast::Event { seq: Some(seq), event: Event::Status { state: State::Idle, detail: None } });
+        }
+        let snap = Snapshot { replay: vec![], pending_delta: None, first_seq: 1, last_seq: 3, truncated: false, live: rx };
+        let (go_tx, go_rx) = oneshot::channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn(forward(writer, "s1".into(), snap, 0, go_rx, ended.clone()));
+        let sub = Subscription { handle, ended };
+        go_tx.send(()).unwrap();
+
+        let mut reader = BufReader::new(tokio::io::split(client).0);
+        let linha = tokio::time::timeout(Duration::from_secs(10), framing::read_line(&mut reader, MAX_LINE_BYTES))
+            .await
+            .expect("events.lagged nao chegou")
+            .unwrap()
+            .unwrap();
+        assert!(linha.contains("events.lagged"), "{linha}");
+        // Checa o sinal e nao `is_over()`: a tarefa pode ja ter terminado e mascarar a falta do `store`.
+        assert!(sub.ended.load(Ordering::SeqCst), "o sinal de encerramento tem de estar marcado antes de `events.lagged` ser escrito");
     }
 }

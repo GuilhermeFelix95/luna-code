@@ -831,7 +831,16 @@ impl Core {
         let result = {
             let mut g = s.adapter().await;
             match g.as_mut() {
-                Some(a) => a.prompt(&p.text).await,
+                Some(a) => {
+                    // Grava a mensagem antes de chamar o adaptador: ele pode emitir eventos do turno (gravados pelo pump
+                    // em outra tarefa) enquanto `prompt` ainda aguarda E/S, e o log nao pode ter a resposta antes da pergunta.
+                    s.push(Event::MessageFinal {
+                        id: format!("user-{}", s.info().last_seq + 1),
+                        role: Role::User,
+                        text: p.text.clone(),
+                    });
+                    a.prompt(&p.text).await
+                }
                 None => {
                     s.abort_turn();
                     return Err(RpcFailure::session_not_found(&p.session_id));
@@ -842,11 +851,6 @@ impl Core {
             s.abort_turn();
             return Err(RpcFailure::adapter_failed(e.to_string(), vec![]));
         }
-        s.push(Event::MessageFinal {
-            id: format!("user-{}", s.info().last_seq + 1),
-            role: Role::User,
-            text: p.text,
-        });
         Ok(())
     }
 
@@ -1038,6 +1042,90 @@ fn resumed(s: &Session, previous_session_id: Option<String>) -> SessionResumed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use luna_adapters::{AnyAdapter, Script, ScriptedAdapter, Step, Turn};
+    use luna_protocol::State;
+
+    /// Fabrica de um unico turno roteirizado (o adaptador emite por outra tarefa, como uma CLI real).
+    struct Roteiro(Script);
+
+    impl AdapterFactory for Roteiro {
+        fn create(&self, cli: &str, cwd: &Path) -> Result<(AnyAdapter, mpsc::Receiver<Event>), FactoryError> {
+            let (a, rx) = ScriptedAdapter::new(cli, &cwd.display().to_string(), self.0.clone());
+            Ok((a.into(), rx))
+        }
+    }
+
+    /// Regressao: a mensagem do usuario e o primeiro evento gravado depois de `session_started`, mesmo quando o
+    /// adaptador emite eventos antes de `prompt` voltar. Antes, a mensagem era gravada depois da chamada ao adaptador
+    /// e podia ficar depois de `status: working` e do resto do turno no log (o replay de reanexar mostrava essa ordem).
+    #[tokio::test]
+    async fn mensagem_do_usuario_e_gravada_antes_dos_eventos_do_turno() {
+        let turno = Turn {
+            steps: vec![
+                Step::Emit(Event::Status { state: State::Working, detail: None }),
+                Step::Emit(Event::MessageFinal { id: "a1".into(), role: Role::Assistant, text: "oi".into() }),
+            ],
+        };
+        let script = Script { session_ref: "ses_ordem".into(), turns: vec![turno] };
+        let core = Core::with_config(Roteiro(script), CoreConfig::default());
+        let cwd = std::env::temp_dir().display().to_string();
+        let params = SessionCreateParams { cli: "scripted".into(), cwd, workspace_id: None, model: None, effort: None, permission_mode: None };
+        let sid = core.create_session(params).await.unwrap().session_id;
+        core.prompt(SessionPromptParams { session_id: sid.clone(), text: "pergunta".into() }).await.unwrap();
+
+        // O turno termina sem ceder o controle ao teste: espera o `turn_finished` ser gravado.
+        let mut log = vec![];
+        for _ in 0..1000 {
+            log = core.subscribe(&SubscribeParams { session_id: sid.clone(), from: 0 }).unwrap().replay.into_iter().map(|l| l.event).collect();
+            if log.iter().any(|e| matches!(e, Event::TurnFinished { .. })) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let ordem: Vec<String> = log.iter().map(|e| format!("{e:?}")).collect();
+        assert!(matches!(log.first(), Some(Event::SessionStarted { .. })), "seq 1 = session_started: {ordem:?}");
+        assert!(
+            matches!(log.get(1), Some(Event::MessageFinal { role: Role::User, text, .. }) if text == "pergunta"),
+            "seq 2 deve ser a mensagem do usuario: {ordem:?}"
+        );
+    }
+
+    /// Prompt recusado pela CLI (aqui: nenhum turno roteirizado, o adaptador devolve erro). Fixa o que
+    /// specs/api/ipc-methods.md documenta: a mensagem fica no log, sem `working` nem `turn_finished` para ela, e o turno
+    /// e desfeito, entao a sessao nao fica presa em `turn_active`.
+    #[tokio::test]
+    async fn prompt_recusado_fica_no_log_sem_turno() {
+        let script = Script { session_ref: "ses_recusa".into(), turns: vec![] };
+        let core = Core::with_config(Roteiro(script), CoreConfig::default());
+        let params = SessionCreateParams {
+            cli: "scripted".into(),
+            cwd: std::env::temp_dir().display().to_string(),
+            workspace_id: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+        };
+        let sid = core.create_session(params).await.unwrap().session_id;
+
+        let err = core.prompt(SessionPromptParams { session_id: sid.clone(), text: "pergunta recusada".into() }).await.unwrap_err();
+        assert_eq!(err.code, error_code::ADAPTER_FAILED, "{err:?}");
+
+        let log: Vec<Event> = core.subscribe(&SubscribeParams { session_id: sid.clone(), from: 0 }).unwrap().replay.into_iter().map(|l| l.event).collect();
+        assert!(
+            log.iter().any(|e| matches!(e, Event::MessageFinal { role: Role::User, text, .. } if text == "pergunta recusada")),
+            "a mensagem recusada fica no log: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|e| matches!(e, Event::Status { state: State::Working, .. } | Event::TurnFinished { .. })),
+            "nenhum working/turn_finished para a mensagem recusada: {log:?}"
+        );
+        let info = core.list_sessions(SessionListParams { workspace_id: None }).sessions.remove(0);
+        assert!(!info.turn_active, "turn_active volta a false");
+
+        // Nao fica preso: um novo prompt chega ao adaptador (e e recusado por ele), nao cai em TURN_IN_PROGRESS.
+        let err = core.prompt(SessionPromptParams { session_id: sid, text: "outra".into() }).await.unwrap_err();
+        assert_eq!(err.code, error_code::ADAPTER_FAILED, "{err:?}");
+    }
 
     /// `question.respond`: cada erro do adaptador vira o codigo de specs/api/ipc-methods.md.
     #[test]
