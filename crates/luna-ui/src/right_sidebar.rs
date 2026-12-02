@@ -19,7 +19,19 @@ pub enum RightTab {
     Terminal,
 }
 
+/// G2.24: a janela voltar a ficar ativa atualiza o Git só com o painel Git aberto.
+pub fn atualiza_git_ao_ativar(janela_ativa: bool, aba: Option<RightTab>) -> bool {
+    janela_ativa && aba == Some(RightTab::Git)
+}
+
 impl LunaApp {
+    /// Chamado quando a ativação da janela muda (G2.24).
+    pub(crate) fn ao_mudar_ativacao_janela(&mut self, janela_ativa: bool, cx: &mut Context<Self>) {
+        if atualiza_git_ao_ativar(janela_ativa, self.right_tab) {
+            self.refresh_git(cx);
+        }
+    }
+
     pub(crate) fn sync_right_workspace(&mut self, cx: &mut Context<Self>) {
         let root = self
             .state
@@ -521,4 +533,18 @@ fn rail_btn(id: &'static str, icon_path: &'static str, active: bool, badge: Opti
                     .child(texto),
             )
         })
+}
+
+#[cfg(test)]
+mod tests_foco_git {
+    use super::{atualiza_git_ao_ativar, RightTab};
+
+    #[test]
+    fn atualiza_so_com_janela_ativa_e_painel_git_aberto() {
+        assert!(atualiza_git_ao_ativar(true, Some(RightTab::Git)));
+        assert!(!atualiza_git_ao_ativar(false, Some(RightTab::Git)), "janela perdendo o foco não lê");
+        assert!(!atualiza_git_ao_ativar(true, None), "painel fechado não lê o Git");
+        assert!(!atualiza_git_ao_ativar(true, Some(RightTab::Files)));
+        assert!(!atualiza_git_ao_ativar(true, Some(RightTab::Terminal)));
+    }
 }

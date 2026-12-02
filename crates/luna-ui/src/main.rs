@@ -4392,7 +4392,16 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| LunaApp::new(cx, cmd_tx.clone(), ui_rx.clone())),
+            move |window, cx| {
+                cx.new(|cx| {
+                    // G2.24: ao voltar o foco para a janela, atualiza o painel Git (se aberto).
+                    cx.observe_window_activation(window, |app: &mut LunaApp, window, cx| {
+                        app.ao_mudar_ativacao_janela(window.is_window_active(), cx);
+                    })
+                    .detach();
+                    LunaApp::new(cx, cmd_tx.clone(), ui_rx.clone())
+                })
+            },
         )
         .expect("falha ao abrir janela principal");
     });
