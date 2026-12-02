@@ -24,7 +24,13 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
   - **Card de permissão** fixo acima do composer quando houver pedido pendente.
   - **Composer** com balões ancorados para **Modelo** (lista vinda de `models.list` do daemon, não descoberta pela UI; com scroll e sem opção "Padrão") e **Effort** (`low`, `medium`, `high`), além do botão **Pedir aprovação / Permitir tudo**.
 
-### 3. Modais do MVP
+### 3. Sidebar Direita (`44 px` rail + `320 px` painel)
+- **Rail direito (`44 px`, sempre visível):** ícones para **Arquivos**, **Git** (com badge quando há alterações) e **Terminal**. Clicar em um ícone abre ou alterna o painel direito diretamente naquela seção; clicar novamente no ícone ativo recolhe o painel.
+- **Arquivos:** árvore de arquivos da pasta do workspace ativo (ignorando `.git`, `target`, `node_modules`), expandir/recolher pastas e preview do arquivo selecionado com scroll.
+- **Git:** branch atual, lista de arquivos modificados/untracked com código de status (`M`, `A`, `D`, `?`), diff colorido (`+` verde / `-` vermelho), stage/unstage e commit rápido.
+- **Terminal:** terminal interativo real (PTY) no `cwd` do workspace ativo.
+
+### 4. Modais do MVP
 - **Configurações (por seções, 2 colunas):** menu lateral à esquerda (`Temas`, `Idiomas`) e painel à direita exibindo apenas as opções da seção ativa (Dark AMOLED / Light; PT-BR / English).
 - **Nova sessão (`+` no cabeçalho):** escolha de CLI no workspace ativo (sem seletor de pasta). CLIs não instaladas ficam desabilitadas com a etiqueta "Não instalada".
 - **Fechar workspace:** modal de confirmação exibido somente se houver turno ativo (`turn_active`) ou permissão pendente (`pending_permission`).
