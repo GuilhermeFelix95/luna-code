@@ -8,7 +8,7 @@ use crate::{
     tokens::Palette,
     LunaApp,
 };
-use gpui::{div, prelude::*, px, rgba, AsyncApp, Context, MouseButton, MouseDownEvent, SharedString, WeakEntity};
+use gpui::{div, prelude::*, px, rgba, AsyncApp, Context, Focusable, MouseButton, MouseDownEvent, SharedString, WeakEntity, Window};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
@@ -43,8 +43,8 @@ impl LunaApp {
             .items_center()
             .gap_2()
             .child(rail_btn("right-files", "icons/folder.svg", self.right_tab == Some(RightTab::Files), false, p).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.toggle_right_tab(RightTab::Files, cx);
+                cx.listener(|this, _, window, cx| {
+                    this.toggle_right_tab(RightTab::Files, window, cx);
                 }),
             ))
             .child(
@@ -55,20 +55,20 @@ impl LunaApp {
                     has_git_changes,
                     p,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_right_tab(RightTab::Git, cx);
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_right_tab(RightTab::Git, window, cx);
                 })),
             )
             .child(
                 rail_btn("right-term", "icons/terminal.svg", self.right_tab == Some(RightTab::Terminal), false, p).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_right_tab(RightTab::Terminal, cx);
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_right_tab(RightTab::Terminal, window, cx);
                     }),
                 ),
             )
     }
 
-    fn toggle_right_tab(&mut self, tab: RightTab, cx: &mut Context<Self>) {
+    fn toggle_right_tab(&mut self, tab: RightTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.right_tab == Some(tab) {
             self.right_last_tab = Some(tab);
             self.right_tab = None;
@@ -77,7 +77,11 @@ impl LunaApp {
             match tab {
                 RightTab::Files => self.files_state.refresh(),
                 RightTab::Git => self.git_state.refresh(),
-                RightTab::Terminal => self.ensure_terminal(cx),
+                RightTab::Terminal => {
+                    self.ensure_terminal(cx);
+                    let h = self.term_input.read(cx).focus_handle(cx);
+                    window.focus(&h);
+                }
             }
             self.right_tab = Some(tab);
             self.right_last_tab = Some(tab);
@@ -600,6 +604,7 @@ impl LunaApp {
                     ),
             );
 
+        let cwd_prompt = format!("{}>", self.terminal_cwd().display());
         let output_box = div()
             .id("right-term-scroll")
             .flex_1()
@@ -608,30 +613,26 @@ impl LunaApp {
             .scrollbar_width(px(5.))
             .bg(p.bg_code_block)
             .p_2p5()
-            .text_xs()
-            .text_color(p.text_muted)
-            .child(out_text);
-
-        let input_row = div()
-            .flex_none()
-            .p_2()
-            .border_t_1()
-            .border_color(p.border_subtle)
+            .cursor_text()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.ensure_terminal(cx);
+                let h = this.term_input.read(cx).focus_handle(cx);
+                window.focus(&h);
+                cx.notify();
+            }))
             .flex()
-            .items_center()
-            .gap_1p5()
-            .child(div().flex_none().text_xs().text_color(p.text_bold_accent).child(">"))
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().text_color(p.text_muted).child(out_text))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(6.))
-                    .bg(p.bg_base)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .child(self.term_input.clone()),
+                    .w_full()
+                    .min_h(px(22.))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().flex_none().text_xs().text_color(p.text_bold_accent).child(cwd_prompt))
+                    .child(div().flex_1().min_w_0().child(self.term_input.clone())),
             );
 
         div()
@@ -641,7 +642,6 @@ impl LunaApp {
             .flex_col()
             .child(toolbar)
             .child(output_box)
-            .child(input_row)
     }
 }
 
