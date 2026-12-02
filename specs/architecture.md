@@ -18,12 +18,13 @@ Motivo: o GPUI custou 8 min e 4,9 GB de build no spike. O daemon não deve carre
 | `luna-ipc` | Transporte local (named pipe no Windows, socket Unix, restritos ao usuário), leitura de linhas com limite de tamanho, **cliente JSON-RPC tipado** (usado pela UI e pelo `luna run`) e início de processo em segundo plano. Único lugar com `unsafe` esperado | `luna-protocol` |
 | `luna-core` | Daemon: sessões, permissões, workspaces, cache de modelos, histórico de eventos (em memória hoje; só os finais persistidos em `session_event` com o SQLite; `message_delta` e `raw` ficam em memória) e servidor do IPC. Único dono do SQLite (database/schema.md; pendente) | `luna-protocol`, `luna-adapters`, `luna-ipc` |
 | `luna-cli` | Binário `luna` | `luna-protocol`, `luna-core`, `luna-ipc` |
-| `luna-ui` | Binário `luna-app` (GPUI) | `luna-protocol`, `luna-ipc` |
+| `luna-ui` | Binário `luna-app` (GPUI) e notificações do Windows (P13: toast, registro do AUMID e som). Dependências de terceiros só de notificação, só no Windows: `tauri-winrt-notification`, `winreg`, `rodio` (`[target.'cfg(windows)'.dependencies]`; fora do Windows o módulo `notify` compila como no-op) | `luna-protocol`, `luna-ipc` |
 
 Regras (verificadas por `crates/luna-core/tests/architecture.rs`):
 1. Nenhum crate depende de `luna-ui` nem de `luna-cli`.
 2. Somente `luna-ui` pode depender do `gpui`.
 3. `luna-protocol` não depende de nenhum crate do produto.
+4. `tauri-winrt-notification`, `winreg` e `rodio` só entram em `luna-ui`, e só com `cfg(windows)`.
 
 ## Outras pastas
 - `specs/`: especificações (`api/`, `database/`, `ui/`, `business-rules.md`, `architecture.md`, decisões) e `reports/` com relatórios de spikes.

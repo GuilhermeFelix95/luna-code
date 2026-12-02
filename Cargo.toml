@@ -28,6 +28,10 @@ async-channel = "2"
 unicode-segmentation = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 pulldown-cmark = { version = "0.13", default-features = false }
+# Notificacoes do Windows (so luna-ui, so cfg(windows); spikes/notify/ e specs/reports/spike-notificacoes.md).
+tauri-winrt-notification = "0.8"
+winreg = "0.56"
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
 
 [workspace.lints.cargo]
 # As dependencias entre crates foram declaradas antes do codigo (para a regra de arquitetura ja

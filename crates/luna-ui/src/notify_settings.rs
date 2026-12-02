@@ -1,0 +1,135 @@
+//! Configurações > Notificações (P13): duas chaves, o grupo "Evento do teste" e o botão Testar.
+//! O menu lateral fica em `main.rs`. A pré-visualização do aviso do mockup não é implementada (P13).
+
+use crate::{btn_ghost, notify, tokens::Palette, LunaApp};
+use gpui::{div, prelude::*, px, Context, Div, Stateful};
+
+impl LunaApp {
+    /// Corpo da seção Notificações (painel direito das Configurações).
+    pub(crate) fn painel_notificacoes(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let lang = self.prefs.lang;
+        let chave_toast = linha_chave(
+            "notify-toast",
+            self.tr("Toast do Windows", "Windows toast"),
+            self.tr("Avisa também com a janela em foco.", "Also notifies when the window is focused."),
+            self.prefs.notify_toast,
+            p,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.prefs.notify_toast = !this.prefs.notify_toast;
+            this.prefs.save();
+            this.teste_resultado = None;
+            cx.notify();
+        }));
+        let chave_som = linha_chave(
+            "notify-som",
+            self.tr("Som da Luna", "Luna sound"),
+            self.tr("Toca um som curto junto do aviso.", "Plays a short sound with the notification."),
+            self.prefs.notify_sound,
+            p,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.prefs.notify_sound = !this.prefs.notify_sound;
+            this.prefs.save();
+            this.teste_resultado = None;
+            cx.notify();
+        }));
+
+        let opcoes = notify::EVENTOS.iter().enumerate().map(|(i, &ev)| {
+            let sel = self.teste_evento == ev;
+            div()
+                .id(("notify-evento", i))
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_1()
+                .rounded(px(7.))
+                .border_1()
+                .cursor_pointer()
+                .when(sel, |d| d.bg(p.bg_surface_elevated).border_color(p.text_primary))
+                .when(!sel, |d| d.bg(p.bg_base).border_color(p.border_subtle))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.teste_evento = ev;
+                    this.teste_resultado = None;
+                    cx.notify();
+                }))
+                .child(div().text_xs().text_color(p.text_primary).child(notify::titulo(ev, lang)))
+                .child(div().text_xs().text_color(p.text_muted).child(if sel { "✓" } else { "" }))
+        });
+        let grupo = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().text_color(p.text_muted).child(self.tr("Evento do teste", "Test event")))
+            .children(opcoes);
+
+        let teste = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(btn_ghost("notify-testar", self.tr("Testar", "Test"), false, p).on_click(cx.listener(|this, _, _, cx| {
+                this.testa_notificacao();
+                cx.notify();
+            })))
+            .when_some(self.teste_resultado, |d, texto| d.child(div().text_xs().text_color(p.text_muted).child(texto)));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(chave_toast)
+            .child(chave_som)
+            .child(grupo)
+            .child(teste)
+    }
+}
+
+/// Linha com título, descrição e chave à direita. Clicar em qualquer parte alterna a chave.
+fn linha_chave(id: &'static str, titulo: &str, descricao: &str, ligada: bool, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(div().text_xs().text_color(p.text_primary).child(titulo.to_string()))
+                .child(div().text_xs().text_color(p.text_subtle).child(descricao.to_string())),
+        )
+        .child(chave_visual(ligada, p))
+}
+
+/// Chave 36 × 20 px com bolinha de 14 px (tokens.md §4.2). Ligada: trilho `text-primary`, bolinha à direita.
+/// Desligada: trilho `bg-surface-elevated` com borda `border-hover`, bolinha `text-subtle` à esquerda.
+fn chave_visual(ligada: bool, p: Palette) -> Div {
+    let trilho = div()
+        .flex()
+        .items_center()
+        .flex_none()
+        .w(px(36.))
+        .h(px(20.))
+        .rounded_full()
+        .border_1()
+        .px(px(2.));
+    let bolinha = div().size(px(14.)).rounded_full();
+    if ligada {
+        trilho
+            .justify_end()
+            .bg(p.text_primary)
+            .border_color(p.text_primary)
+            .child(bolinha.bg(p.text_primary_fg))
+    } else {
+        trilho
+            .justify_start()
+            .bg(p.bg_surface_elevated)
+            .border_color(p.border_hover)
+            .child(bolinha.bg(p.text_subtle))
+    }
+}

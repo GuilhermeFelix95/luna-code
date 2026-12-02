@@ -24,6 +24,9 @@ mod icons;
 mod layout_responsivo;
 mod markdown;
 mod models;
+mod notify;
+mod notify_app;
+mod notify_settings;
 mod prefs;
 mod question_card;
 mod quotas;
@@ -94,6 +97,7 @@ enum Modal {
 enum SettingsSection {
     Themes,
     Languages,
+    Notifications,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,6 +137,11 @@ struct LunaApp {
     rename_target: Option<String>,
     modal: Modal,
     settings_section: SettingsSection,
+    /// Notificações (P13): anti-replay, coalescência e o evento escolhido no Testar.
+    notificador: notify::Notificador,
+    teste_evento: notify::NotifyEvent,
+    /// Resultado do último Testar (`None` antes do teste ou na combinação sem texto aprovado).
+    teste_resultado: Option<&'static str>,
     popover: Popover,
     right_tab: Option<RightTab>,
     right_last_tab: Option<RightTab>,
@@ -299,6 +308,9 @@ impl LunaApp {
             rename_target: None,
             modal: Modal::None,
             settings_section: SettingsSection::Themes,
+            notificador: notify::Notificador::default(),
+            teste_evento: notify::EVENTOS[0],
+            teste_resultado: None,
             popover: Popover::None,
             right_tab: None,
             right_last_tab: None,
@@ -670,6 +682,7 @@ impl LunaApp {
 
     fn on_bridge(&mut self, msg: BridgeMsg, cx: &mut Context<Self>) {
         self.search_cache.get_mut().invalida();
+        self.registra_snapshots(&msg);
         self.aplica_mensagem(msg, cx);
         self.sync_question_input(cx);
     }
@@ -806,6 +819,7 @@ impl LunaApp {
                 cx.notify();
             }
             BridgeMsg::DaemonEvent { session_id, seq, event } => {
+                self.avisa_se_novo(&session_id, seq, &event);
                 // Pergunta nova, resolvida ou fim do turno zera o seletor só dessa sessão.
                 let zerou = self.question_states.borrow_mut().aplica_evento(&session_id, &event);
                 if zerou && self.question_input_sid.as_deref() == Some(session_id.as_str()) {
@@ -3928,11 +3942,13 @@ impl LunaApp {
             Modal::Settings => {
                 let is_themes = self.settings_section == SettingsSection::Themes;
                 let is_langs = self.settings_section == SettingsSection::Languages;
+                let is_notify = self.settings_section == SettingsSection::Notifications;
                 let is_dark = self.prefs.theme == ThemeMode::Dark;
                 let is_pt = self.prefs.lang == Lang::PtBr;
 
+                // Largura do menu lateral: 150 px (tokens.md §4.2, "Notificações | Menu lateral").
                 let nav = div()
-                    .w(px(164.))
+                    .w(px(150.))
                     .flex_none()
                     .h_full()
                     .bg(p.bg_base)
@@ -3982,9 +3998,33 @@ impl LunaApp {
                             }))
                             .child(icon("icons/globe.svg", px(13.), p.text_muted))
                             .child(self.tr("Idiomas", "Languages")),
+                    )
+                    .child(
+                        div()
+                            .id("nav-notify")
+                            .flex()
+                            .items_center()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(is_notify, |d| d.bg(p.bg_surface_elevated).text_color(p.text_primary))
+                            .when(!is_notify, |d| d.text_color(p.text_muted).hover(move |s| s.bg(p.bg_surface)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_section = SettingsSection::Notifications;
+                                cx.notify();
+                            }))
+                            .child(self.tr("Notificações", "Notifications")),
                     );
 
-                let section_title = if is_themes { self.tr("Temas", "Themes") } else { self.tr("Idiomas", "Languages") };
+                let section_title = if is_themes {
+                    self.tr("Temas", "Themes")
+                } else if is_langs {
+                    self.tr("Idiomas", "Languages")
+                } else {
+                    self.tr("Notificações", "Notifications")
+                };
                 let panel_body = if is_themes {
                     div()
                         .flex()
@@ -4068,7 +4108,7 @@ impl LunaApp {
                                         .child(div().text_xs().text_color(p.text_subtle).child(self.tr("Cinza gelo e ardósia", "Ice gray & slate"))),
                                 ),
                         )
-                } else {
+                } else if is_langs {
                     div()
                         .flex()
                         .flex_col()
@@ -4128,6 +4168,8 @@ impl LunaApp {
                                         .child(div().text_xs().text_color(p.text_muted).child(if !is_pt { "✓" } else { "" })),
                                 ),
                         )
+                } else {
+                    self.painel_notificacoes(p, cx)
                 };
 
                 let card = div()
@@ -4303,6 +4345,8 @@ impl LunaApp {
 }
 
 fn main() {
+    // AUMID e atalho do Menu Iniciar (P13): no Windows, em thread de fundo; fora dele não faz nada.
+    notify::inicia_registro();
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let cmd_tx = spawn_bridge(ui_tx);
 

@@ -4,8 +4,7 @@
 use serde_json::Value;
 use std::{collections::BTreeMap, process::Command};
 
-/// crate -> dependencias de produto (`luna-*`) e terceiros que importam para a regra.
-fn workspace() -> BTreeMap<String, Vec<String>> {
+fn metadata() -> Value {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = Command::new(cargo)
         .args(["metadata", "--format-version", "1", "--no-deps"])
@@ -13,7 +12,12 @@ fn workspace() -> BTreeMap<String, Vec<String>> {
         .output()
         .expect("nao consegui rodar cargo metadata");
     assert!(out.status.success(), "cargo metadata falhou: {}", String::from_utf8_lossy(&out.stderr));
-    let v: Value = serde_json::from_slice(&out.stdout).expect("metadata invalido");
+    serde_json::from_slice(&out.stdout).expect("metadata invalido")
+}
+
+/// crate -> dependencias de produto (`luna-*`) e terceiros que importam para a regra.
+fn workspace() -> BTreeMap<String, Vec<String>> {
+    let v = metadata();
     v["packages"]
         .as_array()
         .unwrap()
@@ -53,6 +57,25 @@ fn regra_de_dependencia_entre_crates() {
         let usa = luna_deps(&ws[nome]);
         for d in usa {
             assert!(ok.contains(&d), "{nome} nao pode depender de {d} (permitido: {ok:?})");
+        }
+    }
+}
+
+/// Notificações do Windows (toast, registro e som) só entram em `luna-ui`, e só para `cfg(windows)`
+/// (specs/architecture.md). Fora do Windows o módulo compila como no-op.
+#[test]
+fn dependencias_de_notificacao_so_na_ui_e_so_no_windows() {
+    const NOTIFICACAO: [&str; 3] = ["tauri-winrt-notification", "winreg", "rodio"];
+    let v = metadata();
+    for p in v["packages"].as_array().unwrap() {
+        let nome = p["name"].as_str().unwrap();
+        for d in p["dependencies"].as_array().unwrap() {
+            let dep = d["name"].as_str().unwrap();
+            if !NOTIFICACAO.contains(&dep) {
+                continue;
+            }
+            assert_eq!(nome, "luna-ui", "{dep} nao pode estar em {nome} (so luna-ui)");
+            assert_eq!(d["target"].as_str(), Some("cfg(windows)"), "{dep} em luna-ui precisa ser cfg(windows)");
         }
     }
 }
