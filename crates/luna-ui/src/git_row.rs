@@ -3,7 +3,7 @@
 
 use crate::text_clip::UmaLinha;
 use crate::{
-    git_ops::{self, GitFile},
+    git_ops::GitFile,
     git_rows::{badge_extensao, caminhos_da_secao, letra_status, nome_e_pasta, secao_de, tooltip_status, Secao},
     git_selection::Alvo,
     git_view::{acao_btn, dica, FONTE_MONO},
@@ -15,9 +15,6 @@ use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, hsla, AnyElement, ClickEvent, FontWeight, Hsla,
     KeyDownEvent, Stateful,
 };
-
-/// Largura máxima do botão `Confirmar descarte`: o texto nunca decide a largura da linha (P11, 220 px).
-const CONFIRMAR_MAX_W: f32 = 100.0;
 
 /// Cor da letra de status (P11): M working, A idle, D error, C permission, U subtle; R e demais muted.
 fn cor_status(p: Palette, letra: &str) -> Hsla {
@@ -43,13 +40,6 @@ impl LunaApp {
         };
         // Ações da seção ficam inativas sem linhas e enquanto commit/push/sync roda.
         let ativo = total > 0 && self.git_state.pode_alterar_arquivos();
-        // Sair do cabeçalho cancela a confirmação armada de Descartar tudo (G2).
-        let sai_do_cabecalho = cx.listener(|this, hovered: &bool, _, cx| {
-            if !*hovered {
-                this.git_state.confirmacao.cancela_se_em(&Alvo::Tudo);
-                cx.notify();
-            }
-        });
         let mut acoes = div().flex_none().flex().items_center().gap_1();
         match secao {
             Secao::Preparadas => {
@@ -84,7 +74,6 @@ impl LunaApp {
             .id(("git-secao", idx))
             .track_focus(&foco)
             .tab_stop(true)
-            .on_hover(sai_do_cabecalho)
             .h(px(30.))
             .px_2p5()
             .flex()
@@ -118,27 +107,17 @@ impl LunaApp {
             .into_any_element()
     }
 
-    /// `Descartar tudo` (ícone de lixeira). Vira `Confirmar descarte` após o primeiro clique.
+    /// `Descartar tudo` (ícone de lixeira). Abre o modal de confirmação (G2.25).
     fn botao_descartar_tudo(&self, p: Palette, ativo: bool, cx: &mut Context<Self>) -> AnyElement {
-        let armado = self.git_state.confirmacao.esta_em(&Alvo::Tudo);
-        let clique = cx.listener(|this, _, _, cx| {
+        let clique = cx.listener(|this, _, window, cx| {
             cx.stop_propagation();
             if !this.git_state.pode_alterar_arquivos() {
                 return;
             }
-            if this.git_state.confirmacao.clique(Alvo::Tudo) {
-                this.descarta_alvo(&Alvo::Tudo, cx);
-            }
+            this.git_state.confirmacao.arma(Alvo::Tudo);
+            window.focus(&this.focus);
             cx.notify();
         });
-        if armado {
-            return acao_btn("git-sec-descartar", self.tr("Confirmar descarte", "Confirm discard"), p, true)
-                .max_w(px(CONFIRMAR_MAX_W))
-                .text_color(p.status_error)
-                .border_color(p.error_border)
-                .on_click(clique)
-                .into_any_element();
-        }
         let mut btn = div()
             .id("git-sec-descartar")
             .flex_none()
@@ -169,18 +148,9 @@ impl LunaApp {
         let (nome, pasta) = (nome.to_string(), pasta.to_string());
         let letra = letra_status(&f.code).to_string();
 
-        let alvo_linha = Alvo::Arquivo { path: f.path.clone(), staged: f.staged };
-        // Sair da linha cancela a confirmação armada dela (G2).
-        let sai_da_linha = cx.listener(move |this, hovered: &bool, _, cx| {
-            if !*hovered {
-                this.git_state.confirmacao.cancela_se_em(&alvo_linha);
-                cx.notify();
-            }
-        });
         let linha = div()
             .id(("git-file", i))
             .group("git-row")
-            .on_hover(sai_da_linha)
             .relative()
             .h(px(28.))
             .w_full()
@@ -309,7 +279,6 @@ impl LunaApp {
             }
             Secao::Alteracoes => {
                 let alvo = Alvo::Arquivo { path: caminho.clone(), staged: false };
-                let armado = self.git_state.confirmacao.esta_em(&alvo);
                 let preparar = acao_btn(("git-prep", i), self.tr("Preparar", "Stage"), p, livre).on_click(cx.listener({
                     let caminho = caminho.clone();
                     move |this, _, _, cx| {
@@ -318,24 +287,17 @@ impl LunaApp {
                         cx.notify();
                     }
                 }));
-                let descartar = if armado {
-                    acao_btn(("git-desc", i), self.tr("Confirmar descarte", "Confirm discard"), p, livre)
-                        .max_w(px(CONFIRMAR_MAX_W))
-                        .text_color(p.status_error)
-                        .border_color(p.error_border)
-                } else {
-                    acao_btn(("git-desc", i), self.tr("Descartar", "Discard"), p, livre)
-                };
-                let descartar = descartar.on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    if !this.git_state.pode_alterar_arquivos() {
-                        return;
-                    }
-                    if this.git_state.confirmacao.clique(alvo.clone()) {
-                        this.descarta_alvo(&alvo, cx);
-                    }
-                    cx.notify();
-                }));
+                let descartar = acao_btn(("git-desc", i), self.tr("Descartar", "Discard"), p, livre).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if !this.git_state.pode_alterar_arquivos() {
+                            return;
+                        }
+                        this.git_state.confirmacao.arma(alvo.clone());
+                        window.focus(&this.focus);
+                        cx.notify();
+                    },
+                ));
                 vec![preparar.into_any_element(), descartar.into_any_element()]
             }
             // Conflito: nenhuma ação por arquivo (P11).
@@ -366,18 +328,4 @@ impl LunaApp {
         }
         Some(camada)
     }
-
-    /// Aviso da confirmação de descarte (P11): `Apaga {N} arquivo(s) não rastreado(s).`
-    pub(crate) fn render_git_aviso(&self, n: usize, p: Palette) -> AnyElement {
-        let pt = git_ops::untracked_warning(n);
-        let en = format!("Deletes {n} untracked file(s).");
-        div()
-            .px(px(10.))
-            .pb_1()
-            .text_size(px(11.))
-            .text_color(p.status_error)
-            .child(self.tr(&pt, &en).to_string())
-            .into_any_element()
-    }
 }
-

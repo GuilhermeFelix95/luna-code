@@ -72,41 +72,28 @@ pub enum Alvo {
     Tudo,
 }
 
-/// Confirmação pendente de descarte. Só um alvo por vez: o primeiro clique arma, o segundo executa.
+/// Descarte pendente de confirmação no modal (G2.25). Só um alvo por vez.
 #[derive(Default, Debug)]
 pub struct Confirmacao(Option<Alvo>);
 
 impl Confirmacao {
-    /// Clique num botão de descarte. `true` = segundo clique no mesmo alvo: executar agora.
-    /// Outro alvo troca a confirmação armada.
-    pub fn clique(&mut self, alvo: Alvo) -> bool {
-        if self.0.as_ref() == Some(&alvo) {
-            self.0 = None;
-            true
-        } else {
-            self.0 = Some(alvo);
-            false
-        }
+    /// Abre a confirmação para o alvo (o modal aparece). Outro alvo substitui o anterior.
+    pub fn arma(&mut self, alvo: Alvo) {
+        self.0 = Some(alvo);
     }
 
-    /// Cancela a confirmação (ex.: ação de Preparar).
+    /// Cancela a confirmação (Cancelar, Esc, atualização do Git, troca de aba etc.).
     pub fn cancela(&mut self) {
         self.0 = None;
     }
 
+    /// Confirma: devolve o alvo pendente e fecha o modal.
+    pub fn confirma(&mut self) -> Option<Alvo> {
+        self.0.take()
+    }
+
     pub fn alvo(&self) -> Option<&Alvo> {
         self.0.as_ref()
-    }
-
-    pub fn esta_em(&self, alvo: &Alvo) -> bool {
-        self.0.as_ref() == Some(alvo)
-    }
-
-    /// Sair do hover do próprio alvo cancela a confirmação; outro alvo não é afetado.
-    pub fn cancela_se_em(&mut self, alvo: &Alvo) {
-        if self.esta_em(alvo) {
-            self.0 = None;
-        }
     }
 }
 
@@ -219,41 +206,29 @@ mod tests {
     }
 
     #[test]
-    fn confirmacao_exige_dois_cliques_no_mesmo_alvo() {
+    fn arma_abre_a_confirmacao_e_confirma_devolve_o_alvo_uma_vez() {
         let mut c = Confirmacao::default();
         let a = Alvo::Arquivo { path: "a.rs".into(), staged: false };
-        assert!(!c.clique(a.clone()), "primeiro clique só arma");
-        assert!(c.clique(a.clone()), "segundo clique executa");
+        c.arma(a.clone());
+        assert_eq!(c.alvo(), Some(&a), "arma mostra o modal, não executa");
+        assert_eq!(c.confirma(), Some(a));
         assert!(c.alvo().is_none());
+        assert_eq!(c.confirma(), None, "confirmar de novo não repete o descarte");
     }
 
     #[test]
     fn so_um_alvo_fica_em_confirmacao_por_vez() {
         let mut c = Confirmacao::default();
-        let a = Alvo::Arquivo { path: "a.rs".into(), staged: false };
-        c.clique(a.clone());
-        assert!(!c.clique(Alvo::Tudo), "outro alvo arma de novo, não executa");
-        assert!(c.esta_em(&Alvo::Tudo));
-        assert!(!c.esta_em(&a), "o alvo anterior perde a confirmação");
+        c.arma(Alvo::Arquivo { path: "a.rs".into(), staged: false });
+        c.arma(Alvo::Tudo);
+        assert_eq!(c.alvo(), Some(&Alvo::Tudo));
     }
 
     #[test]
-    fn cancela_soltam_a_confirmacao() {
+    fn cancela_solta_a_confirmacao() {
         let mut c = Confirmacao::default();
-        c.clique(Alvo::Tudo);
+        c.arma(Alvo::Tudo);
         c.cancela();
-        assert!(c.alvo().is_none());
-    }
-
-    #[test]
-    fn saida_do_hover_so_cancela_o_proprio_alvo() {
-        // Confirmação armada some ao sair da linha/seção dela; outro alvo não é afetado.
-        let mut c = Confirmacao::default();
-        let a = Alvo::Arquivo { path: "a.rs".into(), staged: false };
-        c.clique(a.clone());
-        c.cancela_se_em(&Alvo::Tudo);
-        assert!(c.esta_em(&a), "saiu de outra seção: continua armada");
-        c.cancela_se_em(&a);
         assert!(c.alvo().is_none());
     }
 

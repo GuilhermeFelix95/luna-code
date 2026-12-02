@@ -354,7 +354,7 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 
 **Seções** (cabeçalho de 30 px: seta ▸/▾ de 10 px, título 12 px semibold, contador em peso normal e `text-muted`, ações à direita). Clique, Enter ou Espaço recolhe ou expande. Ordem: Preparadas, Alterações, Conflitos (só aparece se houver conflito).
 - **Preparadas:** ação `Despreparar todos`.
-- **Alterações:** ações `Preparar todos` e `Descartar tudo` (ícone de lixeira; vira `Confirmar descarte` antes de executar). Afeta só os arquivos desta seção (Decisões 16).
+- **Alterações:** ações `Preparar todos` e `Descartar tudo` (ícone de lixeira; abre o modal de confirmação, G2.25). Afeta só os arquivos desta seção (Decisões 16).
 - **Conflitos:** sem ações por arquivo.
 
 **Linha de arquivo** (28 px; hover em `bg-surface`, `tokens.md` §3):
@@ -366,8 +366,8 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
   - Preparado: `Despreparar`.
   - Não preparado: `Preparar` e `Descartar`.
   - Conflito: nenhuma ação.
-- **Descartar** (por arquivo) e **Descartar tudo** pedem segundo clique: o primeiro troca o botão por `Confirmar descarte` (cor `status-error`). Só um alvo (arquivo ou Descartar tudo) fica em confirmação por vez. `Preparar` cancela a confirmação.
-- Arquivo não rastreado (`U`) só é apagado se a confirmação mostrar `Apaga {N} arquivo(s) não rastreado(s).` (Decisões 16).
+- **Descartar** (por arquivo) e **Descartar tudo** abrem o **modal de confirmação** (G2.25). Só um alvo (arquivo ou Descartar tudo) fica em confirmação por vez. `Preparar` cancela a confirmação.
+- Arquivo não rastreado (`U`) só é apagado depois de o modal dizer que o arquivo será apagado permanentemente (G2.25).
 
 **Seleção múltipla e barra de lote:**
 - Linha selecionada: fundo `bg-selection` (token novo, `tokens.md` §4).
@@ -405,7 +405,7 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 | Ação da seção | Preparar todos | Stage all |
 | Ação da seção | Despreparar todos | Unstage all |
 | Ação da seção (ícone, tooltip) | Descartar tudo | Discard all |
-| Confirmação de descarte | Confirmar descarte | Confirm discard |
+| Confirmação de descarte | Modal (G2.25) | Modal (G2.25) |
 | Ação de arquivo | Preparar | Stage |
 | Ação de arquivo | Despreparar | Unstage |
 | Ação de arquivo | Descartar | Discard |
@@ -426,7 +426,7 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 | Erro (sem upstream, padrão) | Esta branch não tem upstream. Rode `git push -u origin {branch}` no terminal. | This branch has no upstream. Run `git push -u origin {branch}` in the terminal. |
 | Erro (falha de push, padrão) | Falha no push: {mensagem} | Push failed: {message} |
 | Erro (falha de sync, padrão) | Falha na sincronização: {mensagem} | Sync failed: {message} |
-| Confirmação com não rastreados (padrão) | Apaga {N} arquivo(s) não rastreado(s). | Deletes {N} untracked file(s). |
+| Confirmação com não rastreados (padrão) | Texto do modal (G2.25) | Modal text (G2.25) |
 | Carregando | Carregando alterações... | Loading changes... |
 | Vazio | Nenhuma alteração | No changes |
 | Pasta sem Git | Esta pasta não é um repositório Git. | This folder is not a Git repository. |
@@ -620,7 +620,7 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 - **13. Commit:** desabilitado em carregando e em erro, sem motivo. *(padrão, revisável)*
 - **14. Motivo de conflito:** "Resolva os conflitos antes de commitar". *(padrão, revisável)*
 - **15. Acentos:** textos com acento, como nas specs. *(padrão, revisável)*
-- **16. Descartar:** "Descartar tudo" afeta só a seção Alterações. Todo descarte (por arquivo e em lote) pede "Confirmar descarte" em segundo clique. Arquivo não rastreado só é apagado se a confirmação mostrar "Apaga {N} arquivo(s) não rastreado(s)." *(decisão do usuário)*
+- **16. Descartar:** "Descartar tudo" afeta só a seção Alterações. Todo descarte (por arquivo e em lote) pede confirmação num modal (G2.25), que deixa claro quando arquivos não rastreados serão apagados. *(decisão do usuário; modal em 2026-12-02)*
 - **17. Muitos arquivos:** lista virtualizada (`ListState`, como o chat), sem limite de quantidade, contador no cabeçalho. *(padrão, revisável)*
 - **18. Push e Sync:** "Commit e Push" = commit + `git push`, sem `--force`. "Commit e Sync" = commit + `git pull --ff-only` + `git push`. Sem upstream, o erro orienta o usuário e nada cria upstream. Falha em qualquer etapa: banner de erro existente, commit local mantido, nunca force. Textos de retorno e erro na tabela de P11. *(decisão do usuário; textos, padrão revisável)*
 - **19. Cotas:** sem dado, `—` em `text-subtle`; falha de atualização mantém o último valor e mostra "falha ao atualizar"; menos de 1 min: "atualizado agora"; o balão fecha com clique fora e Esc. *(padrão, revisável)*
@@ -659,13 +659,14 @@ Outras escolhas de implementação, sem texto na spec:
 - **G2.15 Estilos sem spec:** tooltip com tokens de popover (`bg-surface-elevated`, `border-hover`, 11 px); checkbox marcado com fundo `text-primary`; botões da barra de lote com o estilo das ações de linha; badge com `bg-surface-elevated` e texto `text-muted`; aviso de confirmação em `status-error`, numa linha própria; fonte mono "Consolas". *(padrão, revisável)*
 - **G2.16 Camada das ações de linha:** gradiente de transparente a `bg-elev` (texto da spec), mesmo com o hover em `bg-surface`. *(padrão, revisável)*
 - **G2.17 Tokens Light:** `bg-selection` e `error-border` derivados da regra do Dark, pois a spec não tem valores Light (Decisões 4). *(padrão, revisável)*
-- **G2.18 Confirmação armada:** o descarte armado ("Confirmar descarte") cancela quando o ponteiro sai da própria linha ou do cabeçalho da seção, quando a seleção muda (Ctrl+clique, checkbox ou Limpar), quando a aba do painel troca e em qualquer atualização do Git. *(padrão, revisável)*
+- **G2.18 Confirmação pendente:** o modal de descarte cancela (sem apagar nada) com Cancelar, Esc, clique no fundo escurecido, seleção alterada (Ctrl+clique, checkbox ou Limpar), troca da aba do painel e qualquer atualização do Git (inclui a atualização ao voltar o foco, G2.24). Sair com o ponteiro não cancela. *(padrão, revisável)*
 - **G2.19 Checkbox com seleção:** enquanto houver seleção ativa, o checkbox aparece em todas as linhas, não só no hover. *(padrão, revisável)*
-- **G2.20 Largura de 220 px:** o título da seção trunca; as ações da seção não encolhem; a barra de lote quebra linha e o rótulo trunca; os botões de linha têm no máximo 140 px; `Confirmar descarte` tem no máximo 100 px e trunca. Texto da CLI ou do Git nunca decide a largura de um controle de ação (`tokens.md` §3). *(padrão, revisável)*
+- **G2.20 Largura de 220 px:** o título da seção trunca; as ações da seção não encolhem; a barra de lote quebra linha e o rótulo trunca; os botões de linha têm no máximo 140 px. A confirmação de descarte não ocupa o cabeçalho (é o modal, G2.25), então a largura do painel não a afeta. Texto da CLI ou do Git nunca decide a largura de um controle de ação (`tokens.md` §3). *(padrão, revisável)*
 - **G2.21 Rolagem ao atualizar:** ao atualizar a lista, o painel mantém o item do topo; se a lista encolheu, volta ao último item. *(padrão, revisável)*
 - **G2.22 Cabeçalho de seção desabilitado:** botões de ação desabilitados não recolhem a seção. *(padrão, revisável)*
 - **G2.23 Caminho fora do repositório:** o diff recusa caminho fora do repositório (`..` ou absoluto), pela mesma validação do backend de preparar e descartar. *(padrão, revisável)*
 - **G2.24 Atualização ao voltar o foco:** com o painel Git aberto, a lista atualiza sozinha quando a janela do app volta a ficar ativa (mesma leitura do botão Atualizar: coalescida, em segundo plano, preserva a rolagem — G2.21). Painel fechado ou outra aba da sidebar direita: não lê o Git. Não há atualização periódica nem observação de arquivos. *(decisão do usuário)*
+- **G2.25 Modal de descarte:** *(aprovado pelo usuário em 2026-12-02, mockup "Descartar Luna Git", artifact `6cL8Xft5fgZJu4bovzYmKq`; inspirado no diálogo de descarte do Orca)* Substitui o "Confirmar descarte" inline, que não cabia no painel estreito. Modal centralizado: largura 380 px (máx. 100% da janela menos 32 px), fundo `bg-surface`, borda `border-hover`, raio 12, padding 16, fundo da janela escurecido (`modal_backdrop`). Título 14 px semibold; descrição 12 px `text-muted`; caixa em `bg-surface-elevated` com a contagem ("3 arquivos") ou o caminho em mono 11,5 px (quebra em várias linhas). Botões à direita: `Cancelar` e o destrutivo (texto `status-error`, borda `error-border`). **Textos:** só arquivos novos → título `Apagar N arquivo(s)?` / `Apagar "nome"?`, botão `Apagar`; Descartar tudo misto → `Descartar N alterações?`, botão `Descartar tudo`, e a descrição avisa que os não rastreados serão apagados; arquivo modificado → `Descartar alterações em "nome"?`, botão `Descartar`; só rastreados em lote → descrição sem falar em apagar. Todos terminam com "Não dá para desfazer." **Teclado:** Enter confirma, Esc cancela. Idiomas: pt-BR e English (proposta).
 
 **Pendências do painel Git (G2):**
 

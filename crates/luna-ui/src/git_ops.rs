@@ -218,10 +218,6 @@ pub fn criou_commit(antes: Option<&str>, depois: Option<&str>) -> bool {
     depois.is_some() && antes != depois
 }
 
-pub fn untracked_warning(n: usize) -> String {
-    format!("Apaga {n} arquivo(s) não rastreado(s).")
-}
-
 /// SHA do HEAD, ou `None` sem commit. Comparando antes e depois da operação, sabe-se se um commit
 /// foi criado mesmo quando o push que veio em seguida falhou.
 pub fn head_commit(root: &Path) -> Option<String> {

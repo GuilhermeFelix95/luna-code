@@ -14,6 +14,8 @@ mod file_editor;
 mod files;
 mod git_actions;
 mod git_commit_footer;
+mod git_discard_copy;
+mod git_discard_modal;
 mod git_ops;
 mod git_panel;
 mod git_row;
@@ -940,6 +942,12 @@ impl LunaApp {
     }
 
     fn close_overlays(&mut self, _: &CloseModal, window: &mut Window, cx: &mut Context<Self>) {
+        // Esc cancela o modal de descarte do Git (G2.25) sem mexer no resto.
+        if self.git_state.confirmacao.alvo().is_some() {
+            self.git_state.confirmacao.cancela();
+            cx.notify();
+            return;
+        }
         // Esc fecha primeiro o menu «/» (P9), sem mexer no resto.
         if self.fecha_menu_slash(cx) {
             cx.notify();
@@ -1428,6 +1436,12 @@ impl Render for LunaApp {
             .on_action(cx.listener(Self::close_overlays))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::on_save_file))
+            // Enter confirma o modal de descarte do Git (G2.25); o foco fica no root ao armar.
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "enter" && this.git_state.confirmacao.alvo().is_some() {
+                    this.confirma_descarte_git(cx);
+                }
+            }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                 if let Some((start_x, start_w)) = this.right_drag {
                     let cur_x: f32 = ev.position.x.into();
@@ -1494,6 +1508,8 @@ impl Render for LunaApp {
         }
 
         if let Some(m) = modal {
+            root = root.child(m);
+        } else if let Some(m) = self.render_modal_descarte_git(p, cx) {
             root = root.child(m);
         }
         root

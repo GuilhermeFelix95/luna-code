@@ -520,10 +520,10 @@ mod tests {
     #[test]
     fn alterar_selecao_cancela_a_confirmacao_armada() {
         let mut g = com_arquivos(vec![], vec![arquivo("a.rs", "M", false), arquivo("b.rs", "M", false)], vec![]);
-        g.confirmacao.clique(Alvo::Tudo);
+        g.confirmacao.arma(Alvo::Tudo);
         g.alterna_selecao("a.rs", false);
         assert!(g.confirmacao.alvo().is_none(), "mudou a selecao: confirmacao cancelada");
-        g.confirmacao.clique(Alvo::Tudo);
+        g.confirmacao.arma(Alvo::Tudo);
         g.limpa_selecao();
         assert!(g.confirmacao.alvo().is_none());
     }
@@ -531,7 +531,7 @@ mod tests {
     #[test]
     fn refresh_cancela_a_confirmacao_armada() {
         let mut g = com_arquivos(vec![], vec![arquivo("a.rs", "M", false)], vec![]);
-        g.confirmacao.clique(Alvo::Tudo);
+        g.confirmacao.arma(Alvo::Tudo);
         let job = g.begin_refresh().expect("leitura");
         g.finish_refresh(&job.root, Ok(snap(vec![], vec![arquivo("a.rs", "M", false)], vec![])));
         assert!(g.confirmacao.alvo().is_none());
