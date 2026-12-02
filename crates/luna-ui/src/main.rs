@@ -7,6 +7,8 @@ mod anim;
 mod bridge;
 mod changes;
 mod chat_scroll;
+mod command_card;
+mod command_card_view;
 mod diff_view;
 mod file_editor;
 mod files;
@@ -56,7 +58,7 @@ use icons::{cli_badge, cli_brand_color, cli_display_name, icon, LunaAssets};
 use layout_responsivo::{clamp_right_width, is_narrow, largura_janela, rail_initials, right_panel_max};
 use luna_protocol::{
     api::{ModelInfo, QuestionRespondOutcome, SessionState},
-    Decision,
+    CommandInfo, Decision,
 };
 use models::{CliErrorInfo, ModelsState};
 use prefs::{Lang, UserPrefs};
@@ -1243,19 +1245,23 @@ fn render_reasoning_row(
     wrap
 }
 
-fn render_readonly_item(item: &ChatItem, p: Palette) -> gpui::Div {
+fn render_readonly_item(item: &ChatItem, known: &[CommandInfo], p: Palette) -> gpui::Div {
     let row = match &item.kind {
-        ItemKind::User => div().flex().justify_end().child(
-            div()
-                .max_w(px(560.))
-                .px_3()
-                .py_2()
-                .rounded(px(10.))
-                .bg(p.bg_surface_elevated)
-                .text_color(p.text_muted)
-                .text_xs()
-                .child(item.text.clone()),
-        ),
+        ItemKind::User => match command_card_view::card_do_historico(item, known) {
+            // Histórico: card estático, sem feixe (P10, PR 12).
+            Some(card) => command_card_view::render_bolha_comando(&card, p),
+            None => div().flex().justify_end().child(
+                div()
+                    .max_w(px(560.))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(10.))
+                    .bg(p.bg_surface_elevated)
+                    .text_color(p.text_muted)
+                    .text_xs()
+                    .child(item.text.clone()),
+            ),
+        },
         ItemKind::Assistant => div().text_color(p.text_muted).text_xs().child(item.text.clone()),
         ItemKind::System => div()
             .px_2p5()
@@ -2324,7 +2330,7 @@ impl LunaApp {
                     );
                 }
                 for it in &s.previous_items {
-                    inner = inner.child(render_readonly_item(it, p));
+                    inner = inner.child(render_readonly_item(it, &s.commands, p));
                 }
                 prev_box = prev_box.child(inner);
             }
@@ -2336,8 +2342,9 @@ impl LunaApp {
             let list_el = list(
                 self.list_state.clone(),
                 cx.processor(move |this, idx, _, cx| {
+                    let epoch = this.beam_epoch;
                     let st_b = this.state.borrow();
-                    let (item, streaming, tool_group) = match st_b.selected() {
+                    let (item, streaming, tool_group, card) = match st_b.selected() {
                         Some(sv) => {
                             let it = sv.items.get(idx).cloned();
                             let is_tool = it.as_ref().is_some_and(|m: &ChatItem| matches!(m.kind, ItemKind::Tool { .. }));
@@ -2359,9 +2366,10 @@ impl LunaApp {
                             let streaming = sv.info.turn_active
                                 && it.as_ref().is_some_and(|m: &ChatItem| m.kind == ItemKind::Reasoning)
                                 && !sv.items[idx + 1..].iter().any(|m| m.kind == ItemKind::Assistant);
-                            (it, streaming, group)
+                            let card = it.as_ref().and_then(|m| command_card_view::card_do_chat(m, sv, epoch));
+                            (it, streaming, group, card)
                         }
-                        None => (None, false, None),
+                        None => (None, false, None, None),
                     };
                     drop(st_b);
                     if let Some((start_idx, group)) = tool_group
@@ -2379,11 +2387,14 @@ impl LunaApp {
                     let Some(it) = item else {
                         return div().into_any_element();
                     };
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .child(div().w_full().max_w(tokens::CHAT_MAX_WIDTH).child(render_chat_item(
+                    // Mensagem de comando conhecido vira card com feixe (P10); o resto segue como antes.
+                    let conteudo = match card {
+                        Some(c) => div()
+                            .w_full()
+                            .py_1p5()
+                            .child(command_card_view::render_bolha_comando(&c, p))
+                            .into_any_element(),
+                        None => render_chat_item(
                             idx,
                             &it,
                             streaming,
@@ -2391,7 +2402,13 @@ impl LunaApp {
                             this.state.clone(),
                             p,
                             cx,
-                        )))
+                        ),
+                    };
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(div().w_full().max_w(tokens::CHAT_MAX_WIDTH).child(conteudo))
                         .into_any_element()
                 }),
             )
