@@ -4,7 +4,7 @@
 use crate::db::{Db, SessionRow};
 use luna_adapters::{Adapter, AnyAdapter};
 use luna_protocol::{
-    api::{PendingPermission, SessionInfo, SessionState},
+    api::{PendingPermission, PendingQuestion, SessionInfo, SessionState},
     Event, Role, State,
 };
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,8 @@ struct Inner {
     status: State,
     turn_active: bool,
     pending: Option<PendingPermission>,
+    /// `AskUserQuestion` aguardando resposta (`question_requested` até `question_resolved` ou fim de turno).
+    pending_question: Option<PendingQuestion>,
     /// Texto acumulado da mensagem em andamento (entregue ao assinar no meio do turno).
     in_progress: Option<(String, Role, String)>,
 }
@@ -87,6 +89,7 @@ impl Session {
                 status: State::Idle,
                 turn_active: false,
                 pending: None,
+                pending_question: None,
                 in_progress: None,
             }),
             tx,
@@ -117,6 +120,7 @@ impl Session {
                 status: State::Idle,
                 turn_active: false,
                 pending: None,
+                pending_question: None,
                 in_progress: None,
             }),
             tx,
@@ -197,6 +201,7 @@ impl Session {
         g.active = false;
         g.turn_active = false;
         g.pending = None;
+        g.pending_question = None;
         g.in_progress = None;
     }
 
@@ -208,6 +213,7 @@ impl Session {
         g.status = State::Idle;
         g.turn_active = false;
         g.pending = None;
+        g.pending_question = None;
         g.in_progress = None;
     }
 
@@ -220,6 +226,7 @@ impl Session {
             g.active = false;
             g.turn_active = false;
             g.pending = None;
+            g.pending_question = None;
             g.in_progress = None;
         }
         self.announce_closed();
@@ -272,17 +279,23 @@ impl Session {
                 if *state == State::Error {
                     g.turn_active = false;
                     g.in_progress = None;
+                    g.pending_question = None;
                 }
             }
             Event::TurnFinished { .. } => {
                 g.turn_active = false;
                 g.pending = None;
+                g.pending_question = None;
                 g.in_progress = None;
             }
             Event::PermissionRequested { id, tool, detail, .. } => {
                 g.pending = Some(PendingPermission { id: id.clone(), tool: tool.clone(), detail: detail.clone() });
             }
             Event::PermissionResolved { .. } => g.pending = None,
+            Event::QuestionRequested { id, questions } => {
+                g.pending_question = Some(PendingQuestion { id: id.clone(), questions: questions.clone() });
+            }
+            Event::QuestionResolved { .. } => g.pending_question = None,
             _ => {}
         }
         let seq = g.next_seq;
@@ -325,6 +338,7 @@ impl Session {
             last_seq: g.next_seq - 1,
             turn_active: g.turn_active,
             pending_permission: g.pending.clone(),
+            pending_question: g.pending_question.clone(),
         }
     }
 
@@ -454,6 +468,37 @@ mod tests {
         s.begin_turn();
         s.push(Event::TurnFinished { ok: false, error: Some("x".into()) });
         assert!(s.info().pending_permission.is_none(), "fim de turno limpa o pedido pendente");
+    }
+
+    /// `pending_question` acompanha `question_requested`/`question_resolved` e some no fim do turno. Nunca vira `pending_permission`.
+    #[test]
+    fn pergunta_pendente_aparece_em_info_e_some_ao_resolver_ou_no_fim_do_turno() {
+        use luna_protocol::{api::PendingQuestion, Question, QuestionOutcome};
+        let s = session(100);
+        s.begin_turn();
+        let questions = vec![Question { header: "Cor".into(), question: "Qual?".into(), options: vec![], multi_select: false }];
+        s.push(Event::QuestionRequested { id: "q1".into(), questions: questions.clone() });
+        let i = s.info();
+        assert_eq!(i.pending_question, Some(PendingQuestion { id: "q1".into(), questions: questions.clone() }));
+        assert!(i.pending_permission.is_none(), "pergunta nunca e permissao");
+        s.push(Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Answered });
+        assert!(s.info().pending_question.is_none());
+        s.push(Event::QuestionRequested { id: "q2".into(), questions });
+        s.push(Event::TurnFinished { ok: false, error: Some("x".into()) });
+        assert!(s.info().pending_question.is_none(), "fim de turno limpa a pergunta pendente");
+    }
+
+    /// Status de erro encerra o turno: a pergunta que ficou sem resposta nao pode continuar pendente.
+    #[test]
+    fn status_de_erro_limpa_a_pergunta_pendente() {
+        use luna_protocol::Question;
+        let s = session(100);
+        s.begin_turn();
+        let questions = vec![Question { header: "Cor".into(), question: "Qual?".into(), options: vec![], multi_select: false }];
+        s.push(Event::QuestionRequested { id: "q1".into(), questions });
+        assert!(s.info().pending_question.is_some());
+        s.push(Event::Status { state: State::Error, detail: Some("o processo da CLI encerrou".into()) });
+        assert!(s.info().pending_question.is_none(), "erro da sessao limpa a pergunta pendente");
     }
 
     #[test]

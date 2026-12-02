@@ -1,4 +1,4 @@
-# IPC: métodos e notificações (v1)
+# IPC: métodos e notificações (v2)
 
 Contrato entre o daemon (`luna`) e os clientes (`luna-app`, `luna run`). O transporte está em
 [protocol.md](protocol.md); os eventos, na seção 2 de lá. Os tipos Rust deste contrato estão em
@@ -8,7 +8,7 @@ Contrato entre o daemon (`luna`) e os clientes (`luna-app`, `luna run`). O trans
 - JSON-RPC 2.0, **uma mensagem por linha**, UTF-8. Tamanho máximo de uma linha: **8 MiB**; acima disso o daemon responde `-32600` e fecha a conexão.
 - `params` é sempre um objeto (parâmetros nomeados). Campos desconhecidos são **ignorados** (compatibilidade futura); campo ausente ou de tipo errado gera `-32602` com a mensagem dizendo qual.
 - O `id` da requisição (número ou texto) é devolvido igual na resposta.
-- Versão do contrato: `PROTOCOL_VERSION = 1`. Mudança incompatível incrementa o número.
+- Versão do contrato: `PROTOCOL_VERSION = 2`. Mudança incompatível incrementa o número. v2: `permission.respond` perde `answers`; novo `question.respond` e `pending_question` em `SessionInfo`; `AskUserQuestion` deixa de ser permissão.
 - Nomes de métodos: `área.ação`, em minúsculas. Nomes de eventos e valores de enumeração: `snake_case`.
 - As requisições de **uma mesma conexão são atendidas em ordem**; conexões diferentes são independentes. Um cliente que precisa de concorrência abre outra conexão.
 - Uma linha que não é JSON recebe `-32700`; JSON que não é uma requisição, `-32601`/`-32600`. Em ambos os casos a conexão continua utilizável (só a linha acima de 8 MiB ou não UTF-8 a encerra).
@@ -19,7 +19,7 @@ Contrato entre o daemon (`luna`) e os clientes (`luna-app`, `luna run`). O trans
 Primeira chamada de todo cliente: confere a versão do contrato.
 - Params: `{ client_name: string, client_version: string, protocol_version: u32 }`
 - Result: `{ protocol_version: u32, daemon_version: string, pid: u32, sessions: u32 }`
-- Erro `-32010` se `protocol_version` for diferente da do daemon (v1: igualdade estrita). O daemon pode ser mais velho ou mais novo que a UI, pois é iniciado sozinho.
+- Erro `-32010` se `protocol_version` for diferente da do daemon (igualdade estrita). O daemon pode ser mais velho ou mais novo que a UI, pois é iniciado sozinho.
 
 ### `daemon.shutdown`
 - Params: `{}` · Result: `{ ok: true }`
@@ -47,7 +47,8 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 ### `session.list`
 - Params: `{ workspace_id?: string }` (filtra; ausente = todas as sessões não encerradas por `session.close`)
 - Result: `{ sessions: [SessionInfo] }`, em que
-  `SessionInfo = { session_id, workspace_id, cli, cwd, session_ref, state, status, position: u32, title: string | null, model: string | null, effort: string | null, permission_mode: "ask" | "allow_all", previous_session_id: string | null, last_seq: u64, turn_active: bool, pending_permission: { id, tool, detail } | null }`
+  `SessionInfo = { session_id, workspace_id, cli, cwd, session_ref, state, status, position: u32, title: string | null, model: string | null, effort: string | null, permission_mode: "ask" | "allow_all", previous_session_id: string | null, last_seq: u64, turn_active: bool, pending_permission: { id, tool, detail } | null, pending_question: { id, questions: [Question] } | null }`
+  - `pending_permission` / `pending_question`: pedido de permissão ou pergunta `AskUserQuestion` aguardando resposta (`null` = nenhum). `questions` tem o formato de `question_requested` (protocol.md, seção 2). Limpo por `question_resolved`, `permission_resolved`, fim de turno, `status` `error` (só `pending_question`), `session.close` e `workspace.close`.
   - `state`: `"active"` (CLI viva) ou `"inactive"` (gravada no banco, sem processo: após reiniciar o daemon, após `workspace.close` ou após falha de `session.resume`). Sessão `inactive` só aceita `session.resume`, `session.close`, `events.subscribe` (histórico gravado) e `session.list`; as demais operações dão `-32001`.
   - `status`: último `status` emitido: `working`, `waiting_permission`, `idle` ou `error`. Em sessão `inactive`, `null`.
   - `position`: ordem da aba no workspace (0 = primeira). `model`/`effort`: últimos valores aplicados por `session.set_model` (ids de `models.list`); `null` = padrão da CLI. `permission_mode`: modo de permissão da sessão (ver `session.set_permission_mode`); nunca `null`.
@@ -82,13 +83,28 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 - Encerra a CLI e **encerra a sessão**: ela sai de `session.list` e não é mais restaurada, mas o histórico gravado permanece (business-rules.md). Os assinantes recebem a notificação `session.closed`.
 
 ### `permission.respond`
-- Params: `{ session_id, id: string, decision, answers?: object }`, com `decision` ∈ `approve`, `approve_session`, `deny`, `cancel`. O `id` é o do evento `permission_requested`.
-- `answers` (opcional): mapa `pergunta → resposta` (strings). Só é usado pela ferramenta `AskUserQuestion` do Claude Code: a GUI envia `approve` com uma entrada por pergunta respondida (múltipla escolha: opções unidas por `, `). Ausente, `null` ou `{}` nas demais ferramentas.
-- **Regra de `AskUserQuestion`:** `approve` ou `approve_session` sem `answers` não vazio é recusado com `-32006`, e o pedido continua pendente. `deny` e `cancel` não exigem `answers`. `answers` só entra no `updatedInput` de `AskUserQuestion`; em outras ferramentas é ignorado.
-- **CLI headless (`luna run`):** responde `deny` a todo `AskUserQuestion`, em qualquer `--permission` (`approve`, `deny`, `ask`), e segue o turno. Nunca envia `approve` sem `answers` e não aborta o run por `-32006`. Demais ferramentas seguem a política (`ask` pergunta no terminal).
+- Params: `{ session_id, id: string, decision }`, com `decision` ∈ `approve`, `approve_session`, `deny`, `cancel`. O `id` é o do evento `permission_requested`.
+- `AskUserQuestion` **não** passa por aqui: chega como `question_requested` e é respondido por `question.respond`. Um `id` de pergunta recebe `-32004`, e a decisão nunca vira `allow` para ela.
 - Result: `{ ok: true }`
-- Erros: `-32001`, `-32004` (pedido inexistente ou já respondido), `-32006` (a CLI não ofereceu uma opção compatível com a decisão, ou `AskUserQuestion` aprovado sem respostas; o pedido continua pendente).
+- Erros: `-32001`, `-32004` (pedido inexistente ou já respondido), `-32006` (a CLI não ofereceu uma opção compatível com a decisão; o pedido continua pendente).
 - Responder duas vezes ao mesmo pedido: a segunda recebe `-32004`.
+
+### `question.respond`
+- Params: `{ session_id, id: string, outcome, answers?: [QuestionAnswer] }`, com `outcome` ∈ `answered`, `dismissed` e `QuestionAnswer = { selected: [u32], other?: string | null }`. O `id` é o do evento `question_requested`.
+- `outcome: "answered"`: uma entrada em `answers` **por pergunta, na mesma ordem** de `questions`. `selected` são **índices** (base 0) em `options` da pergunta. `other` é o texto de "Outro...", ou ausente/`null`.
+- **Validação antes de qualquer envio à CLI** (falha = `-32602` e a pergunta **segue pendente**):
+  - quantidade de `answers` diferente do número de perguntas;
+  - índice fora de `options`, ou repetido em `selected`;
+  - pergunta de seleção única (`multi_select: false`): no máximo **uma** escolha entre a opção e `other`;
+  - resposta sem nenhuma escolha (`selected` vazio e `other` ausente);
+  - `other` presente mas vazio ou só com espaços.
+- **Texto enviado à CLI** (fixado pela Luna; igual ao que o seletor sempre montou): seleção única = rótulo da opção ou o texto de "Outro..." aparado. Múltipla escolha = rótulos escolhidos, na ordem das opções, unidos por `, `, com o texto de "Outro..." aparado no fim. Cada pergunta vira `answers[texto da pergunta]` no `updatedInput` de `AskUserQuestion`. Nenhum rótulo é cortado.
+- `outcome: "dismissed"`: `answers` ausente ou vazio (`-32602` caso contrário). A CLI recebe recusa e o turno segue.
+- Result: `{ ok: true }`
+- Erros: `-32001`; `-32004` (pergunta inexistente ou já respondida; também para um `id` de `permission_requested`); `-32602` (resposta inválida, ver acima); `-32006` (o adaptador da sessão não suporta perguntas; nada muda); `-32003` (a CLI recusou ou falhou ao receber a resposta).
+- **Falha `-32003`:** o adaptador Claude já descartou o `id` antes de enviar, então a pergunta **não pode mais ser respondida**: uma nova chamada com o mesmo `id` recebe `-32004`. O daemon não reabre a pergunta. `pending_question` segue preenchido em `session.list` até a sessão entrar em `status` `error` ou o turno terminar (`turn_finished`), quando é limpo.
+- Responder duas vezes à mesma pergunta: a segunda recebe `-32004`.
+- **`luna run` (CLI headless):** responde `dismissed` a todo `question_requested`, em qualquer `--permission` (`approve`, `deny`, `ask`), e segue o turno. Não aborta o run. As demais permissões seguem a política (`ask` pergunta no terminal).
 
 ### `events.subscribe`
 - Params: `{ session_id: string, from?: u64 }` (`from` padrão 0: tudo o que o daemon guarda **no banco**, inclusive de sessão `inactive` e depois de reiniciar o daemon). `seq`, `from`, `first_seq` e `last_seq` referem-se ao log **persistido** (protocol.md, "Persistência e `seq`"). Aceita também a sessão substituída pelo plano B de `session.resume` (somente leitura).
@@ -141,6 +157,7 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 - Um assinante recebe os eventos na ordem do `seq` (os voláteis, na ordem de chegada entre os persistidos). Reanexar com `from` entrega exatamente o que faltou **dos persistidos**; o texto parcial de uma mensagem em andamento é reenviado como um único `message_delta`.
 - Um turno começa com `status: working` e termina com `turn_finished` seguido de `status: idle`. Há no máximo um turno por vez por sessão.
 - Todo `permission_requested` é seguido de um `permission_resolved` (resposta do usuário) ou do fim do turno.
+- Todo `question_requested` é seguido de um `question_resolved` (`answered`, `dismissed` ou `cancelled`, este último quando a CLI cancela) ou do fim do turno.
 - Se a CLI morrer, o evento `status: error` é emitido, a sessão continua listada e pode ser fechada.
 - Todo evento **persistido** é gravado no banco (tabela `session_event`) **antes** de ser entregue aos assinantes: o que o assinante viu com `seq` existe no banco. `message_delta` e `raw` nunca são gravados.
 - `workspace.*`, `session.create|resume|set_model|rename|close` gravam no banco **antes** de responder: o que o cliente leu em `workspace.list` e `session.list` é o que será restaurado após reiniciar o daemon.
@@ -171,8 +188,8 @@ Formato: `{ "jsonrpc": "2.0", "id": 3, "error": { "code": -32001, "message": "se
 ## Exemplo
 
 ```
-→ {"jsonrpc":"2.0","id":1,"method":"daemon.hello","params":{"client_name":"luna-app","client_version":"0.0.1","protocol_version":1}}
-← {"jsonrpc":"2.0","id":1,"result":{"protocol_version":1,"daemon_version":"0.0.1","pid":4242,"sessions":0}}
+→ {"jsonrpc":"2.0","id":1,"method":"daemon.hello","params":{"client_name":"luna-app","client_version":"0.0.1","protocol_version":2}}
+← {"jsonrpc":"2.0","id":1,"result":{"protocol_version":2,"daemon_version":"0.0.1","pid":4242,"sessions":0}}
 → {"jsonrpc":"2.0","id":2,"method":"session.create","params":{"cli":"opencode","cwd":"C:\\proj"}}
 ← {"jsonrpc":"2.0","id":2,"result":{"session_id":"s1","session_ref":"ses_abc","cli":"opencode","cwd":"C:\\proj","workspace_id":"w1"}}
 → {"jsonrpc":"2.0","id":3,"method":"events.subscribe","params":{"session_id":"s1"}}

@@ -5,11 +5,14 @@
 
 mod translate;
 
-pub use translate::{LineOutcome, PermissionReply, Translator};
+pub use translate::{ControlReply, LineOutcome, Translator};
 use translate::auto_approve_reply;
 
 use crate::{process::{command, resolve_command}, record::Recorder, Adapter, Error, Result};
-use luna_protocol::{api::ModelInfo, Decision, Event, State};
+use luna_protocol::{
+    api::{ModelInfo, QuestionAnswer, QuestionRespondOutcome},
+    Decision, Event, State,
+};
 use serde_json::{json, Value};
 use std::{
     collections::hash_map::RandomState,
@@ -350,11 +353,14 @@ impl Adapter for ClaudeAdapter {
     }
 
     async fn respond_permission(&mut self, id: &str, decision: Decision) -> Result<()> {
-        self.respond_permission_with_answers(id, decision, None).await
+        let reply = lock(&self.translator).respond_permission(id, decision)?;
+        self.send(&reply.payload).await?;
+        emit(&self.tx, reply.events).await;
+        Ok(())
     }
 
-    async fn respond_permission_with_answers(&mut self, id: &str, decision: Decision, answers: Option<Value>) -> Result<()> {
-        let reply = lock(&self.translator).respond_permission_with_answers(id, decision, answers)?;
+    async fn respond_question(&mut self, id: &str, outcome: QuestionRespondOutcome, answers: &[QuestionAnswer]) -> Result<()> {
+        let reply = lock(&self.translator).respond_question(id, outcome, answers)?;
         self.send(&reply.payload).await?;
         emit(&self.tx, reply.events).await;
         Ok(())

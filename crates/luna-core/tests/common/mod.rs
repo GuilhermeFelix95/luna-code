@@ -11,7 +11,7 @@ use luna_ipc::{
 };
 use luna_protocol::{
     api::{EventNotification, ModelInfo},
-    Event, Role,
+    Event, Question, QuestionOption, Role,
 };
 use std::{
     io,
@@ -61,17 +61,20 @@ fn standard_script() -> Script {
     }
 }
 
-/// Um turno com um pedido de `AskUserQuestion`: so e aprovado com `answers` (ipc-methods.md, `permission.respond`).
+/// Um turno com um `AskUserQuestion` de duas perguntas (`q1`): seleção única e múltipla (ipc-methods.md, `question.respond`).
 fn perguntas_script() -> Script {
+    let opt = |label: &str| QuestionOption { label: label.into(), description: String::new() };
     Script {
         session_ref: "ses_perguntas".into(),
         turns: vec![Turn {
-            steps: vec![Step::AskPermission {
-                id: "0".into(),
-                tool: "AskUserQuestion".into(),
-                detail: "Qual cor?".into(),
-                approved: vec![Event::MessageFinal { id: "a1".into(), role: Role::Assistant, text: "respondido".into() }],
-                denied: vec![],
+            steps: vec![Step::AskQuestion {
+                id: "q1".into(),
+                questions: vec![
+                    Question { header: "Cor".into(), question: "Qual cor?".into(), options: vec![opt("Azul"), opt("Verde")], multi_select: false },
+                    Question { header: "Itens".into(), question: "Quais itens?".into(), options: vec![opt("A"), opt("B"), opt("C")], multi_select: true },
+                ],
+                answered: vec![Event::MessageFinal { id: "a1".into(), role: Role::Assistant, text: "respondido".into() }],
+                dismissed: vec![Event::MessageFinal { id: "a1".into(), role: Role::Assistant, text: "recusado".into() }],
             }],
         }],
     }

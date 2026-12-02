@@ -11,7 +11,7 @@ use luna_ipc::{framing, Connection, Listener};
 use luna_protocol::{
     api::{
         error_code, method, notification, EventNotification, EventsLaggedNotification, HelloParams, ModelsListParams, OkResult,
-        PermissionRespondParams, SessionClosedNotification, SessionCreateParams, SessionIdParams, SessionListParams, SessionPromptParams,
+        PermissionRespondParams, QuestionRespondParams, SessionClosedNotification, SessionCreateParams, SessionIdParams, SessionListParams, SessionPromptParams,
         SessionRenameParams, SessionResumeParams, SessionSetModelParams, SessionSetPermissionModeParams, SubscribeParams, SubscribeResult,
         WorkspaceCloseParams, WorkspaceListParams, WorkspaceOpenParams, WorkspaceUpdateParams,
     },
@@ -206,6 +206,10 @@ async fn call(core: &Arc<Core>, writer: &Writer, subscriptions: &Subscriptions, 
         }
         method::PERMISSION_RESPOND => {
             core.respond_permission(parse::<PermissionRespondParams>(params)?).await?;
+            json_of(OkResult::yes())?
+        }
+        method::QUESTION_RESPOND => {
+            core.respond_question(parse::<QuestionRespondParams>(params)?).await?;
             json_of(OkResult::yes())?
         }
         method::MODELS_LIST => {

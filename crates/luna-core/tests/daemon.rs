@@ -439,7 +439,7 @@ async fn json_invalido_gera_parse_error_e_a_conexao_continua_util() {
     wr.write_all(b"isto nao e json\n").await.unwrap();
     wr.write_all(b"{\"foo\":\"bar\"}\n").await.unwrap();
     wr.write_all(b"\n").await.unwrap(); // linha vazia e ignorada
-    framing::write_message(&mut wr, &json!({ "jsonrpc": "2.0", "id": 7, "method": "daemon.hello", "params": { "client_name": "x", "client_version": "1", "protocol_version": 1 } })).await.unwrap();
+    framing::write_message(&mut wr, &json!({ "jsonrpc": "2.0", "id": 7, "method": "daemon.hello", "params": { "client_name": "x", "client_version": "1", "protocol_version": PROTOCOL_VERSION } })).await.unwrap();
 
     let mut respostas: Vec<Value> = vec![];
     for _ in 0..3 {

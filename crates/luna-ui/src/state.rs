@@ -2,7 +2,7 @@
 
 use crate::{models::CliErrorInfo, prefs::Lang};
 use luna_protocol::{
-    api::{PendingPermission, SessionInfo, SessionState, WorkspaceInfo},
+    api::{PendingPermission, PendingQuestion, SessionInfo, SessionState, WorkspaceInfo},
     Event, Role, State,
 };
 use std::collections::HashMap;
@@ -257,6 +257,8 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
         }
         Event::TurnFinished { ok, error } => {
             info.turn_active = false;
+            // Fim de turno encerra qualquer pergunta pendente (inclusive no replay de sessao reaberta).
+            info.pending_question = None;
             if !ok
                 && let Some(msg) = error
             {
@@ -267,6 +269,14 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
                     detail: String::new(),
                     expanded: false,
                 });
+            }
+        }
+        Event::QuestionRequested { id, questions } => {
+            info.pending_question = Some(PendingQuestion { id, questions });
+        }
+        Event::QuestionResolved { id, .. } => {
+            if info.pending_question.as_ref().is_some_and(|q| q.id == id) {
+                info.pending_question = None;
             }
         }
         Event::ContextUsage { .. } | Event::Raw { .. } => {}
@@ -494,7 +504,7 @@ impl AppState {
         ws.session_ids.iter().any(|sid| {
             self.sessions
                 .get(sid)
-                .is_some_and(|s| s.info.turn_active || s.info.pending_permission.is_some())
+                .is_some_and(|s| s.info.turn_active || s.info.pending_permission.is_some() || s.info.pending_question.is_some())
         })
     }
 
@@ -552,7 +562,7 @@ fn compact_json(v: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use luna_protocol::api::WorkspaceState;
+    use luna_protocol::{api::WorkspaceState, Question, QuestionOption, QuestionOutcome};
 
     fn sample_ws(id: &str, path: &str, active_sid: Option<&str>) -> WorkspaceInfo {
         WorkspaceInfo {
@@ -584,6 +594,7 @@ mod tests {
             last_seq: 0,
             turn_active: false,
             pending_permission: None,
+            pending_question: None,
         }
     }
 
@@ -657,5 +668,52 @@ mod tests {
         assert_eq!(sv.take_next_queued().as_deref(), Some("segundo"));
         assert_eq!(sv.take_next_queued().as_deref(), Some("primeiro"));
         assert_eq!(sv.take_next_queued(), None);
+    }
+
+    fn pergunta(texto: &str) -> Question {
+        Question {
+            header: String::new(),
+            question: texto.into(),
+            options: vec![QuestionOption { label: "A".into(), description: String::new() }],
+            multi_select: false,
+        }
+    }
+
+    #[test]
+    fn question_requested_define_pending_question_e_resolved_so_limpa_o_mesmo_id() {
+        let mut s = SessionView::from_info(sample_info("s1"));
+        s.apply_event(Some(1), Event::QuestionRequested { id: "q1".into(), questions: vec![pergunta("Qual?")] });
+        let pq = s.info.pending_question.as_ref().expect("pergunta pendente");
+        assert_eq!(pq.id, "q1");
+        assert_eq!(pq.questions[0].question, "Qual?");
+
+        s.apply_event(Some(2), Event::QuestionResolved { id: "outra".into(), outcome: QuestionOutcome::Answered });
+        assert!(s.info.pending_question.is_some());
+
+        s.apply_event(Some(3), Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Dismissed });
+        assert!(s.info.pending_question.is_none());
+    }
+
+    /// Replay de sessao reaberta: pergunta sem `question_resolved` seguida de fim de turno nao fica pendente.
+    #[test]
+    fn fim_de_turno_limpa_pergunta_pendente_no_replay() {
+        let mut s = SessionView::from_info(sample_info("s1"));
+        s.apply_event(Some(1), Event::QuestionRequested { id: "q1".into(), questions: vec![pergunta("Qual?")] });
+        s.apply_event(Some(2), Event::TurnFinished { ok: false, error: Some("cancelado".into()) });
+        assert!(s.info.pending_question.is_none());
+        assert!(!s.info.turn_active);
+    }
+
+    #[test]
+    fn pergunta_pendente_conta_como_trabalho_no_workspace() {
+        let mut st = AppState::default();
+        st.sync_snapshot(vec![sample_ws("w1", "C:/work/luna", Some("s1"))], Some("w1".into()), vec![sample_info("s1")]);
+        assert!(!st.workspace_has_pending_work("w1"));
+
+        st.sessions
+            .get_mut("s1")
+            .unwrap()
+            .apply_event(None, Event::QuestionRequested { id: "q1".into(), questions: vec![pergunta("Qual?")] });
+        assert!(st.workspace_has_pending_work("w1"));
     }
 }

@@ -155,7 +155,7 @@ Decidido nos dados (a tela depende de aprovação):
 
 ## P7. Seletor de perguntas unificado da Luna
 - O seletor de perguntas pertence à **Luna** (exibido acima do composer no dock) e funciona em **qualquer CLI**:
-  - **Claude Code (`AskUserQuestion`):** mesmo quando `Permitir tudo` (`allow_all`) está ativo, ferramentas de sistema/arquivo/shell são auto-aprovadas no adaptador sem pedir permissão, mas `AskUserQuestion` **sempre** chega ao usuário com opções estruturadas (seleção única ou múltipla, paginação entre perguntas e opção `Outro...`) e responde via `permission.respond` com `answers`.
+  - **Claude Code (`AskUserQuestion`):** mesmo quando `Permitir tudo` (`allow_all`) está ativo, ferramentas de sistema/arquivo/shell são auto-aprovadas no adaptador sem pedir permissão, mas `AskUserQuestion` **sempre** chega ao usuário com opções estruturadas (seleção única ou múltipla, paginação entre perguntas e opção `Outro...`). Não é permissão: chega como `question_requested` e é respondido por `question.respond` (ipc-methods.md). A UI lê de `pending_question` da sessão ativa.
   - **Outras CLIs (Codex, OpenCode, Antigravity ou texto do Claude):** quando o turno termina com uma pergunta acompanhada de opções numeradas ou por letras (`1.`, `2.` / `A.`, `B.`), o card da Luna aparece com as opções clicáveis + `Outro...` e envia a escolha selecionada como prompt da sessão.
 - O usuário pode clicar em **Ignorar** a qualquer momento para dispensar o seletor (ou negar a solicitação estruturada) e responder livremente no chat.
 
@@ -175,12 +175,12 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 - Múltipla escolha: opções e **Outro...** alternam. Resposta = rótulos unidos por `, `, com o texto de Outro no fim.
 - Outro ativo com texto vazio não conta como resposta.
 - Estado por passo: respostas, opções marcadas, **Outro...** ativo e seu texto são mantidos ao avançar e voltar. Escolher uma opção num passo não desativa **Outro...** dos outros passos.
-- O estado zera quando chega outro pedido (chave diferente).
+- O estado zera quando chega outro pedido (chave diferente) e quando chega `question_requested` ou `question_resolved` **da sessão selecionada** (evento de outra sessão não mexe no seletor). O fim do turno **não** zera o estado (débito listado abaixo).
 
 **Fluxo:**
-- **Origem A, `AskUserQuestion` (permissão pendente):** **Ignorar** envia `permission.respond` com `deny`. **Enviar resposta** envia `approve` com `answers` (um item por pergunta respondida; ver ipc-methods.md).
+- **Origem A, `AskUserQuestion` (`pending_question` da sessão ativa, vindo de `question_requested`):** **Ignorar** envia `question.respond` com `dismissed`. **Enviar resposta** envia `answered` com `answers` (uma entrada por pergunta, `selected` por índice; ver ipc-methods.md).
 - **Origem B, pergunta detectada no texto do último turno (qualquer CLI):** **Ignorar** só dispensa este card. **Enviar resposta** envia a resposta como novo prompt do usuário.
-- **`AskUserQuestion` sem perguntas legíveis:** o card não aparece; a linha de permissão mostra só **Negar** (sem **Permitir**). Aprovado pelo usuário em 2026-12-02.
+- **`AskUserQuestion` sem perguntas legíveis** (inclui dois textos de pergunta iguais): não há card nem linha de permissão. O adaptador Claude nega sozinho (`deny`) e emite `raw`. Decisão do usuário em 2026-12-02, PR B1: opção **Negar sozinho + aviso**. Essa opção substituiu a de 2026-12-02 que previa a linha de permissão só com **Negar**.
 
 **Textos usados no código:**
 
@@ -193,6 +193,11 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 | Rodapé, passo anterior | Voltar | Back |
 | Rodapé, passo intermediário | Próxima | Next |
 | Rodapé, último passo | Enviar resposta | Submit answer |
-| Linha de permissão sem perguntas legíveis | Negar | Deny |
+| Linha de permissão genérica (com **Permitir**; não aparece para `AskUserQuestion`, ver acima) | Negar | Deny |
 
-**Pendências conhecidas (fora desta revisão):** o card não trunca texto vindo da CLI (regra do `CLAUDE.md` do projeto); o evento próprio `QuestionRequested`/`question.respond` não existe.
+**Pendências conhecidas (fora desta revisão):** o card não trunca texto vindo da CLI (regra do `CLAUDE.md` do projeto); a origem A usa `question_requested`/`question.respond` (E7); a origem B (texto) segue sem o contrato de protocolo.
+
+**Débitos documentados (fora desta revisão, sem correção):**
+- P7.1: o fim do turno não limpa `questions` nem `perms` do tradutor Claude (`TurnFinished`), e o estado do card (`question_state`) também não zera nele.
+- P7.2: replay de histórico gravado antes da v2 pode conter `permission_requested` de `AskUserQuestion`, exibido como linha de permissão.
+- P7.3: o estado do card (respostas por passo) é preservado quando o envio falha. Vai para o B2.

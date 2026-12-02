@@ -22,6 +22,32 @@ pub enum State {
     Error,
 }
 
+/// Pergunta do `AskUserQuestion` do Claude Code. Um pedido pode ter várias, na ordem.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Question {
+    #[serde(default)]
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Desfecho de um pedido de pergunta. `cancelled`: a CLI cancelou o pedido antes da resposta.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionOutcome {
+    Answered,
+    Dismissed,
+    Cancelled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -33,6 +59,8 @@ pub enum Event {
     ToolFinished { id: String, status: String, output: Option<String> },
     PermissionRequested { id: String, tool: String, detail: String, options: Vec<String> },
     PermissionResolved { id: String, decision: String },
+    QuestionRequested { id: String, questions: Vec<Question> },
+    QuestionResolved { id: String, outcome: QuestionOutcome },
     Status { state: State, detail: Option<String> },
     TurnFinished { ok: bool, error: Option<String> },
     ContextUsage { used: u64, limit: u64 },
@@ -125,6 +153,16 @@ mod tests {
             Event::Status { state: State::WaitingPermission, detail: None },
             Event::Status { state: State::Error, detail: Some("caiu".into()) },
             Event::TurnFinished { ok: true, error: None },
+            Event::QuestionRequested {
+                id: "q1".into(),
+                questions: vec![Question {
+                    header: String::new(),
+                    question: "Qual?".into(),
+                    options: vec![QuestionOption { label: "A".into(), description: String::new() }],
+                    multi_select: true,
+                }],
+            },
+            Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Dismissed },
             Event::Raw { cli: "x".into(), payload: json!({ "a": [1, 2] }) },
         ];
         for e in eventos {
@@ -160,5 +198,52 @@ mod tests {
         assert!(Event::TurnFinished { ok: true, error: None }.is_persisted());
         assert!(!Event::MessageDelta { id: "a1".into(), role: Role::Assistant, text: "o".into() }.is_persisted());
         assert!(!Event::Raw { cli: "x".into(), payload: json!({}) }.is_persisted());
+    }
+
+    /// Perguntas (`AskUserQuestion`): formato no fio fixado (protocol.md, seção 2).
+    #[test]
+    fn formato_das_perguntas_no_fio() {
+        let e = Event::QuestionRequested {
+            id: "q1".into(),
+            questions: vec![Question {
+                header: "Cor".into(),
+                question: "Qual cor?".into(),
+                options: vec![QuestionOption { label: "Azul".into(), description: "do céu".into() }],
+                multi_select: false,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            json!({
+                "type": "question_requested",
+                "id": "q1",
+                "questions": [{ "header": "Cor", "question": "Qual cor?", "options": [{ "label": "Azul", "description": "do céu" }], "multi_select": false }]
+            })
+        );
+        let e = Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Cancelled };
+        assert_eq!(serde_json::to_value(&e).unwrap(), json!({ "type": "question_resolved", "id": "q1", "outcome": "cancelled" }));
+    }
+
+    /// `header` e `description` são opcionais na leitura (padrão vazio).
+    #[test]
+    fn question_sem_header_nem_description_usa_padrao() {
+        let q: Question = serde_json::from_value(json!({ "question": "Q?", "options": [{ "label": "A" }], "multi_select": true })).unwrap();
+        assert_eq!(q.header, "");
+        assert_eq!(q.options[0].description, "");
+        assert!(q.multi_select);
+    }
+
+    #[test]
+    fn question_outcome_nomes_no_fio() {
+        for (o, nome) in [(QuestionOutcome::Answered, "answered"), (QuestionOutcome::Dismissed, "dismissed"), (QuestionOutcome::Cancelled, "cancelled")] {
+            assert_eq!(serde_json::to_value(o).unwrap(), json!(nome));
+        }
+    }
+
+    /// Eventos de pergunta são persistidos (entram no replay).
+    #[test]
+    fn eventos_de_pergunta_sao_persistidos() {
+        assert!(Event::QuestionRequested { id: "q1".into(), questions: vec![] }.is_persisted());
+        assert!(Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Answered }.is_persisted());
     }
 }

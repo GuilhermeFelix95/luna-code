@@ -1,27 +1,24 @@
 //! Seletor de perguntas unificado da Luna (funciona com `AskUserQuestion` do Claude e perguntas detectadas em qualquer CLI).
 
+use luna_protocol::{api::QuestionAnswer, Event, Question, QuestionOption};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuestionOption {
-    pub label: String,
-    pub description: String,
+/// Mesmo formato de `question_requested` (contrato): a UI não tem tipo próprio de pergunta.
+pub type QuestionItem = Question;
+
+/// Decide se um evento do daemon zera o seletor. Só pergunta nova ou resolvida da sessão selecionada zera;
+/// evento de outra sessão não mexe no seletor da sessão ativa.
+pub fn zera_seletor_de_pergunta(event: &Event, evento_sid: &str, selecionada: Option<&str>) -> bool {
+    matches!(event, Event::QuestionRequested { .. } | Event::QuestionResolved { .. }) && selecionada == Some(evento_sid)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuestionItem {
-    pub question: String,
-    pub header: String,
-    pub multi_select: bool,
-    pub options: Vec<QuestionOption>,
-}
-
+/// Estado por passo. Opções são guardadas por índice (base 0), que é o que vai para `question.respond`.
 #[derive(Default)]
 pub struct QuestionState {
     pub source_key: String,
     pub step: usize,
-    pub single_answers: HashMap<usize, String>,
-    pub multi_answers: HashMap<usize, HashSet<String>>,
+    pub single_answers: HashMap<usize, usize>,
+    pub multi_answers: HashMap<usize, HashSet<usize>>,
     pub other_texts: HashMap<usize, String>,
     /// Passos com "Outro..." ativo. Por passo: escolher "Outro" em um passo nao afeta os demais.
     pub other_active: HashSet<usize>,
@@ -71,15 +68,15 @@ impl QuestionState {
         self.other_texts.get(&self.step).cloned().unwrap_or_default()
     }
 
-    pub fn toggle_option(&mut self, step: usize, label: &str, multi: bool) {
+    pub fn toggle_option(&mut self, step: usize, oi: usize, multi: bool) {
         if multi {
             let set = self.multi_answers.entry(step).or_default();
-            if !set.remove(label) {
-                set.insert(label.to_string());
+            if !set.remove(&oi) {
+                set.insert(oi);
             }
         } else {
             self.other_active.remove(&step);
-            self.single_answers.insert(step, label.to_string());
+            self.single_answers.insert(step, oi);
         }
     }
 
@@ -94,22 +91,24 @@ impl QuestionState {
         }
     }
 
-    pub fn is_option_selected(&self, step: usize, label: &str, multi: bool) -> bool {
+    pub fn is_option_selected(&self, step: usize, oi: usize, multi: bool) -> bool {
         if multi {
-            self.multi_answers.get(&step).is_some_and(|s| s.contains(label))
+            self.multi_answers.get(&step).is_some_and(|s| s.contains(&oi))
         } else {
-            !self.is_other_active(step) && self.single_answers.get(&step).is_some_and(|s| s == label)
+            !self.is_other_active(step) && self.single_answers.get(&step) == Some(&oi)
         }
     }
 
+    /// Texto da resposta do passo, usado quando a resposta vai como prompt (pergunta detectada no texto).
     pub fn answer_for_step(&self, q: &QuestionItem, step: usize, current_other: &str) -> Option<String> {
         let custom = current_other.trim();
         if q.multi_select {
             let mut parts: Vec<String> = q
                 .options
                 .iter()
-                .filter(|o| self.multi_answers.get(&step).is_some_and(|s| s.contains(&o.label)))
-                .map(|o| o.label.clone())
+                .enumerate()
+                .filter(|(oi, _)| self.is_option_selected(step, *oi, true))
+                .map(|(_, o)| o.label.clone())
                 .collect();
             if self.is_other_active(step) && !custom.is_empty() {
                 parts.push(custom.to_string());
@@ -126,58 +125,30 @@ impl QuestionState {
                 Some(custom.to_string())
             }
         } else {
-            self.single_answers.get(&step).cloned()
+            self.single_answers.get(&step).and_then(|&oi| q.options.get(oi)).map(|o| o.label.clone())
         }
     }
 
-    pub fn build_claude_answers(&self, questions: &[QuestionItem], current_other: &str) -> serde_json::Value {
-        let mut map = serde_json::Map::new();
-        for (idx, q) in questions.iter().enumerate() {
-            let other = if idx == self.step {
-                current_other
-            } else {
-                self.other_texts.get(&idx).map(String::as_str).unwrap_or("")
-            };
-            if let Some(ans) = self.answer_for_step(q, idx, other) {
-                map.insert(q.question.clone(), serde_json::Value::String(ans));
-            }
-        }
-        serde_json::Value::Object(map)
+    /// Uma resposta por pergunta, na ordem: `selected` são índices; "Outro..." ativo com texto vai em `other` (aparado).
+    pub fn build_answers(&self, questions: &[QuestionItem], current_other: &str) -> Vec<QuestionAnswer> {
+        questions
+            .iter()
+            .enumerate()
+            .map(|(idx, q)| {
+                let other = if idx == self.step {
+                    current_other
+                } else {
+                    self.other_texts.get(&idx).map(String::as_str).unwrap_or("")
+                };
+                let other = (self.is_other_active(idx) && !other.trim().is_empty()).then(|| other.trim().to_string());
+                let selected = (0..q.options.len())
+                    .filter(|&oi| self.is_option_selected(idx, oi, q.multi_select))
+                    .map(|oi| oi as u32)
+                    .collect();
+                QuestionAnswer { selected, other }
+            })
+            .collect()
     }
-}
-
-/// Faz parse do JSON de `AskUserQuestion` enviado pelo Claude Code (`detail` do `PermissionRequested`).
-pub fn parse_ask_user_questions(detail: &str) -> Option<Vec<QuestionItem>> {
-    let val: serde_json::Value = serde_json::from_str(detail).ok()?;
-    let arr = val.get("questions")?.as_array()?;
-    let mut items = Vec::with_capacity(arr.len());
-    for q in arr {
-        let question = q.get("question")?.as_str()?.trim().to_string();
-        if question.is_empty() {
-            continue;
-        }
-        let header = q.get("header").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-        let multi_select = q.get("multiSelect").and_then(|v| v.as_bool()).unwrap_or(false);
-        let opts_arr = q.get("options")?.as_array()?;
-        let mut options = Vec::with_capacity(opts_arr.len());
-        for o in opts_arr {
-            let label = o.get("label").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-            if label.is_empty() {
-                continue;
-            }
-            let description = o.get("description").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-            options.push(QuestionOption { label, description });
-        }
-        if !options.is_empty() {
-            items.push(QuestionItem {
-                question,
-                header,
-                multi_select,
-                options,
-            });
-        }
-    }
-    if items.is_empty() { None } else { Some(items) }
 }
 
 /// Detecta perguntas com opcoes numeradas ou por letras no final da resposta de qualquer CLI.
@@ -325,28 +296,27 @@ fn clean_md(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use luna_protocol::QuestionOutcome;
 
+    /// Evento de pergunta de outra sessao nao zera o seletor da sessao ativa.
     #[test]
-    fn parses_claude_ask_user_question_json() {
-        let raw = r#"{
-            "questions": [
-                {
-                    "question": "Para qual objetivo melhorar a pagina?",
-                    "header": "Objetivo",
-                    "multiSelect": false,
-                    "options": [
-                        {"label": "Tutores de pets", "description": "Foco em agendamento online"},
-                        {"label": "Veterinarios B2B", "description": "Foco em gestao de clinicas"}
-                    ]
-                }
-            ]
-        }"#;
-        let items = parse_ask_user_questions(raw).expect("should parse questions");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].header, "Objetivo");
-        assert!(!items[0].multi_select);
-        assert_eq!(items[0].options.len(), 2);
-        assert_eq!(items[0].options[0].label, "Tutores de pets");
+    fn evento_de_pergunta_de_outra_sessao_nao_zera_o_seletor() {
+        let pedido = Event::QuestionRequested { id: "q1".into(), questions: vec![] };
+        let resolvido = Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Answered };
+        assert!(!zera_seletor_de_pergunta(&pedido, "outra", Some("ativa")));
+        assert!(!zera_seletor_de_pergunta(&resolvido, "outra", Some("ativa")));
+        assert!(!zera_seletor_de_pergunta(&pedido, "ativa", None), "sem sessao selecionada nao ha seletor");
+    }
+
+    /// Pergunta nova ou resolvida da sessao selecionada zera o seletor; outros eventos nao.
+    #[test]
+    fn evento_de_pergunta_da_sessao_ativa_zera_o_seletor() {
+        let pedido = Event::QuestionRequested { id: "q1".into(), questions: vec![] };
+        let resolvido = Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Answered };
+        assert!(zera_seletor_de_pergunta(&pedido, "ativa", Some("ativa")));
+        assert!(zera_seletor_de_pergunta(&resolvido, "ativa", Some("ativa")));
+        let fim = Event::TurnFinished { ok: true, error: None };
+        assert!(!zera_seletor_de_pergunta(&fim, "ativa", Some("ativa")));
     }
 
     #[test]
@@ -365,59 +335,43 @@ mod tests {
         assert!(detect_text_question(text).is_none());
     }
 
-    #[test]
-    fn builds_claude_answers_map_for_single_and_multi() {
-        let qs = vec![
-            QuestionItem {
-                question: "Q1?".into(),
-                header: "H1".into(),
-                multi_select: false,
-                options: vec![QuestionOption { label: "A".into(), description: "".into() }],
-            },
-            QuestionItem {
-                question: "Q2?".into(),
-                header: "H2".into(),
-                multi_select: true,
-                options: vec![
-                    QuestionOption { label: "X".into(), description: "".into() },
-                    QuestionOption { label: "Y".into(), description: "".into() },
-                ],
-            },
-        ];
-        let mut st = QuestionState::default();
-        st.toggle_option(0, "A", false);
-        st.step = 1;
-        st.toggle_option(1, "X", true);
-        st.toggle_option(1, "Y", true);
-        let ans = st.build_claude_answers(&qs, "");
-        assert_eq!(ans["Q1?"], "A");
-        assert_eq!(ans["Q2?"], "X, Y");
-    }
-
-    fn duas_perguntas() -> Vec<QuestionItem> {
-        let item = |q: &str, label: &str| QuestionItem {
+    fn item(q: &str, multi: bool, labels: &[&str]) -> QuestionItem {
+        QuestionItem {
             question: q.into(),
             header: String::new(),
-            multi_select: false,
-            options: vec![QuestionOption { label: label.into(), description: String::new() }],
-        };
-        vec![item("Q1?", "A"), item("Q2?", "X")]
+            multi_select: multi,
+            options: labels.iter().map(|l| QuestionOption { label: (*l).into(), description: String::new() }).collect(),
+        }
     }
 
-    /// Q1 = "A", Proxima, "Outro..." com texto na Q2, Enviar: as duas respostas chegam.
+    fn resposta(selected: &[u32], other: Option<&str>) -> QuestionAnswer {
+        QuestionAnswer { selected: selected.to_vec(), other: other.map(String::from) }
+    }
+
+    /// Selecao unica = um indice; multipla = indices em ordem; sem "Outro", `other` ausente.
+    #[test]
+    fn build_answers_selecao_unica_e_multipla_usa_indices() {
+        let qs = vec![item("Q1?", false, &["A", "B"]), item("Q2?", true, &["X", "Y", "Z"])];
+        let mut st = QuestionState::default();
+        st.toggle_option(0, 1, false);
+        st.step = 1;
+        st.toggle_option(1, 2, true);
+        st.toggle_option(1, 0, true);
+        assert_eq!(st.build_answers(&qs, ""), vec![resposta(&[1], None), resposta(&[0, 2], None)]);
+    }
+
+    /// Q1 = "A", Proxima, "Outro..." com texto na Q2, Enviar: Q1 mantem a escolha e Q2 vai em `other`.
     #[test]
     fn outro_no_ultimo_passo_preserva_respostas_anteriores() {
         let qs = duas_perguntas();
         let mut st = QuestionState::default();
-        st.toggle_option(0, "A", false);
+        st.toggle_option(0, 0, false);
         st.next_step("");
         st.select_other(1, false);
-        let ans = st.build_claude_answers(&qs, "texto");
-        assert_eq!(ans["Q1?"], "A");
-        assert_eq!(ans["Q2?"], "texto");
+        assert_eq!(st.build_answers(&qs, "texto"), vec![resposta(&[0], None), resposta(&[], Some("texto"))]);
     }
 
-    /// "Outro..." com texto na Q1, Proxima, opcao na Q2: a Q1 mantem o texto digitado.
+    /// "Outro..." com texto na Q1, Proxima, opcao na Q2: a Q1 leva o texto em `other`, a Q2 o indice.
     #[test]
     fn outro_no_primeiro_passo_sobrevive_ao_proxima() {
         let qs = duas_perguntas();
@@ -425,10 +379,32 @@ mod tests {
         st.select_other(0, false);
         let restored = st.next_step("minha resposta");
         assert_eq!(restored, "");
-        st.toggle_option(1, "X", false);
-        let ans = st.build_claude_answers(&qs, "");
-        assert_eq!(ans["Q1?"], "minha resposta");
-        assert_eq!(ans["Q2?"], "X");
+        st.toggle_option(1, 0, false);
+        assert_eq!(st.build_answers(&qs, ""), vec![resposta(&[], Some("minha resposta")), resposta(&[0], None)]);
+    }
+
+    /// Multipla com "Outro..." aparado: indices marcados + texto em `other`.
+    #[test]
+    fn multipla_com_outro_envia_indices_e_texto_aparado() {
+        let qs = vec![item("Q1?", true, &["X", "Y"])];
+        let mut st = QuestionState::default();
+        st.toggle_option(0, 1, true);
+        st.select_other(0, true);
+        assert_eq!(st.build_answers(&qs, "  livre  "), vec![resposta(&[1], Some("livre"))]);
+    }
+
+    /// "Outro..." ativo sem texto nao gera `other` (a validacao do daemon recusaria string vazia).
+    #[test]
+    fn outro_ativo_sem_texto_nao_gera_other() {
+        let qs = vec![item("Q1?", false, &["A"])];
+        let mut st = QuestionState::default();
+        st.select_other(0, false);
+        assert_eq!(st.build_answers(&qs, "   "), vec![resposta(&[], None)]);
+        assert!(st.answer_for_step(&qs[0], 0, "   ").is_none());
+    }
+
+    fn duas_perguntas() -> Vec<QuestionItem> {
+        vec![item("Q1?", false, &["A"]), item("Q2?", false, &["X"])]
     }
 
     /// Voltar para um passo com "Outro..." ativo restaura o estado ativo e o texto.
@@ -441,7 +417,7 @@ mod tests {
         let restored = st.prev_step("");
         assert_eq!(restored, "minha resposta");
         assert!(st.is_other_active(0));
-        assert!(!st.is_option_selected(0, "A", false));
+        assert!(!st.is_option_selected(0, 0, false));
         assert_eq!(st.answer_for_step(&qs[0], 0, &restored).as_deref(), Some("minha resposta"));
     }
 
@@ -451,7 +427,7 @@ mod tests {
         let mut st = QuestionState::default();
         st.select_other(0, false);
         st.select_other(1, false);
-        st.toggle_option(1, "X", false);
+        st.toggle_option(1, 0, false);
         assert!(st.is_other_active(0));
         assert!(!st.is_other_active(1));
     }

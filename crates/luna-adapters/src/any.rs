@@ -2,7 +2,10 @@
 //! compativel com objetos (`dyn`), e um enum evita alocacao e deixa o compilador provar `Send`.
 
 use crate::{AcpAdapter, Adapter, ClaudeAdapter, CodexAdapter, Result, ScriptedAdapter};
-use luna_protocol::Decision;
+use luna_protocol::{
+    api::{QuestionAnswer, QuestionRespondOutcome},
+    Decision,
+};
 
 pub enum AnyAdapter {
     /// Em `Box`: o adaptador ACP e bem maior que os outros (496 bytes contra 136).
@@ -74,17 +77,12 @@ impl Adapter for AnyAdapter {
         }
     }
 
-    async fn respond_permission_with_answers(
-        &mut self,
-        id: &str,
-        decision: Decision,
-        answers: Option<serde_json::Value>,
-    ) -> Result<()> {
+    async fn respond_question(&mut self, id: &str, outcome: QuestionRespondOutcome, answers: &[QuestionAnswer]) -> Result<()> {
         match self {
-            Self::Acp(a) => a.respond_permission_with_answers(id, decision, answers).await,
-            Self::Claude(a) => a.respond_permission_with_answers(id, decision, answers).await,
-            Self::Codex(a) => a.respond_permission_with_answers(id, decision, answers).await,
-            Self::Scripted(a) => a.respond_permission_with_answers(id, decision, answers).await,
+            Self::Acp(a) => a.respond_question(id, outcome, answers).await,
+            Self::Claude(a) => a.respond_question(id, outcome, answers).await,
+            Self::Codex(a) => a.respond_question(id, outcome, answers).await,
+            Self::Scripted(a) => a.respond_question(id, outcome, answers).await,
         }
     }
 

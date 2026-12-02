@@ -236,23 +236,20 @@ impl Client {
     }
 
     pub async fn permission_respond(&self, session_id: &str, id: &str, decision: Decision) -> Result<(), CallError> {
-        self.permission_respond_with_answers(session_id, id, decision, None).await
+        let p = PermissionRespondParams { session_id: session_id.into(), id: id.into(), decision };
+        self.call::<_, OkResult>(method::PERMISSION_RESPOND, &p).await.map(|_| ())
     }
 
-    pub async fn permission_respond_with_answers(
+    /// `question.respond`: uma entrada em `answers` por pergunta (vazio em `dismissed`).
+    pub async fn question_respond(
         &self,
         session_id: &str,
         id: &str,
-        decision: Decision,
-        answers: Option<Value>,
+        outcome: QuestionRespondOutcome,
+        answers: Vec<QuestionAnswer>,
     ) -> Result<(), CallError> {
-        let p = PermissionRespondParams {
-            session_id: session_id.into(),
-            id: id.into(),
-            decision,
-            answers,
-        };
-        self.call::<_, OkResult>(method::PERMISSION_RESPOND, &p).await.map(|_| ())
+        let p = QuestionRespondParams { session_id: session_id.into(), id: id.into(), outcome, answers };
+        self.call::<_, OkResult>(method::QUESTION_RESPOND, &p).await.map(|_| ())
     }
 
     pub async fn events_subscribe(&self, session_id: &str, from: u64) -> Result<SubscribeResult, CallError> {

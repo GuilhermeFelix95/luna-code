@@ -59,7 +59,7 @@ fn versao_e_uso() {
     let out = Command::new(env!("CARGO_BIN_EXE_luna")).arg("--version").output().unwrap();
     assert!(out.status.success());
     assert!(text(&out.stdout).starts_with("luna "), "{}", text(&out.stdout));
-    assert!(text(&out.stdout).contains("protocolo v1"));
+    assert!(text(&out.stdout).contains("protocolo v2"));
     let sem_args = Command::new(env!("CARGO_BIN_EXE_luna")).output().unwrap();
     assert_eq!(sem_args.status.code(), Some(2), "sem argumentos mostra o uso e sai com 2");
     assert!(text(&sem_args.stderr).contains("luna run"));

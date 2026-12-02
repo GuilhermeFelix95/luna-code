@@ -3,7 +3,7 @@
 //!
 //! Campos desconhecidos sao ignorados ao ler (compatibilidade futura).
 
-use crate::{Decision, Event, State};
+use crate::{Decision, Event, Question, State};
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Nomes dos metodos (cliente -> daemon).
@@ -20,6 +20,7 @@ pub mod method {
     pub const SESSION_RENAME: &str = "session.rename";
     pub const SESSION_CLOSE: &str = "session.close";
     pub const PERMISSION_RESPOND: &str = "permission.respond";
+    pub const QUESTION_RESPOND: &str = "question.respond";
     pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
     pub const EVENTS_UNSUBSCRIBE: &str = "events.unsubscribe";
     pub const MODELS_LIST: &str = "models.list";
@@ -141,6 +142,13 @@ pub struct PendingPermission {
     pub detail: String,
 }
 
+/// Pergunta `AskUserQuestion` aguardando resposta (`session.list`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingQuestion {
+    pub id: String,
+    pub questions: Vec<Question>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub session_id: String,
@@ -160,6 +168,8 @@ pub struct SessionInfo {
     pub last_seq: u64,
     pub turn_active: bool,
     pub pending_permission: Option<PendingPermission>,
+    #[serde(default)]
+    pub pending_question: Option<PendingQuestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -204,8 +214,32 @@ pub struct PermissionRespondParams {
     pub session_id: String,
     pub id: String,
     pub decision: Decision,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answers: Option<serde_json::Value>,
+}
+
+/// Resposta do cliente a uma pergunta. `cancelled` não existe aqui: é só desfecho do evento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionRespondOutcome {
+    Answered,
+    Dismissed,
+}
+
+/// Resposta a uma pergunta: `selected` são índices (base 0) em `options`; `other` é o texto de "Outro...".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    pub selected: Vec<u32>,
+    #[serde(default)]
+    pub other: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRespondParams {
+    pub session_id: String,
+    pub id: String,
+    pub outcome: QuestionRespondOutcome,
+    /// Uma entrada por pergunta, na mesma ordem de `questions`. Vazio em `dismissed`.
+    #[serde(default)]
+    pub answers: Vec<QuestionAnswer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -342,6 +376,7 @@ pub struct EventsLaggedNotification {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::QuestionOption;
     use serde_json::json;
 
     fn volta<T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug>(v: T) {
@@ -376,12 +411,22 @@ mod tests {
                 last_seq: 9,
                 turn_active: true,
                 pending_permission: Some(PendingPermission { id: "0".into(), tool: "edit".into(), detail: "a.txt".into() }),
+                pending_question: Some(PendingQuestion {
+                    id: "q1".into(),
+                    questions: vec![Question {
+                        header: "Cor".into(),
+                        question: "Qual cor?".into(),
+                        options: vec![QuestionOption { label: "Azul".into(), description: String::new() }],
+                        multi_select: false,
+                    }],
+                }),
             }],
         });
         volta(SessionSetModelParams { session_id: "s1".into(), model: "m1".into(), effort: Some("low".into()) });
         volta(SessionSetPermissionModeParams { session_id: "s1".into(), mode: "ask".into() });
         volta(SessionRenameParams { session_id: "s1".into(), title: "Novo".into() });
-        volta(PermissionRespondParams { session_id: "s1".into(), id: "0".into(), decision: Decision::ApproveForSession, answers: None });
+        volta(PermissionRespondParams { session_id: "s1".into(), id: "0".into(), decision: Decision::ApproveForSession });
+        volta(QuestionRespondParams { session_id: "s1".into(), id: "q1".into(), outcome: QuestionRespondOutcome::Dismissed, answers: vec![] });
         volta(SubscribeResult { replaying: 3, first_seq: 1, last_seq: 3, truncated: false });
         volta(ModelsListParams { cli: "antigravity".into(), cwd: None, refresh: true });
         volta(ModelsListResult {
@@ -419,7 +464,7 @@ mod tests {
     #[test]
     fn formato_no_fio() {
         assert_eq!(
-            serde_json::to_value(PermissionRespondParams { session_id: "s1".into(), id: "0".into(), decision: Decision::ApproveForSession, answers: None }).unwrap(),
+            serde_json::to_value(PermissionRespondParams { session_id: "s1".into(), id: "0".into(), decision: Decision::ApproveForSession }).unwrap(),
             json!({ "session_id": "s1", "id": "0", "decision": "approve_session" })
         );
         assert_eq!(
@@ -435,22 +480,56 @@ mod tests {
         assert_eq!(serde_json::to_value(OkResult::yes()).unwrap(), json!({ "ok": true }));
     }
 
-    /// `permission.respond` com `answers` (AskUserQuestion): ida e volta sem perder o mapa de respostas.
+    /// v2: `permission.respond` não tem mais `answers` (AskUserQuestion usa `question.respond`).
+    /// O campo antigo é ignorado na leitura e nunca é escrito.
     #[test]
-    fn permission_respond_com_answers_faz_round_trip() {
-        let p = PermissionRespondParams {
+    fn permission_respond_sem_answers() {
+        let p: PermissionRespondParams = serde_json::from_value(json!({ "session_id": "s1", "id": "0", "decision": "approve", "answers": { "Q?": "A" } })).unwrap();
+        assert_eq!(p, PermissionRespondParams { session_id: "s1".into(), id: "0".into(), decision: Decision::Approve });
+        assert_eq!(serde_json::to_value(&p).unwrap(), json!({ "session_id": "s1", "id": "0", "decision": "approve" }));
+    }
+
+    /// `question.respond`: formato no fio com índices e uma entrada por pergunta.
+    #[test]
+    fn question_respond_formato_no_fio() {
+        let p = QuestionRespondParams {
             session_id: "s1".into(),
-            id: "0".into(),
-            decision: Decision::Approve,
-            answers: Some(json!({ "Qual cor?": "Azul", "Quais?": "X, Y" })),
+            id: "q1".into(),
+            outcome: QuestionRespondOutcome::Answered,
+            answers: vec![QuestionAnswer { selected: vec![0, 2], other: None }, QuestionAnswer { selected: vec![], other: Some("texto".into()) }],
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(
             v,
-            json!({ "session_id": "s1", "id": "0", "decision": "approve", "answers": { "Qual cor?": "Azul", "Quais?": "X, Y" } })
+            json!({ "session_id": "s1", "id": "q1", "outcome": "answered", "answers": [{ "selected": [0, 2], "other": null }, { "selected": [], "other": "texto" }] })
         );
-        let volta: PermissionRespondParams = serde_json::from_value(v).unwrap();
-        assert_eq!(volta, p);
+        assert_eq!(serde_json::from_value::<QuestionRespondParams>(v).unwrap(), p);
+    }
+
+    /// `answers` ausente vira lista vazia; campo desconhecido é ignorado.
+    #[test]
+    fn question_respond_tolerante_na_leitura() {
+        let p: QuestionRespondParams = serde_json::from_value(json!({ "session_id": "s1", "id": "q1", "outcome": "dismissed", "campo_futuro": [1] })).unwrap();
+        assert_eq!(p.outcome, QuestionRespondOutcome::Dismissed);
+        assert!(p.answers.is_empty());
+    }
+
+    /// `cancelled` é desfecho do evento `question_resolved`, nunca resposta do cliente.
+    #[test]
+    fn question_respond_nao_aceita_cancelled() {
+        assert!(serde_json::from_value::<QuestionRespondParams>(json!({ "session_id": "s1", "id": "q1", "outcome": "cancelled" })).is_err());
+    }
+
+    /// `pending_question` ausente em `session.list` lê como `None`.
+    #[test]
+    fn session_info_sem_pending_question_le_como_none() {
+        let info = json!({
+            "session_id": "s1", "workspace_id": "w1", "cli": "claude", "cwd": "/p", "session_ref": "r",
+            "state": "inactive", "status": null, "position": 0, "title": null, "model": null, "effort": null,
+            "permission_mode": "allow_all", "previous_session_id": null, "last_seq": 0, "turn_active": false,
+            "pending_permission": null
+        });
+        assert_eq!(serde_json::from_value::<SessionInfo>(info).unwrap().pending_question, None);
     }
 
     #[test]
