@@ -48,23 +48,41 @@ pub fn grupo_da_origem(origem: &CommandSource) -> Grupo {
     }
 }
 
+/// Faixa de relevância do comando para o filtro (menor = mais acima). `None` = não casa.
+/// Nome igual, nome com prefixo, nome que contém, e só a descrição contém.
+fn faixa(c: &CommandInfo, termo: &str) -> Option<u8> {
+    if termo.is_empty() {
+        return Some(0);
+    }
+    let nome = c.name.to_lowercase();
+    if nome == termo {
+        Some(0)
+    } else if nome.starts_with(termo) {
+        Some(1)
+    } else if nome.contains(termo) {
+        Some(2)
+    } else if c.description.to_lowercase().contains(termo) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
 /// Seções com os comandos que casam com o filtro (nome ou descrição, sem diferenciar maiúsculas).
+/// Dentro de cada grupo, a ordem segue a faixa de relevância e, nela, a ordem original.
 pub fn secoes(commands: &[CommandInfo], filtro: &str) -> Vec<Secao> {
     let termo = filtro.to_lowercase();
-    let casa = |c: &CommandInfo| {
-        termo.is_empty()
-            || c.name.to_lowercase().contains(&termo)
-            || c.description.to_lowercase().contains(&termo)
-    };
     [Grupo::Cli, Grupo::Global, Grupo::Projeto]
         .into_iter()
         .filter_map(|grupo| {
-            let itens: Vec<usize> = commands
+            let mut itens: Vec<(u8, usize)> = commands
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| grupo_da_origem(&c.source) == grupo && casa(c))
-                .map(|(i, _)| i)
+                .filter(|(_, c)| grupo_da_origem(&c.source) == grupo)
+                .filter_map(|(i, c)| faixa(c, &termo).map(|f| (f, i)))
                 .collect();
+            itens.sort_by_key(|&(f, i)| (f, i));
+            let itens: Vec<usize> = itens.into_iter().map(|(_, i)| i).collect();
             (!itens.is_empty()).then_some(Secao { grupo, itens })
         })
         .collect()
@@ -312,5 +330,27 @@ mod tests {
         assert!(e.fechado);
         e.ao_mudar_texto();
         assert!(!e.fechado);
+    }
+
+    #[test]
+    fn filtro_ordena_nome_exato_prefixo_contem_e_so_descricao() {
+        let l = vec![
+            cmd("doctor", "Mostra o context da instalacao", CommandSource::Cli),
+            cmd("my-context", "Outro", CommandSource::Cli),
+            cmd("context-x", "Prefixo", CommandSource::Cli),
+            cmd("Context", "Exato", CommandSource::Cli),
+            cmd("clear", "Limpa o context", CommandSource::Cli),
+        ];
+        let s = secoes(&l, "context");
+        let nomes: Vec<&str> = s[0].itens.iter().map(|&i| l[i].name.as_str()).collect();
+        assert_eq!(nomes, ["Context", "context-x", "my-context", "doctor", "clear"]);
+    }
+
+    #[test]
+    fn sem_filtro_mantem_a_ordem_original() {
+        let l = lista();
+        let s = secoes(&l, "");
+        let cli: Vec<&str> = s[0].itens.iter().map(|&i| l[i].name.as_str()).collect();
+        assert_eq!(cli, ["clear", "model", "Compact"]);
     }
 }
