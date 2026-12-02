@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod file_editor;
 mod files;
 mod git_panel;
 mod icons;
@@ -18,6 +19,7 @@ mod text_input;
 mod tokens;
 
 use bridge::{spawn_bridge, BridgeCmd, BridgeMsg, CLIS};
+use file_editor::FileEditorState;
 use files::FilesState;
 use git_panel::GitState;
 use gpui::{
@@ -44,7 +46,7 @@ use text_input::{SubmitEvent, TextInput};
 use tokens::{Palette, ThemeMode};
 use tokio::sync::mpsc::UnboundedSender;
 
-actions!(luna_app, [OpenSearch, CloseModal, ToggleSidebar]);
+actions!(luna_app, [OpenSearch, CloseModal, ToggleSidebar, SaveFile]);
 
 #[derive(Clone, PartialEq, Eq)]
 enum Modal {
@@ -80,6 +82,7 @@ struct LunaApp {
     rename_input: Entity<TextInput>,
     git_commit_input: Entity<TextInput>,
     term_input: Entity<TextInput>,
+    editor_line_input: Entity<TextInput>,
     rename_target: Option<String>,
     modal: Modal,
     settings_section: SettingsSection,
@@ -88,6 +91,7 @@ struct LunaApp {
     files_state: FilesState,
     git_state: GitState,
     term_state: TerminalState,
+    file_editor: FileEditorState,
     new_cli: &'static str,
     new_session_error: Option<CliErrorInfo>,
     creating_session: bool,
@@ -131,6 +135,11 @@ impl LunaApp {
             t.set_text_color(text_col, cx);
             t
         });
+        let editor_line_input = cx.new(|cx| {
+            let mut t = TextInput::new(cx, "");
+            t.set_text_color(text_col, cx);
+            t
+        });
 
         cx.subscribe(&composer, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
             this.send_prompt(ev.0.clone(), cx);
@@ -144,6 +153,11 @@ impl LunaApp {
 
         cx.subscribe(&term_input, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
             this.send_terminal_line(ev.0.clone(), cx);
+        })
+        .detach();
+
+        cx.subscribe(&editor_line_input, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
+            this.submit_editor_line(ev.0.clone(), None, cx);
         })
         .detach();
 
@@ -167,6 +181,7 @@ impl LunaApp {
             rename_input,
             git_commit_input,
             term_input,
+            editor_line_input,
             rename_target: None,
             modal: Modal::None,
             settings_section: SettingsSection::Themes,
@@ -175,6 +190,7 @@ impl LunaApp {
             files_state: FilesState::default(),
             git_state: GitState::default(),
             term_state: TerminalState::default(),
+            file_editor: FileEditorState::default(),
             new_cli: "claude",
             new_session_error: None,
             creating_session: false,
@@ -202,6 +218,7 @@ impl LunaApp {
         self.rename_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.git_commit_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.term_input.update(cx, |t, cx| t.set_text_color(col, cx));
+        self.editor_line_input.update(cx, |t, cx| t.set_text_color(col, cx));
     }
 
     fn models_state(&self, cli: &str) -> &ModelsState {
@@ -543,6 +560,12 @@ impl LunaApp {
         self.prefs.save();
         cx.notify();
     }
+
+    fn on_save_file(&mut self, _: &SaveFile, _: &mut Window, cx: &mut Context<Self>) {
+        if self.file_editor.is_open() {
+            self.save_open_file(cx);
+        }
+    }
 }
 
 impl Focusable for LunaApp {
@@ -811,6 +834,7 @@ impl Render for LunaApp {
         let p = self.palette();
         let sidebar = self.render_sidebar(p, cx);
         let main = self.render_main(p, cx);
+        let split_editor = self.render_split_editor(p, cx);
         let right_panel = self.render_right_panel(p, cx);
         let right_rail = self.render_right_rail(p, cx);
         let modal = self.render_modal(p, cx);
@@ -827,6 +851,7 @@ impl Render for LunaApp {
             .on_action(cx.listener(Self::open_search))
             .on_action(cx.listener(Self::close_overlays))
             .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::on_save_file))
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.popover != Popover::None {
                     this.popover = Popover::None;
@@ -836,6 +861,9 @@ impl Render for LunaApp {
             .child(sidebar)
             .child(main);
 
+        if let Some(ed) = split_editor {
+            root = root.child(ed);
+        }
         if let Some(rp) = right_panel {
             root = root.child(rp);
         }
@@ -2786,6 +2814,7 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("ctrl-k", OpenSearch, Some("LunaApp")),
             KeyBinding::new("ctrl-b", ToggleSidebar, Some("LunaApp")),
+            KeyBinding::new("ctrl-s", SaveFile, None),
             KeyBinding::new("escape", CloseModal, Some("LunaApp")),
         ]);
 
