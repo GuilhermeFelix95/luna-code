@@ -1,7 +1,7 @@
 //! Preferencias visuais do usuario (tema, idioma e rail da sidebar).
 //! Titulo, modelo, effort, modo de permissao, ordem e workspace ativo ficam no daemon.
 
-use crate::tokens::ThemeMode;
+use crate::tokens::{ThemeMode, RIGHT_PANEL_DEFAULT_WIDTH, RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
@@ -13,19 +13,38 @@ pub enum Lang {
     En,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+fn default_right_width() -> f32 {
+    RIGHT_PANEL_DEFAULT_WIDTH
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct UserPrefs {
     pub theme: ThemeMode,
     pub lang: Lang,
     pub sidebar_rail: bool,
+    #[serde(default = "default_right_width")]
+    pub right_width: f32,
+}
+
+impl Default for UserPrefs {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            lang: Lang::PtBr,
+            sidebar_rail: false,
+            right_width: RIGHT_PANEL_DEFAULT_WIDTH,
+        }
+    }
 }
 
 impl UserPrefs {
     pub fn load() -> Self {
         let Some(p) = prefs_path() else { return Self::default() };
         let Ok(raw) = fs::read_to_string(p) else { return Self::default() };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut prefs: Self = serde_json::from_str(&raw).unwrap_or_default();
+        prefs.right_width = prefs.right_width.clamp(RIGHT_PANEL_MIN_WIDTH, RIGHT_PANEL_MAX_WIDTH);
+        prefs
     }
 
     pub fn save(&self) {

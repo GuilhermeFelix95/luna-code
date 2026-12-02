@@ -92,6 +92,7 @@ struct LunaApp {
     popover: Popover,
     right_tab: Option<RightTab>,
     right_last_tab: Option<RightTab>,
+    right_drag: Option<(f32, f32)>,
     left_anim: SlideAnim,
     right_anim: SlideAnim,
     files_state: FilesState,
@@ -177,7 +178,7 @@ impl LunaApp {
         })
         .detach();
 
-        let left_init = if prefs.sidebar_rail { 44.0 } else { 244.0 };
+        let left_init = if prefs.sidebar_rail { 44.0 } else { 204.0 };
         Self {
             state,
             prefs,
@@ -196,6 +197,7 @@ impl LunaApp {
             popover: Popover::None,
             right_tab: None,
             right_last_tab: None,
+            right_drag: None,
             left_anim: SlideAnim::new(left_init),
             right_anim: SlideAnim::new(0.0),
             files_state: FilesState::default(),
@@ -855,9 +857,9 @@ fn render_compact_row(
 impl Render for LunaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
-        let left_target = if self.prefs.sidebar_rail { 44.0 } else { 244.0 };
+        let left_target = if self.prefs.sidebar_rail { 44.0 } else { 204.0 };
         self.left_anim.set_target(left_target);
-        let right_target = if self.right_tab.is_some() { 320.0 } else { 0.0 };
+        let right_target = if self.right_tab.is_some() { self.prefs.right_width } else { 0.0 };
         self.right_anim.set_target(right_target);
 
         let (left_w, left_busy) = self.left_anim.step();
@@ -891,6 +893,24 @@ impl Render for LunaApp {
             .on_action(cx.listener(Self::close_overlays))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::on_save_file))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if let Some((start_x, start_w)) = this.right_drag {
+                    let cur_x: f32 = ev.position.x.into();
+                    let next_w = (start_w + (start_x - cur_x))
+                        .clamp(tokens::RIGHT_PANEL_MIN_WIDTH, tokens::RIGHT_PANEL_MAX_WIDTH);
+                    this.prefs.right_width = next_w;
+                    this.right_anim.snap_to(next_w);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    if this.right_drag.take().is_some() {
+                        this.prefs.save();
+                    }
+                }),
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.popover != Popover::None {
                     this.popover = Popover::None;
@@ -987,6 +1007,23 @@ impl LunaApp {
                         .gap_2()
                         .py_3()
                         .flex_1()
+                        .child(
+                            div()
+                                .id("rail-luna")
+                                .size(px(28.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.bg_surface))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prefs.sidebar_rail = false;
+                                    this.prefs.save();
+                                    cx.notify();
+                                }))
+                                .child(icon("icons/luna.svg", px(17.), p.text_primary)),
+                        )
                         .child(
                             div()
                                 .id("rail-expand")

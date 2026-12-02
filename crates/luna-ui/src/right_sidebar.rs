@@ -7,7 +7,7 @@ use crate::{
     tokens::Palette,
     LunaApp,
 };
-use gpui::{div, prelude::*, px, rgba, AsyncApp, Context, SharedString, WeakEntity};
+use gpui::{div, prelude::*, px, rgba, AsyncApp, Context, MouseButton, MouseDownEvent, SharedString, WeakEntity};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
@@ -214,6 +214,22 @@ impl LunaApp {
             RightTab::Terminal => self.render_terminal_body(p, cx),
         };
 
+        let resize_handle = div()
+            .id("right-resize-handle")
+            .flex_none()
+            .w(px(5.))
+            .h_full()
+            .cursor_col_resize()
+            .hover(move |s| s.bg(p.border_hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    let x: f32 = ev.position.x.into();
+                    this.right_drag = Some((x, this.prefs.right_width));
+                    cx.stop_propagation();
+                }),
+            );
+
         Some(
             div()
                 .flex_none()
@@ -223,9 +239,12 @@ impl LunaApp {
                 .bg(p.bg_surface)
                 .border_l_1()
                 .border_color(p.border_subtle)
+                .flex()
+                .child(resize_handle)
                 .child(
                     div()
-                        .w(px(320.))
+                        .flex_1()
+                        .min_w(px(235.))
                         .h_full()
                         .flex()
                         .flex_col()

@@ -105,6 +105,9 @@ pub const TEXT_PRIMARY: u32 = 0xEEF3F8;
 pub const TEXT_SUBTLE: u32 = 0x505866;
 pub const SELECTION_BG: u32 = 0xEEF3F828;
 
-pub const SIDEBAR_WIDTH: Pixels = px(244.);
+pub const SIDEBAR_WIDTH: Pixels = px(204.);
 pub const SIDEBAR_RAIL_WIDTH: Pixels = px(44.);
+pub const RIGHT_PANEL_DEFAULT_WIDTH: f32 = 320.0;
+pub const RIGHT_PANEL_MIN_WIDTH: f32 = 240.0;
+pub const RIGHT_PANEL_MAX_WIDTH: f32 = 560.0;
 pub const CHAT_MAX_WIDTH: Pixels = px(680.);
