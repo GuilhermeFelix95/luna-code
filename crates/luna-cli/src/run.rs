@@ -1,8 +1,8 @@
 //! `luna run`: uma sessao de ponta a ponta, sem interface. Imprime os eventos como JSON, um por linha.
 
 use crate::connect;
-use luna_ipc::client::ServerMessage;
-use luna_protocol::{Decision, Event};
+use luna_ipc::client::{Client, ServerMessage};
+use luna_protocol::{api::QuestionRespondOutcome, Decision, Event};
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -74,17 +74,46 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
     })
 }
 
-/// Decisao do CLI headless para um pedido de permissao. `AskUserQuestion` e sempre negado: o `luna run`
-/// nao responde perguntas, e negar deixa o turno seguir. `None` = a politica `ask` pergunta no terminal.
-fn decisao_sem_ui(policy: Policy, tool: &str) -> Option<Decision> {
-    if tool == "AskUserQuestion" {
-        return Some(Decision::Deny);
+/// O que o `luna run` responde, sem UI, a um evento que pede resposta.
+#[derive(Debug, PartialEq)]
+enum Resposta {
+    /// Permissao decidida pela politica (`--permission approve|deny`).
+    Permissao { id: String, decision: Decision },
+    /// Pergunta (`question_requested`) recusada: sempre, em qualquer politica. O turno segue.
+    PerguntaRecusada { id: String },
+    /// Permissao da politica `ask`: pergunta no terminal.
+    PermissaoAoUsuario { id: String, tool: String, detail: String },
+}
+
+/// Funcao pura: evento -> resposta do `luna run`. `None` = o evento nao pede resposta.
+fn resposta_para(policy: Policy, evento: &Event) -> Option<Resposta> {
+    match evento {
+        Event::QuestionRequested { id, .. } => Some(Resposta::PerguntaRecusada { id: id.clone() }),
+        Event::PermissionRequested { id, tool, detail, .. } => Some(match policy {
+            Policy::Approve => Resposta::Permissao { id: id.clone(), decision: Decision::Approve },
+            Policy::Deny => Resposta::Permissao { id: id.clone(), decision: Decision::Deny },
+            Policy::Ask => Resposta::PermissaoAoUsuario { id: id.clone(), tool: tool.clone(), detail: detail.clone() },
+        }),
+        _ => None,
     }
-    match policy {
-        Policy::Approve => Some(Decision::Approve),
-        Policy::Deny => Some(Decision::Deny),
-        Policy::Ask => None,
-    }
+}
+
+/// Falha de resposta vira aviso em stderr. `None` = resposta aceita. Não aborta o turno.
+fn aviso_de_resposta(r: Result<(), String>) -> Option<String> {
+    r.err().map(|e| format!("aviso: resposta nao aceita pelo daemon ({e}); o turno segue"))
+}
+
+/// Envia a resposta ao daemon. Só a politica `ask` espera o usuario no terminal.
+async fn responder(client: &Client, session_id: &str, resposta: Resposta) -> Result<(), String> {
+    let r = match resposta {
+        Resposta::Permissao { id, decision } => client.permission_respond(session_id, &id, decision).await,
+        Resposta::PerguntaRecusada { id } => client.question_respond(session_id, &id, QuestionRespondOutcome::Dismissed, vec![]).await,
+        Resposta::PermissaoAoUsuario { id, tool, detail } => {
+            let decision = ask(&tool, &detail).await;
+            client.permission_respond(session_id, &id, decision).await
+        }
+    };
+    r.map_err(|e| e.to_string())
 }
 
 /// Pergunta ao usuario no terminal (`--permission ask`).
@@ -137,19 +166,14 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode, String> {
                         if opts.raw || !matches!(e.event, Event::Raw { .. }) {
                             println!("{}", serde_json::to_string(&e.event).map_err(|e| e.to_string())?);
                         }
-                        match &e.event {
-                            Event::PermissionRequested { id, tool, detail, .. } => {
-                                let decision = match decisao_sem_ui(opts.policy, tool) {
-                                    Some(d) => d,
-                                    None => ask(tool, detail).await,
-                                };
-                                client.permission_respond(&session.session_id, id, decision).await.map_err(|e| e.to_string())?;
-                            }
-                            Event::TurnFinished { ok, error } => {
-                                outcome = if *ok { Ok(true) } else { Err(format!("o turno falhou: {}", error.clone().unwrap_or_default())) };
-                                break;
-                            }
-                            _ => {}
+                        if let Some(resposta) = resposta_para(opts.policy, &e.event)
+                            && let Some(aviso) = aviso_de_resposta(responder(&client, &session.session_id, resposta).await)
+                        {
+                            eprintln!("{aviso}");
+                        }
+                        if let Event::TurnFinished { ok, error } = &e.event {
+                            outcome = if *ok { Ok(true) } else { Err(format!("o turno falhou: {}", error.clone().unwrap_or_default())) };
+                            break;
                         }
                     }
                     ServerMessage::SessionClosed(_) => {
@@ -192,19 +216,48 @@ fn stderr_of(e: &luna_ipc::client::CallError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use luna_protocol::QuestionOutcome;
 
-    /// `AskUserQuestion` e sempre negado no `luna run`, qualquer que seja a politica (ver ipc-methods.md).
+    fn pergunta() -> Event {
+        Event::QuestionRequested { id: "q1".into(), questions: vec![] }
+    }
+
+    fn permissao(tool: &str) -> Event {
+        Event::PermissionRequested { id: "0".into(), tool: tool.into(), detail: "ls".into(), options: vec![] }
+    }
+
+    /// `question_requested` e sempre recusado no `luna run`, em qualquer politica (ipc-methods.md, `question.respond`).
     #[test]
-    fn ask_user_question_e_sempre_negado() {
+    fn pergunta_e_sempre_recusada() {
         for policy in [Policy::Approve, Policy::Deny, Policy::Ask] {
-            assert_eq!(decisao_sem_ui(policy, "AskUserQuestion"), Some(Decision::Deny));
+            assert_eq!(resposta_para(policy, &pergunta()), Some(Resposta::PerguntaRecusada { id: "q1".into() }));
         }
     }
 
     #[test]
-    fn outras_ferramentas_seguem_a_politica() {
-        assert_eq!(decisao_sem_ui(Policy::Approve, "Bash"), Some(Decision::Approve));
-        assert_eq!(decisao_sem_ui(Policy::Deny, "Bash"), Some(Decision::Deny));
-        assert_eq!(decisao_sem_ui(Policy::Ask, "Bash"), None, "a politica ask pergunta no terminal");
+    fn permissao_segue_a_politica() {
+        assert_eq!(resposta_para(Policy::Approve, &permissao("Bash")), Some(Resposta::Permissao { id: "0".into(), decision: Decision::Approve }));
+        assert_eq!(resposta_para(Policy::Deny, &permissao("Bash")), Some(Resposta::Permissao { id: "0".into(), decision: Decision::Deny }));
+        assert_eq!(
+            resposta_para(Policy::Ask, &permissao("Bash")),
+            Some(Resposta::PermissaoAoUsuario { id: "0".into(), tool: "Bash".into(), detail: "ls".into() }),
+            "a politica ask pergunta no terminal"
+        );
+    }
+
+    /// Falha ao responder (ex.: `-32004` numa corrida) vira aviso e o `luna run` segue o turno.
+    #[test]
+    fn falha_ao_responder_vira_aviso_e_nao_aborta() {
+        assert_eq!(aviso_de_resposta(Ok(())), None);
+        let aviso = aviso_de_resposta(Err("erro -32004: pergunta ja respondida".into())).expect("deve avisar");
+        assert!(aviso.contains("-32004"), "{aviso}");
+        assert!(aviso.contains("o turno segue"), "{aviso}");
+    }
+
+    /// Eventos que nao pedem resposta nao geram nada.
+    #[test]
+    fn evento_sem_pedido_nao_gera_resposta() {
+        assert_eq!(resposta_para(Policy::Approve, &Event::TurnFinished { ok: true, error: None }), None);
+        assert_eq!(resposta_para(Policy::Deny, &Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Answered }), None);
     }
 }

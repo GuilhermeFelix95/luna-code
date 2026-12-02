@@ -16,6 +16,7 @@ pub mod claude;
 pub mod codex;
 pub mod fixture;
 mod process;
+mod question;
 mod record;
 mod rpc;
 mod scripted;

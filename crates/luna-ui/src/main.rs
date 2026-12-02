@@ -36,12 +36,12 @@ use gpui::{
 };
 use icons::{cli_badge, cli_brand_color, cli_display_name, icon, LunaAssets};
 use luna_protocol::{
-    api::{ModelInfo, SessionState},
+    api::{ModelInfo, QuestionRespondOutcome, SessionState},
     Decision,
 };
 use models::{CliErrorInfo, ModelsState};
 use prefs::{Lang, UserPrefs};
-use question_card::{detect_text_question, parse_ask_user_questions, QuestionItem, QuestionState};
+use question_card::{detect_text_question, zera_seletor_de_pergunta, QuestionItem, QuestionState};
 use quotas::CliQuota;
 use right_sidebar::RightTab;
 use state::{AppState, ChatItem, ItemKind, SessionView};
@@ -576,6 +576,11 @@ impl LunaApp {
                 cx.notify();
             }
             BridgeMsg::DaemonEvent { session_id, seq, event } => {
+                // Pergunta nova ou resolvida da sessão selecionada: o seletor começa do zero.
+                let selecionada = self.state.borrow().selected_session_id().map(str::to_string);
+                if zera_seletor_de_pergunta(&event, &session_id, selecionada.as_deref()) {
+                    self.reset_question_ui(cx);
+                }
                 let mut st = self.state.borrow_mut();
                 let turn_done = matches!(event, luna_protocol::Event::TurnFinished { .. });
                 let is_selected = st.selected_session_id() == Some(session_id.as_str());
@@ -2552,79 +2557,72 @@ impl LunaApp {
         }
 
         if let Some(s) = selected
+            && let Some(pq) = &s.info.pending_question
+            && !pq.questions.is_empty()
+        {
+            dock_inner = dock_inner.child(self.render_question_card(
+                &s.info.session_id,
+                Some(pq.id.clone()),
+                format!("q:{}", pq.id),
+                pq.questions.clone(),
+                p,
+                cx,
+            ));
+        } else if let Some(s) = selected
             && let Some(pm) = &s.info.pending_permission
         {
-            if pm.tool == "AskUserQuestion"
-                && let Some(questions) = parse_ask_user_questions(&pm.detail)
-            {
-                let q_key = format!("perm:{}", pm.id);
-                dock_inner = dock_inner.child(self.render_question_card(
-                    &s.info.session_id,
-                    Some(pm.id.clone()),
-                    q_key,
-                    questions,
-                    p,
-                    cx,
-                ));
-            } else {
-                let sid_a = s.info.session_id.clone();
-                let sid_d = s.info.session_id.clone();
-                let pid_a = pm.id.clone();
-                let pid_d = pm.id.clone();
-                dock_inner = dock_inner.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .px_3()
-                        .py_2p5()
-                        .rounded(px(8.))
-                        .bg(p.bg_surface)
-                        .border_1()
-                        .border_color(p.perm_border)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().text_xs().text_color(p.allow_all_text).child(pm.tool.clone()))
-                                .child(div().min_w_0().truncate().text_xs().text_color(p.text_muted).child(pm.detail.clone())),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .flex_none()
-                                .child(btn_ghost("perm-deny", self.tr("Negar", "Deny"), true, p).on_click(cx.listener(
-                                    move |this, _, _, _| {
-                                        let _ = this.cmd.send(BridgeCmd::RespondPermission {
-                                            session_id: sid_d.clone(),
-                                            id: pid_d.clone(),
-                                            decision: Decision::Deny,
-                                            answers: None,
-                                        });
-                                    },
-                                )))
-                                // AskUserQuestion sem perguntas legiveis nao pode ser aprovado sem respostas: so Negar.
-                                .when(pm.tool != "AskUserQuestion", |d| {
-                                    d.child(btn_primary("perm-allow", self.tr("Permitir", "Allow"), p).on_click(cx.listener(
-                                        move |this, _, _, _| {
-                                            let _ = this.cmd.send(BridgeCmd::RespondPermission {
-                                                session_id: sid_a.clone(),
-                                                id: pid_a.clone(),
-                                                decision: Decision::Approve,
-                                                answers: None,
-                                            });
-                                        },
-                                    )))
-                                }),
-                        ),
-                );
-            }
+            let sid_a = s.info.session_id.clone();
+            let sid_d = s.info.session_id.clone();
+            let pid_a = pm.id.clone();
+            let pid_d = pm.id.clone();
+            dock_inner = dock_inner.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2p5()
+                    .rounded(px(8.))
+                    .bg(p.bg_surface)
+                    .border_1()
+                    .border_color(p.perm_border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_xs().text_color(p.allow_all_text).child(pm.tool.clone()))
+                            .child(div().min_w_0().truncate().text_xs().text_color(p.text_muted).child(pm.detail.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_none()
+                            .child(btn_ghost("perm-deny", self.tr("Negar", "Deny"), true, p).on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    let _ = this.cmd.send(BridgeCmd::RespondPermission {
+                                        session_id: sid_d.clone(),
+                                        id: pid_d.clone(),
+                                        decision: Decision::Deny,
+                                    });
+                                },
+                            )))
+                            .child(btn_primary("perm-allow", self.tr("Permitir", "Allow"), p).on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    let _ = this.cmd.send(BridgeCmd::RespondPermission {
+                                        session_id: sid_a.clone(),
+                                        id: pid_a.clone(),
+                                        decision: Decision::Approve,
+                                    });
+                                },
+                            ))),
+                    ),
+            );
         } else if let Some(s) = selected
             && !s.info.turn_active
             && !s.is_inactive()
@@ -3075,10 +3073,17 @@ impl LunaApp {
             .child(dock_inner)
     }
 
+    /// Zera o seletor (passo, respostas e texto de "Outro..."). Usado ao chegar pergunta nova ou resolvida.
+    fn reset_question_ui(&mut self, cx: &mut Context<Self>) {
+        self.question_state.borrow_mut().clear();
+        self.question_other_input.update(cx, |t, cx| t.set_text("", cx));
+    }
+
+    /// `question_id` = `Some` para a pergunta do `AskUserQuestion` (`question.respond`); `None` para a detectada no texto.
     fn render_question_card(
         &self,
         session_id: &str,
-        perm_id: Option<String>,
+        question_id: Option<String>,
         q_key: String,
         questions: Vec<QuestionItem>,
         p: Palette,
@@ -3095,11 +3100,7 @@ impl LunaApp {
             let q = &questions[step];
             let cur_other = self.question_other_input.read(cx).text();
             let can_submit = qs.answer_for_step(q, step, &cur_other).is_some();
-            let opts_sel: Vec<bool> = q
-                .options
-                .iter()
-                .map(|o| qs.is_option_selected(step, &o.label, q.multi_select))
-                .collect();
+            let opts_sel: Vec<bool> = (0..q.options.len()).map(|oi| qs.is_option_selected(step, oi, q.multi_select)).collect();
             (step, qs.is_other_active(step), can_submit, q.clone(), opts_sel)
         };
 
@@ -3110,7 +3111,7 @@ impl LunaApp {
         };
 
         let sid_skip = session_id.to_string();
-        let pid_skip = perm_id.clone();
+        let qid_skip = question_id.clone();
         let key_skip = q_key.clone();
 
         let header = div()
@@ -3154,12 +3155,12 @@ impl LunaApp {
                     .cursor_pointer()
                     .hover(move |st| st.bg(p.bg_surface_elevated).text_color(p.text_primary))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(pid) = &pid_skip {
-                            let _ = this.cmd.send(BridgeCmd::RespondPermission {
+                        if let Some(qid) = &qid_skip {
+                            let _ = this.cmd.send(BridgeCmd::RespondQuestion {
                                 session_id: sid_skip.clone(),
-                                id: pid.clone(),
-                                decision: Decision::Deny,
-                                answers: None,
+                                id: qid.clone(),
+                                outcome: QuestionRespondOutcome::Dismissed,
+                                answers: Vec::new(),
                             });
                         } else {
                             this.question_state.borrow_mut().dismissed_key = Some(key_skip.clone());
@@ -3192,7 +3193,6 @@ impl LunaApp {
         let mut opts_col = div().flex().flex_col().gap_1p5();
         for (oi, opt) in q_cur.options.iter().enumerate() {
             let sel = opts_selected[oi];
-            let label = opt.label.clone();
             let multi = q_cur.multi_select;
             let marker = if multi {
                 if sel { "☑" } else { "☐" }
@@ -3216,7 +3216,7 @@ impl LunaApp {
                     .cursor_pointer()
                     .hover(move |st| st.border_color(p.border_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.question_state.borrow_mut().toggle_option(step, &label, multi);
+                        this.question_state.borrow_mut().toggle_option(step, oi, multi);
                         cx.notify();
                     }))
                     .child(
@@ -3309,7 +3309,7 @@ impl LunaApp {
         card = card.child(opts_col);
 
         let sid_sub = session_id.to_string();
-        let pid_sub = perm_id;
+        let qid_sub = question_id;
         let key_sub = q_key;
         let qs_all = questions;
         let is_last = step + 1 >= total;
@@ -3357,16 +3357,13 @@ impl LunaApp {
                         return;
                     }
 
-                    if let Some(pid) = &pid_sub {
-                        let answers = this
-                            .question_state
-                            .borrow()
-                            .build_claude_answers(&qs_all, &cur_other);
-                        let _ = this.cmd.send(BridgeCmd::RespondPermission {
+                    if let Some(qid) = &qid_sub {
+                        let answers = this.question_state.borrow().build_answers(&qs_all, &cur_other);
+                        let _ = this.cmd.send(BridgeCmd::RespondQuestion {
                             session_id: sid_sub.clone(),
-                            id: pid.clone(),
-                            decision: Decision::Approve,
-                            answers: Some(answers),
+                            id: qid.clone(),
+                            outcome: QuestionRespondOutcome::Answered,
+                            answers,
                         });
                     } else {
                         let answer = this

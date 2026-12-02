@@ -4,8 +4,11 @@
 //! O roteiro tem uma lista de turnos; cada `prompt` consome o proximo. Um turno e uma lista de
 //! passos: emitir um evento, pausar ou pedir permissao e esperar a decisao do usuario.
 
-use crate::{Adapter, Error, Result};
-use luna_protocol::{Decision, Event, State};
+use crate::{question, Adapter, Error, Result};
+use luna_protocol::{
+    api::{QuestionAnswer, QuestionRespondOutcome},
+    Decision, Event, Question, QuestionOutcome, State,
+};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -22,6 +25,9 @@ pub enum Step {
     /// Emite `permission_requested` e espera `respond_permission`. Aprovar emite `approved`; negar, `denied`;
     /// cancelar emite `denied` e termina o turno com erro.
     AskPermission { id: String, tool: String, detail: String, approved: Vec<Event>, denied: Vec<Event> },
+    /// Emite `question_requested` e espera `respond_question` (validada como no adaptador Claude). Responder emite
+    /// `answered` ou `dismissed`; interromper emite `question_resolved` `cancelled` e termina o turno com erro.
+    AskQuestion { id: String, questions: Vec<Question>, answered: Vec<Event>, dismissed: Vec<Event> },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -37,8 +43,20 @@ pub struct Script {
 
 struct PendingDecision {
     id: String,
-    tool: String,
     tx: oneshot::Sender<Decision>,
+}
+
+struct PendingQuestion {
+    id: String,
+    questions: Vec<Question>,
+    tx: oneshot::Sender<QuestionOutcome>,
+}
+
+/// Pedidos aguardando o usuario. Permissao e pergunta têm slots separados: `permission.respond` nunca alcança uma pergunta.
+#[derive(Default)]
+struct Pending {
+    perm: Mutex<Option<PendingDecision>>,
+    question: Mutex<Option<PendingQuestion>>,
 }
 
 pub struct ScriptedAdapter {
@@ -49,7 +67,7 @@ pub struct ScriptedAdapter {
     started: bool,
     next_turn: usize,
     running: Arc<AtomicBool>,
-    pending: Arc<Mutex<Option<PendingDecision>>>,
+    pending: Arc<Pending>,
 }
 
 impl ScriptedAdapter {
@@ -111,27 +129,38 @@ impl Adapter for ScriptedAdapter {
     }
 
     async fn respond_permission(&mut self, id: &str, decision: Decision) -> Result<()> {
-        self.respond_permission_with_answers(id, decision, None).await
-    }
-
-    /// Mesma regra do adaptador Claude (`claude/translate.rs`): `AskUserQuestion` so e aprovado com `answers`
-    /// nao vazios. Sem elas, recusa e o pedido segue pendente.
-    async fn respond_permission_with_answers(&mut self, id: &str, decision: Decision, answers: Option<serde_json::Value>) -> Result<()> {
-        let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.pending.perm.lock().unwrap_or_else(|e| e.into_inner());
         match slot.take() {
             Some(p) if p.id == id => {
-                let sem_respostas = !answers.as_ref().and_then(|v| v.as_object()).is_some_and(|o| !o.is_empty());
-                let aprova = matches!(decision, Decision::Approve | Decision::ApproveForSession);
-                if p.tool == "AskUserQuestion" && aprova && sem_respostas {
-                    *slot = Some(p);
-                    return Err(Error::Unsupported("AskUserQuestion exige respostas (answers) para ser aprovado".into()));
-                }
                 let _ = p.tx.send(decision);
                 Ok(())
             }
             other => {
                 *slot = other;
                 Err(Error::State(format!("pedido de permissao desconhecido: {id}")))
+            }
+        }
+    }
+
+    /// Mesma validacao do adaptador Claude (`question::validate`): resposta invalida devolve erro e a pergunta segue pendente.
+    async fn respond_question(&mut self, id: &str, outcome: QuestionRespondOutcome, answers: &[QuestionAnswer]) -> Result<()> {
+        let mut slot = self.pending.question.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.take() {
+            Some(p) if p.id == id => {
+                if let Err(e) = question::validate(&p.questions, outcome, answers) {
+                    *slot = Some(p);
+                    return Err(e);
+                }
+                let desfecho = match outcome {
+                    QuestionRespondOutcome::Answered => QuestionOutcome::Answered,
+                    QuestionRespondOutcome::Dismissed => QuestionOutcome::Dismissed,
+                };
+                let _ = p.tx.send(desfecho);
+                Ok(())
+            }
+            other => {
+                *slot = other;
+                Err(Error::State(format!("pergunta desconhecida: {id}")))
             }
         }
     }
@@ -148,21 +177,26 @@ impl Adapter for ScriptedAdapter {
     }
 
     async fn interrupt(&mut self) -> Result<()> {
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let pending = self.pending.perm.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(p) = pending {
             let _ = p.tx.send(Decision::Cancel);
+        }
+        let question = self.pending.question.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(p) = question {
+            let _ = p.tx.send(QuestionOutcome::Cancelled);
         }
         Ok(())
     }
 
     async fn close(&mut self) {
-        // Soltar o pedido pendente faz o turno em andamento parar.
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Soltar os pedidos pendentes faz o turno em andamento parar.
+        self.pending.perm.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.pending.question.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
 /// Executa os passos de um turno. Devolve `Some(erro)` se o turno terminou com falha.
-async fn run_turn(turn: Turn, tx: &mpsc::Sender<Event>, pending: &Mutex<Option<PendingDecision>>) -> Option<String> {
+async fn run_turn(turn: Turn, tx: &mpsc::Sender<Event>, pending: &Pending) -> Option<String> {
     let _ = tx.send(Event::Status { state: State::Working, detail: None }).await;
     for step in turn.steps {
         match step {
@@ -172,7 +206,7 @@ async fn run_turn(turn: Turn, tx: &mpsc::Sender<Event>, pending: &Mutex<Option<P
             Step::Sleep(d) => tokio::time::sleep(d).await,
             Step::AskPermission { id, tool, detail, approved, denied } => {
                 let (dtx, drx) = oneshot::channel();
-                *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingDecision { id: id.clone(), tool: tool.clone(), tx: dtx });
+                *pending.perm.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingDecision { id: id.clone(), tx: dtx });
                 let options = ["approve", "approve_session", "deny", "cancel"].map(String::from).to_vec();
                 let _ = tx.send(Event::PermissionRequested { id: id.clone(), tool, detail, options }).await;
                 let _ = tx.send(Event::Status { state: State::WaitingPermission, detail: None }).await;
@@ -187,6 +221,27 @@ async fn run_turn(turn: Turn, tx: &mpsc::Sender<Event>, pending: &Mutex<Option<P
                     return Some("cancelled".into());
                 }
             }
+            Step::AskQuestion { id, questions, answered, dismissed } => {
+                let (qtx, qrx) = oneshot::channel();
+                *pending.question.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(PendingQuestion { id: id.clone(), questions: questions.clone(), tx: qtx });
+                let _ = tx.send(Event::QuestionRequested { id: id.clone(), questions }).await;
+                let _ = tx.send(Event::Status { state: State::WaitingPermission, detail: None }).await;
+                let Ok(outcome) = qrx.await else { return Some("sessao encerrada".into()) };
+                let _ = tx.send(Event::QuestionResolved { id, outcome }).await;
+                let _ = tx.send(Event::Status { state: State::Working, detail: None }).await;
+                let follow = match outcome {
+                    QuestionOutcome::Answered => answered,
+                    QuestionOutcome::Dismissed => dismissed,
+                    QuestionOutcome::Cancelled => vec![],
+                };
+                for ev in follow {
+                    let _ = tx.send(ev).await;
+                }
+                if outcome == QuestionOutcome::Cancelled {
+                    return Some("cancelled".into());
+                }
+            }
         }
     }
     None
@@ -195,7 +250,10 @@ async fn run_turn(turn: Turn, tx: &mpsc::Sender<Event>, pending: &Mutex<Option<P
 #[cfg(test)]
 mod tests {
     use super::*;
-    use luna_protocol::Role;
+    use luna_protocol::{
+        api::{QuestionAnswer, QuestionRespondOutcome},
+        Question, QuestionOption, QuestionOutcome, Role,
+    };
     use serde_json::json;
 
     fn texto(s: &str) -> Step {
@@ -289,5 +347,65 @@ mod tests {
         // o estado nao fica preso em "turno em andamento"
         assert!(matches!(a.prompt("x").await, Err(Error::State(m)) if m.contains("roteirizado")));
         let _ = json!({});
+    }
+
+    fn pergunta_passo() -> Step {
+        Step::AskQuestion {
+            id: "q1".into(),
+            questions: vec![Question {
+                header: String::new(),
+                question: "Qual?".into(),
+                options: vec![QuestionOption { label: "A".into(), description: String::new() }, QuestionOption { label: "B".into(), description: String::new() }],
+                multi_select: false,
+            }],
+            answered: vec![Event::MessageFinal { id: "r".into(), role: Role::Assistant, text: "respondida".into() }],
+            dismissed: vec![Event::MessageFinal { id: "r".into(), role: Role::Assistant, text: "recusada".into() }],
+        }
+    }
+
+    async fn turno_com_pergunta() -> (ScriptedAdapter, mpsc::Receiver<Event>) {
+        let script = Script { session_ref: "r".into(), turns: vec![Turn { steps: vec![pergunta_passo()] }] };
+        let (mut a, mut rx) = ScriptedAdapter::new("scripted", "/p", script);
+        a.start().await.unwrap();
+        a.prompt("x").await.unwrap();
+        while !matches!(rx.recv().await.unwrap(), Event::QuestionRequested { .. }) {}
+        (a, rx)
+    }
+
+    /// Pergunta roteirizada: resposta inválida não libera o turno; a válida segue o caminho `answered`.
+    #[tokio::test]
+    async fn pergunta_com_resposta_invalida_segue_pendente_e_a_valida_segue_o_turno() {
+        let (mut a, mut rx) = turno_com_pergunta().await;
+        let ruim = a.respond_question("q1", QuestionRespondOutcome::Answered, &[]).await;
+        assert!(matches!(ruim, Err(Error::InvalidAnswer(_))), "{ruim:?}");
+        let boa = vec![QuestionAnswer { selected: vec![0], other: None }];
+        a.respond_question("q1", QuestionRespondOutcome::Answered, &boa).await.unwrap();
+        let ev = colher(&mut rx, true).await;
+        assert!(ev.contains(&Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Answered }), "{ev:?}");
+        assert!(ev.contains(&Event::MessageFinal { id: "r".into(), role: Role::Assistant, text: "respondida".into() }));
+        assert!(!ev.iter().any(|e| matches!(e, Event::PermissionRequested { .. })));
+    }
+
+    /// `permission.respond` com id de pergunta é erro de estado: nunca aprova.
+    #[tokio::test]
+    async fn permission_respond_com_id_de_pergunta_da_erro() {
+        let (mut a, _rx) = turno_com_pergunta().await;
+        assert!(matches!(a.respond_permission("q1", Decision::Approve).await, Err(Error::State(_))));
+    }
+
+    /// Recusa resolve como `dismissed`; interromper o turno com a pergunta pendente resolve como `cancelled`.
+    #[tokio::test]
+    async fn recusa_e_interrupcao_resolvem_a_pergunta() {
+        let (mut a, mut rx) = turno_com_pergunta().await;
+        a.respond_question("q1", QuestionRespondOutcome::Dismissed, &[]).await.unwrap();
+        let ev = colher(&mut rx, true).await;
+        assert!(ev.contains(&Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Dismissed }), "{ev:?}");
+        assert!(ev.contains(&Event::MessageFinal { id: "r".into(), role: Role::Assistant, text: "recusada".into() }));
+
+        let (mut a, mut rx) = turno_com_pergunta().await;
+        a.interrupt().await.unwrap();
+        let ev = colher(&mut rx, true).await;
+        assert!(ev.contains(&Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Cancelled }), "{ev:?}");
+        assert!(ev.contains(&Event::TurnFinished { ok: false, error: Some("cancelled".into()) }));
     }
 }

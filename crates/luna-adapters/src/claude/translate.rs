@@ -4,17 +4,26 @@
 //! (so leitura; nada foi copiado). Permissoes via `control_request` (`can_use_tool`) ->
 //! `control_response`.
 
-use crate::{Error, Result};
-use luna_protocol::{api::ModelInfo, Decision, Event, Role, State};
+use crate::{question, Error, Result};
+use luna_protocol::{
+    api::{ModelInfo, QuestionAnswer, QuestionRespondOutcome},
+    Decision, Event, Question, QuestionOption, QuestionOutcome, Role, State,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
 const CLI: &str = "claude";
 
 struct PendingPerm {
-    tool: String,
     input: Value,
     suggestions: Value,
+}
+
+/// `AskUserQuestion` aguardando resposta. O `input` original fica guardado para montar o `updatedInput`.
+/// Fica em mapa proprio: um id de pergunta nunca e respondido por `permission.respond`.
+struct PendingQuestion {
+    input: Value,
+    questions: Vec<Question>,
 }
 
 /// Resultado de processar uma linha JSON vinda do stdout do Claude.
@@ -25,9 +34,9 @@ pub struct LineOutcome {
     pub reply: Option<Value>,
 }
 
-/// Resposta a enviar ao Claude depois de uma decisao do usuario.
+/// Resposta a enviar ao Claude depois de uma decisao do usuario (permissao ou pergunta).
 #[derive(Debug, PartialEq)]
-pub struct PermissionReply {
+pub struct ControlReply {
     pub payload: Value,
     pub events: Vec<Event>,
 }
@@ -37,6 +46,7 @@ pub struct Translator {
     msg_id: String,
     active_text_id: Option<String>,
     perms: HashMap<String, PendingPerm>,
+    questions: HashMap<String, PendingQuestion>,
 }
 
 impl Translator {
@@ -109,6 +119,8 @@ impl Translator {
                 let id = v["request_id"].as_str().unwrap_or_default().to_string();
                 let events = if self.perms.remove(&id).is_some() {
                     vec![Event::PermissionResolved { id, decision: "cancelled".into() }]
+                } else if self.questions.remove(&id).is_some() {
+                    vec![Event::QuestionResolved { id, outcome: QuestionOutcome::Cancelled }]
                 } else {
                     vec![]
                 };
@@ -121,12 +133,14 @@ impl Translator {
     fn on_control_request(&mut self, v: &Value) -> LineOutcome {
         let id = v["request_id"].as_str().unwrap_or_default().to_string();
         let req = &v["request"];
+        if req["subtype"] == "can_use_tool" && req["tool_name"] == "AskUserQuestion" {
+            return self.on_ask_user_question(id, req, v);
+        }
         match map_permission_request(req) {
             Some((tool, detail)) => {
                 self.perms.insert(
                     id.clone(),
                     PendingPerm {
-                        tool: tool.clone(),
                         input: req["input"].clone(),
                         suggestions: req.get("permission_suggestions").cloned().unwrap_or(json!([])),
                     },
@@ -154,56 +168,74 @@ impl Translator {
         }
     }
 
-    /// Decisao do usuario sobre um pedido de permissao pendente.
-    pub fn respond_permission(&mut self, id: &str, decision: Decision) -> Result<PermissionReply> {
-        self.respond_permission_with_answers(id, decision, None)
+    /// `AskUserQuestion` nunca e permissao: vira `question_requested`. Entrada ilegivel e negada sozinha, com raw.
+    fn on_ask_user_question(&mut self, id: String, req: &Value, v: &Value) -> LineOutcome {
+        let input = req["input"].clone();
+        match parse_questions(&input) {
+            Some(questions) => {
+                self.questions.insert(id.clone(), PendingQuestion { input, questions: questions.clone() });
+                LineOutcome {
+                    events: vec![
+                        Event::QuestionRequested { id, questions },
+                        Event::Status { state: State::WaitingPermission, detail: None },
+                    ],
+                    reply: None,
+                }
+            }
+            None => LineOutcome {
+                events: vec![raw(v)],
+                reply: Some(control_response(&id, json!({ "behavior": "deny", "message": "Perguntas ilegiveis no Luna" }))),
+            },
+        }
     }
 
-    /// Decisao do usuario sobre um pedido de permissao ou `AskUserQuestion` com respostas.
-    pub fn respond_permission_with_answers(
-        &mut self,
-        id: &str,
-        decision: Decision,
-        answers: Option<Value>,
-    ) -> Result<PermissionReply> {
-        let pending = self
-            .perms
-            .get(id)
-            .ok_or_else(|| Error::State(format!("pedido de permissao desconhecido: {id}")))?;
-        // AskUserQuestion so e aprovado com respostas; sem elas o pedido segue pendente.
-        if pending.tool == "AskUserQuestion"
-            && matches!(decision, Decision::Approve | Decision::ApproveForSession)
-            && !answers.as_ref().and_then(Value::as_object).is_some_and(|o| !o.is_empty())
-        {
-            return Err(Error::Unsupported("AskUserQuestion exige respostas (answers) para ser aprovado".into()));
-        }
+    /// Decisao do usuario sobre um pedido de permissao pendente (nunca sobre uma pergunta).
+    pub fn respond_permission(&mut self, id: &str, decision: Decision) -> Result<ControlReply> {
         let p = self
             .perms
             .remove(id)
             .ok_or_else(|| Error::State(format!("pedido de permissao desconhecido: {id}")))?;
-        let mut updated_input = p.input;
-        // So AskUserQuestion recebe respostas; nas demais ferramentas `answers` e ignorado.
-        if let Some(ans) = answers
-            && p.tool == "AskUserQuestion"
-            && let Some(obj) = updated_input.as_object_mut()
-        {
-            obj.insert("answers".into(), ans);
-        }
         let result = match decision {
-            Decision::Approve => json!({ "behavior": "allow", "updatedInput": updated_input }),
-            Decision::ApproveForSession => {
-                json!({ "behavior": "allow", "updatedInput": updated_input, "updatedPermissions": p.suggestions })
-            }
+            Decision::Approve => json!({ "behavior": "allow", "updatedInput": p.input }),
+            Decision::ApproveForSession => json!({ "behavior": "allow", "updatedInput": p.input, "updatedPermissions": p.suggestions }),
             Decision::Deny => json!({ "behavior": "deny", "message": "Negado pelo usuario no Luna" }),
             Decision::Cancel => json!({ "behavior": "deny", "message": "Cancelado pelo usuario no Luna", "interrupt": true }),
         };
-        Ok(PermissionReply {
-            payload: json!({
-                "type": "control_response",
-                "response": { "subtype": "success", "request_id": id, "response": result }
-            }),
+        Ok(ControlReply {
+            payload: control_response(id, result),
             events: vec![
                 Event::PermissionResolved { id: id.into(), decision: decision.as_str().into() },
+                Event::Status { state: State::Working, detail: None },
+            ],
+        })
+    }
+
+    /// Resposta do usuario a uma `AskUserQuestion`. Valida tudo antes: resposta invalida devolve erro e a
+    /// pergunta segue pendente. So uma resposta valida sai como `allow`, com `answers` no `updatedInput`.
+    pub fn respond_question(&mut self, id: &str, outcome: QuestionRespondOutcome, answers: &[QuestionAnswer]) -> Result<ControlReply> {
+        let pending = self
+            .questions
+            .get(id)
+            .ok_or_else(|| Error::State(format!("pergunta desconhecida: {id}")))?;
+        let texts = question::validate(&pending.questions, outcome, answers)?;
+        let (result, resolved) = match outcome {
+            QuestionRespondOutcome::Answered => {
+                let mapa: serde_json::Map<String, Value> =
+                    pending.questions.iter().zip(texts).map(|(q, t)| (q.question.clone(), Value::String(t))).collect();
+                let mut updated = pending.input.clone();
+                updated["answers"] = Value::Object(mapa);
+                (json!({ "behavior": "allow", "updatedInput": updated }), QuestionOutcome::Answered)
+            }
+            QuestionRespondOutcome::Dismissed => (
+                json!({ "behavior": "deny", "message": "Pergunta recusada pelo usuario no Luna" }),
+                QuestionOutcome::Dismissed,
+            ),
+        };
+        self.questions.remove(id);
+        Ok(ControlReply {
+            payload: control_response(id, result),
+            events: vec![
+                Event::QuestionResolved { id: id.into(), outcome: resolved },
                 Event::Status { state: State::Working, detail: None },
             ],
         })
@@ -312,6 +344,33 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
+fn control_response(id: &str, result: Value) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": result } })
+}
+
+/// Perguntas do `input` de `AskUserQuestion`. `None` se faltar texto de pergunta, opcao ou rotulo (entrada ilegivel),
+/// ou se dois textos de pergunta forem iguais (`answers` e indexado pelo texto: seria ambiguo).
+/// Textos e rotulos sao devolvidos como vieram, sem aparar: a chave de `answers` precisa bater com a da CLI.
+fn parse_questions(input: &Value) -> Option<Vec<Question>> {
+    let arr = input["questions"].as_array().filter(|a| !a.is_empty())?;
+    let questions: Vec<Question> = arr.iter().map(parse_question).collect::<Option<_>>()?;
+    let mut textos: Vec<&str> = questions.iter().map(|q| q.question.as_str()).collect();
+    textos.sort_unstable();
+    let repetido = textos.windows(2).any(|par| par[0] == par[1]);
+    (!repetido).then_some(questions)
+}
+
+fn parse_question(q: &Value) -> Option<Question> {
+    let question = q["question"].as_str().filter(|t| !t.trim().is_empty())?.to_string();
+    let options = q["options"].as_array().filter(|o| !o.is_empty())?.iter().map(parse_option).collect::<Option<Vec<_>>>()?;
+    Some(Question { header: s(&q["header"]), question, options, multi_select: q["multiSelect"].as_bool().unwrap_or(false) })
+}
+
+fn parse_option(o: &Value) -> Option<QuestionOption> {
+    let label = o["label"].as_str().filter(|t| !t.trim().is_empty())?.to_string();
+    Some(QuestionOption { label, description: s(&o["description"]) })
+}
+
 fn raw(v: &Value) -> Event {
     Event::Raw { cli: CLI.into(), payload: v.clone() }
 }
@@ -357,9 +416,6 @@ pub fn map_permission_request(req: &Value) -> Option<(String, String)> {
     }
     let tool = s(&req["tool_name"]);
     let input = &req["input"];
-    if tool == "AskUserQuestion" {
-        return Some((tool, input.to_string()));
-    }
     let detail = ["command", "file_path", "path", "url", "pattern"]
         .iter()
         .find_map(|k| input[k].as_str())
@@ -521,62 +577,139 @@ mod tests {
         assert!(models[2].efforts.is_empty());
     }
 
-    #[test]
-    fn ask_user_question_preserva_json_e_injeta_answers() {
-        let mut t = Translator::new();
-        let out = t.on_value(&json!({
-            "type": "control_request",
-            "request_id": "req-q",
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": "AskUserQuestion",
-                "input": {
-                    "questions": [{ "question": "Qual cor?", "options": [{ "label": "Azul" }] }]
-                }
-            }
-        }));
-        assert!(matches!(&out.events[0], Event::PermissionRequested { tool, detail, .. } if tool == "AskUserQuestion" && detail.contains("Qual cor?")));
-        let reply = t
-            .respond_permission_with_answers("req-q", Decision::Approve, Some(json!({ "Qual cor?": "Azul" })))
-            .unwrap();
-        assert_eq!(reply.payload["response"]["response"]["behavior"], "allow");
-        assert_eq!(reply.payload["response"]["response"]["updatedInput"]["answers"]["Qual cor?"], "Azul");
+    use QuestionRespondOutcome::{Answered, Dismissed};
+
+    fn resp(selected: &[u32], other: Option<&str>) -> QuestionAnswer {
+        QuestionAnswer { selected: selected.to_vec(), other: other.map(str::to_string) }
     }
 
-    /// AskUserQuestion nunca e aprovado sem respostas; o pedido continua pendente para nova resposta.
+    fn ask_line(id: &str, input: Value) -> Value {
+        json!({ "type": "control_request", "request_id": id, "request": { "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": input } })
+    }
+
+    /// Q1: seleção única (2 opções). Q2: múltipla (3 opções, com descrição numa delas).
+    fn input_duas_perguntas() -> Value {
+        json!({
+            "questions": [
+                { "header": "Cor", "question": "Qual cor?", "multiSelect": false, "options": [{ "label": "Azul", "description": "do céu" }, { "label": "Verde" }] },
+                { "header": "Itens", "question": "Quais itens?", "multiSelect": true, "options": [{ "label": "A" }, { "label": "B" }, { "label": "C" }] }
+            ]
+        })
+    }
+
+    /// AskUserQuestion vira `question_requested` e nunca `permission_requested`; o evento não carrega JSON bruto.
     #[test]
-    fn ask_user_question_nao_aprova_sem_respostas() {
+    fn ask_user_question_vira_pergunta_e_nunca_permissao() {
         let mut t = Translator::new();
-        for id in ["req-a", "req-b", "req-c"] {
-            t.on_value(&json!({
-                "type": "control_request",
-                "request_id": id,
-                "request": { "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": { "questions": [] } }
-            }));
+        let out = t.on_value(&ask_line("req-q", input_duas_perguntas()));
+        assert!(out.reply.is_none());
+        assert!(!out.events.iter().any(|e| matches!(e, Event::PermissionRequested { .. })), "{:?}", out.events);
+        let Event::QuestionRequested { id, questions } = &out.events[0] else { panic!("{:?}", out.events) };
+        assert_eq!(id, "req-q");
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].header, "Cor");
+        assert_eq!(questions[0].options[0].description, "do céu");
+        assert!(questions[1].multi_select);
+        assert_eq!(out.events[1], Event::Status { state: State::WaitingPermission, detail: None });
+        let serializado = serde_json::to_string(&out.events).unwrap();
+        for bruto in ["tool_name", "request_id", "multiSelect", "AskUserQuestion"] {
+            assert!(!serializado.contains(bruto), "JSON bruto vazou ({bruto}): {serializado}");
         }
-        assert!(matches!(t.respond_permission_with_answers("req-a", Decision::Approve, None), Err(Error::Unsupported(_))));
-        assert!(t.respond_permission_with_answers("req-a", Decision::Approve, Some(json!({}))).is_err());
-        assert!(t.respond_permission_with_answers("req-b", Decision::ApproveForSession, None).is_err());
-        // Negar nao exige respostas.
-        assert!(t.respond_permission_with_answers("req-c", Decision::Deny, None).is_ok());
-        // O pedido rejeitado continua pendente e aceita resposta valida depois.
-        let ok = t.respond_permission_with_answers("req-a", Decision::Approve, Some(json!({ "Q?": "A" }))).unwrap();
-        assert_eq!(ok.payload["response"]["response"]["updatedInput"]["answers"]["Q?"], "A");
     }
 
-    /// `answers` so entra no `updatedInput` de AskUserQuestion; em outra ferramenta e ignorado.
+    /// Entrada ilegível (sem pergunta, sem opção, sem texto, não objeto): nega sozinho e emite raw.
     #[test]
-    fn answers_nao_entram_no_input_de_outra_ferramenta() {
+    fn entrada_ilegivel_e_negada_sozinha_com_raw() {
         let mut t = Translator::new();
-        t.on_value(&json!({
-            "type": "control_request",
-            "request_id": "req-bash",
-            "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } }
-        }));
-        let reply = t.respond_permission_with_answers("req-bash", Decision::Approve, Some(json!({ "Q?": "A" }))).unwrap();
-        let input = &reply.payload["response"]["response"]["updatedInput"];
-        assert_eq!(input["command"], "ls");
-        assert!(input.get("answers").is_none(), "answers vazou para Bash: {input}");
+        let entradas = [
+            json!({ "questions": [] }),
+            json!({ "questions": [{ "question": "Q?", "options": [] }] }),
+            json!({ "questions": [{ "options": [{ "label": "A" }] }] }),
+            json!({ "questions": [{ "question": "Q?", "options": [{ "label": "" }] }] }),
+            json!("nada"),
+        ];
+        for input in entradas {
+            let out = t.on_value(&ask_line("req-x", input));
+            assert_eq!(out.events.len(), 1, "{:?}", out.events);
+            assert!(matches!(&out.events[0], Event::Raw { .. }));
+            let reply = out.reply.expect("deve responder deny");
+            assert_eq!(reply["response"]["request_id"], "req-x");
+            assert_eq!(reply["response"]["response"]["behavior"], "deny");
+            assert!(matches!(t.respond_question("req-x", Answered, &[]), Err(Error::State(_))));
+        }
+    }
+
+    /// Dois textos iguais são ambíguos: `answers` é indexado pelo texto. Nega sozinho e emite raw.
+    #[test]
+    fn texto_de_pergunta_repetido_e_ilegivel() {
+        let mut t = Translator::new();
+        let pergunta = |texto: &str| json!({ "question": texto, "options": [{ "label": "A" }] });
+        let input = json!({ "questions": [pergunta("Confirmar?"), pergunta("Confirmar?")] });
+        let out = t.on_value(&ask_line("req-dup", input));
+        assert_eq!(out.events.len(), 1, "{:?}", out.events);
+        assert!(matches!(&out.events[0], Event::Raw { .. }), "{:?}", out.events);
+        let reply = out.reply.expect("deve responder deny");
+        assert_eq!(reply["response"]["response"]["behavior"], "deny");
+        assert!(matches!(t.respond_question("req-dup", Answered, &[]), Err(Error::State(_))));
+    }
+
+    /// Respostas inválidas nunca viram `allow`; a pergunta segue pendente e aceita resposta válida depois.
+    #[test]
+    fn resposta_invalida_nao_aprova_e_pergunta_segue_pendente() {
+        let mut t = Translator::new();
+        t.on_value(&ask_line("req-q", input_duas_perguntas()));
+        let ruins = [
+            vec![resp(&[0], None)],                       // quantidade errada
+            vec![resp(&[5], None), resp(&[0], None)],     // índice fora de options
+            vec![resp(&[0], Some("x")), resp(&[0], None)], // seleção única com duas escolhas
+            vec![resp(&[], None), resp(&[0], None)],      // sem escolha
+            vec![resp(&[0], None), resp(&[], Some("  "))], // "Outro" só com espaços
+            vec![resp(&[0], None), resp(&[1, 1], None)],  // índice repetido
+        ];
+        for respostas in ruins {
+            let r = t.respond_question("req-q", Answered, &respostas);
+            assert!(matches!(r, Err(Error::InvalidAnswer(_))), "{respostas:?}: {r:?}");
+        }
+        let ok = t.respond_question("req-q", Answered, &[resp(&[1], None), resp(&[0, 2], Some(" Extra "))]).unwrap();
+        assert_eq!(ok.payload["response"]["response"]["behavior"], "allow");
+        assert_eq!(ok.payload["response"]["response"]["updatedInput"]["answers"]["Qual cor?"], "Verde");
+        assert_eq!(ok.payload["response"]["response"]["updatedInput"]["answers"]["Quais itens?"], "A, C, Extra");
+        assert_eq!(ok.events[0], Event::QuestionResolved { id: "req-q".into(), outcome: QuestionOutcome::Answered });
+        // Segunda resposta ao mesmo pedido: erro de estado (vira -32004 no daemon).
+        assert!(matches!(t.respond_question("req-q", Answered, &[resp(&[0], None), resp(&[0], None)]), Err(Error::State(_))));
+    }
+
+    /// `permission.respond` nunca responde pergunta, nem com `approve`; a pergunta segue pendente.
+    #[test]
+    fn respond_permission_nunca_responde_pergunta() {
+        let mut t = Translator::new();
+        t.on_value(&ask_line("req-q", input_duas_perguntas()));
+        for d in [Decision::Approve, Decision::ApproveForSession, Decision::Deny, Decision::Cancel] {
+            assert!(matches!(t.respond_permission("req-q", d), Err(Error::State(_))), "{d:?}");
+        }
+        assert!(t.respond_question("req-q", Answered, &[resp(&[0], None), resp(&[0], None)]).is_ok());
+    }
+
+    /// Cancelamento pela CLI resolve a pergunta; depois disso ela não aceita resposta.
+    #[test]
+    fn cancelamento_pela_cli_resolve_a_pergunta() {
+        let mut t = Translator::new();
+        t.on_value(&ask_line("req-q", input_duas_perguntas()));
+        let c = t.on_value(&json!({ "type": "control_cancel_request", "request_id": "req-q" }));
+        assert_eq!(c.events, vec![Event::QuestionResolved { id: "req-q".into(), outcome: QuestionOutcome::Cancelled }]);
+        assert!(matches!(t.respond_question("req-q", Answered, &[resp(&[0], None), resp(&[0], None)]), Err(Error::State(_))));
+    }
+
+    /// Recusa: nega com mensagem, sem `updatedInput`; com respostas é erro e a pergunta segue pendente.
+    #[test]
+    fn recusa_nega_e_resolve_como_dismissed() {
+        let mut t = Translator::new();
+        t.on_value(&ask_line("req-q", input_duas_perguntas()));
+        assert!(matches!(t.respond_question("req-q", Dismissed, &[resp(&[0], None), resp(&[0], None)]), Err(Error::InvalidAnswer(_))));
+        let ok = t.respond_question("req-q", Dismissed, &[]).unwrap();
+        assert_eq!(ok.payload["response"]["response"]["behavior"], "deny");
+        assert!(ok.payload["response"]["response"].get("updatedInput").is_none());
+        assert_eq!(ok.events[0], Event::QuestionResolved { id: "req-q".into(), outcome: QuestionOutcome::Dismissed });
     }
 
     fn can_use_tool_line(tool: &str) -> String {

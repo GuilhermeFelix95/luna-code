@@ -10,7 +10,7 @@ use crate::{
 use luna_adapters::{Adapter, Error as AdapterError};
 use luna_protocol::{
     api::{
-        error_code, HelloParams, HelloResult, ModelInfo, ModelsListParams, ModelsListResult, PermissionRespondParams,
+        error_code, HelloParams, HelloResult, ModelInfo, ModelsListParams, ModelsListResult, PermissionRespondParams, QuestionRespondParams,
         SessionCreateParams, SessionCreated, SessionInfo, SessionListParams, SessionListResult, SessionPromptParams,
         SessionRenameParams, SessionResumeParams, SessionResumed, SessionSetModelParams, SessionSetPermissionModeParams,
         SubscribeParams, WorkspaceCloseParams, WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceOpenParams,
@@ -64,6 +64,16 @@ pub struct Core {
     next_ws_id: AtomicU64,
     next_session_id: AtomicU64,
     shutdown: Notify,
+}
+
+/// Erro de `question.respond` mapeado ao codigo do protocolo (specs/api/ipc-methods.md).
+fn erro_de_pergunta(e: AdapterError) -> RpcFailure {
+    match e {
+        AdapterError::State(m) => RpcFailure::new(error_code::PERMISSION_NOT_FOUND, m),
+        AdapterError::InvalidAnswer(m) => RpcFailure::invalid_params(m),
+        AdapterError::Unsupported(m) => RpcFailure::new(error_code::DECISION_NOT_SUPPORTED, m),
+        other => RpcFailure::adapter_failed(other.to_string(), vec![]),
+    }
 }
 
 /// Erro de adaptador mapeado ao codigo do protocolo (`-32008`, `-32012` ou `-32003`).
@@ -939,13 +949,20 @@ impl Core {
         let s = self.get_active_session(&p.session_id)?;
         let mut g = s.adapter().await;
         let a = g.as_mut().ok_or_else(|| RpcFailure::session_not_found(&p.session_id))?;
-        a.respond_permission_with_answers(&p.id, p.decision, p.answers)
-            .await
-            .map_err(|e| match e {
+        a.respond_permission(&p.id, p.decision).await.map_err(|e| match e {
             AdapterError::State(m) => RpcFailure::new(error_code::PERMISSION_NOT_FOUND, m),
             AdapterError::Unsupported(m) => RpcFailure::new(error_code::DECISION_NOT_SUPPORTED, m),
             other => RpcFailure::adapter_failed(other.to_string(), vec![]),
         })
+    }
+
+    /// `question.respond`. Pergunta inexistente ou já respondida vira `-32004`; resposta inválida, `-32602`
+    /// (a pergunta segue pendente).
+    pub async fn respond_question(&self, p: QuestionRespondParams) -> Result<(), RpcFailure> {
+        let s = self.get_active_session(&p.session_id)?;
+        let mut g = s.adapter().await;
+        let a = g.as_mut().ok_or_else(|| RpcFailure::session_not_found(&p.session_id))?;
+        a.respond_question(&p.id, p.outcome, &p.answers).await.map_err(erro_de_pergunta)
     }
 
     pub(crate) fn subscribe(&self, p: &SubscribeParams) -> Result<Snapshot, RpcFailure> {
@@ -1015,5 +1032,19 @@ fn resumed(s: &Session, previous_session_id: Option<String>) -> SessionResumed {
         cwd: s.cwd.clone(),
         workspace_id: s.workspace_id(),
         previous_session_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `question.respond`: cada erro do adaptador vira o codigo de specs/api/ipc-methods.md.
+    #[test]
+    fn question_respond_mapeia_erros_do_adaptador() {
+        assert_eq!(erro_de_pergunta(AdapterError::State("x".into())).code, error_code::PERMISSION_NOT_FOUND);
+        assert_eq!(erro_de_pergunta(AdapterError::InvalidAnswer("x".into())).code, error_code::INVALID_PARAMS);
+        assert_eq!(erro_de_pergunta(AdapterError::Unsupported("x".into())).code, error_code::DECISION_NOT_SUPPORTED);
+        assert_eq!(erro_de_pergunta(AdapterError::Protocol("x".into())).code, error_code::ADAPTER_FAILED);
     }
 }

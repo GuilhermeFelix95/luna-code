@@ -14,7 +14,7 @@
 - Título da sessão, modelo, effort e modo de permissão pertencem à **sessão** e ficam no daemon; a UI não os guarda. Sessão nova (`session.create` sem `permission_mode`) começa em `allow_all` ("Permitir tudo"); no plano B, reaplica o modo da sessão substituída.
 - Trocar para um modelo que não suporta o effort atual **descarta o effort** (volta ao padrão do modelo novo).
 - O ADE não duplica a conversa da CLI. Guarda a referência da sessão e o histórico estruturado para busca.
-- O daemon **persiste os eventos finais de cada sessão** no SQLite (`session_event`, `seq` por sessão, limite de 50.000 com rotação dos mais antigos): mensagem consolidada (`message_final`), ferramentas, permissões, `status`, `turn_finished` e os eventos de início e retomada. `message_delta` e `raw` ficam só em memória. É o que permite `events.subscribe` com replay após reiniciar o daemon, exibir o histórico de sessão `inactive` e, no futuro, `history.search`. Mascaramento de segredos antes de gravar.
+- O daemon **persiste os eventos finais de cada sessão** no SQLite (`session_event`, `seq` por sessão, limite de 50.000 com rotação dos mais antigos): mensagem consolidada (`message_final`), ferramentas, permissões, perguntas (`question_requested`/`question_resolved`), `status`, `turn_finished` e os eventos de início e retomada. `message_delta` e `raw` ficam só em memória. É o que permite `events.subscribe` com replay após reiniciar o daemon, exibir o histórico de sessão `inactive` e, no futuro, `history.search`. Mascaramento de segredos antes de gravar.
 - Memória compartilhada entre CLIs diferentes: **fase 2**. No MVP o ADE só lê o `AGENTS.md` do repositório.
 
 ## CLIs e modelos

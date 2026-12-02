@@ -9,7 +9,7 @@ Fonte de verdade das decisões. Consulte antes de implementar qualquer feature e
 | [architecture.md](architecture.md) | Executáveis, crates, regra de dependência e estado da migração dos spikes |
 | [00-stack-decisions.md](00-stack-decisions.md) | Stack, decisões (D1 a D11) e riscos em aberto |
 | [api/protocol.md](api/protocol.md) | Transporte do IPC, contrato de eventos e adaptadores |
-| [api/ipc-methods.md](api/ipc-methods.md) | Métodos, notificações, erros e garantias do IPC (v1) |
+| [api/ipc-methods.md](api/ipc-methods.md) | Métodos, notificações, erros e garantias do IPC (v2) |
 | [database/schema.md](database/schema.md) | SQLite: workspace (projeto), sessões, histórico. Workspace e sessão especificados; histórico em rascunho |
 | [business-rules.md](business-rules.md) | Permissões, sessões, worktrees, segredos, credenciais |
 | [ui/design.md](ui/design.md) | Princípios da GUI, telas do MVP e regras aprendidas. Contém uma **PROPOSTA pendente de aprovação** (Spaces, abas por sessão, modelo/effort, estados novos) |

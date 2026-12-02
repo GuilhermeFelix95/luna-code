@@ -3,7 +3,7 @@
 use crate::models::CliErrorInfo;
 use luna_ipc::{client::ServerMessage, Client, Endpoint};
 use luna_protocol::{
-    api::{ModelInfo, SessionCreateParams, SessionInfo, WorkspaceInfo, WorkspaceUpdateParams},
+    api::{ModelInfo, QuestionAnswer, QuestionRespondOutcome, SessionCreateParams, SessionInfo, WorkspaceInfo, WorkspaceUpdateParams},
     Decision, Event,
 };
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
@@ -28,7 +28,13 @@ pub enum BridgeCmd {
         session_id: String,
         id: String,
         decision: Decision,
-        answers: Option<serde_json::Value>,
+    },
+    /// `answers` vazio em `Dismissed`; uma entrada por pergunta em `Answered`.
+    RespondQuestion {
+        session_id: String,
+        id: String,
+        outcome: QuestionRespondOutcome,
+        answers: Vec<QuestionAnswer>,
     },
     CloseSession { session_id: String },
 }
@@ -314,6 +320,7 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                                 last_seq: 0,
                                 turn_active: false,
                                 pending_permission: None,
+                                pending_question: None,
                             });
                         let _ = ui.send(BridgeMsg::SessionCreated { session: info }).await;
                     }
@@ -353,6 +360,7 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                                 last_seq: 0,
                                 turn_active: false,
                                 pending_permission: None,
+                                pending_question: None,
                             });
                         let _ = client.events_subscribe(&resumed.session_id, 0).await;
                         if resumed.previous_session_id.is_some() {
@@ -405,11 +413,13 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                 let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
             }
         }
-        BridgeCmd::RespondPermission { session_id, id, decision, answers } => {
-            if let Err(e) = client
-                .permission_respond_with_answers(&session_id, &id, decision, answers)
-                .await
-            {
+        BridgeCmd::RespondPermission { session_id, id, decision } => {
+            if let Err(e) = client.permission_respond(&session_id, &id, decision).await {
+                let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
+            }
+        }
+        BridgeCmd::RespondQuestion { session_id, id, outcome, answers } => {
+            if let Err(e) = client.question_respond(&session_id, &id, outcome, answers).await {
                 let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
             }
         }
