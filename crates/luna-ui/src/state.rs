@@ -38,6 +38,8 @@ pub struct SessionView {
     pub plan_b_notice: Option<PlanBNotice>,
     pub resuming: bool,
     pub resume_error: Option<CliErrorInfo>,
+    pub context_used: u64,
+    pub context_limit: u64,
 }
 
 impl SessionView {
@@ -50,6 +52,8 @@ impl SessionView {
             plan_b_notice: None,
             resuming: false,
             resume_error: None,
+            context_used: 0,
+            context_limit: 200_000,
         }
     }
 
@@ -91,6 +95,13 @@ impl SessionView {
     pub fn apply_event(&mut self, seq: Option<u64>, ev: Event) {
         if let Some(s) = seq {
             self.info.last_seq = s.max(self.info.last_seq);
+        }
+        if let Event::ContextUsage { used, limit } = ev {
+            self.context_used = used;
+            if limit > 0 {
+                self.context_limit = limit;
+            }
+            return;
         }
         let seq_tag = seq.unwrap_or(0);
         apply_event_to_items(&mut self.items, &mut self.info, seq_tag, ev);
@@ -232,7 +243,7 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
                 });
             }
         }
-        Event::Raw { .. } => {}
+        Event::ContextUsage { .. } | Event::Raw { .. } => {}
     }
 }
 

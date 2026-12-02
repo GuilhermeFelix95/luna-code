@@ -35,6 +35,7 @@ pub enum Event {
     PermissionResolved { id: String, decision: String },
     Status { state: State, detail: Option<String> },
     TurnFinished { ok: bool, error: Option<String> },
+    ContextUsage { used: u64, limit: u64 },
     /// Payload original da CLI: so para depuracao e fixtures. A GUI ignora.
     Raw { cli: String, payload: Value },
 }

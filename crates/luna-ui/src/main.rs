@@ -101,6 +101,7 @@ struct LunaApp {
     term_state: TerminalState,
     file_editor: FileEditorState,
     expanded_changes: HashSet<String>,
+    expanded_tool_groups: HashSet<String>,
     new_cli: &'static str,
     new_session_error: Option<CliErrorInfo>,
     creating_session: bool,
@@ -206,6 +207,7 @@ impl LunaApp {
             term_state: TerminalState::default(),
             file_editor: FileEditorState::default(),
             expanded_changes: HashSet::new(),
+            expanded_tool_groups: HashSet::new(),
             new_cli: "claude",
             new_session_error: None,
             creating_session: false,
@@ -598,6 +600,88 @@ impl Focusable for LunaApp {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
+}
+
+fn summarize_tool_detail(detail: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(detail)
+        && let Some(obj) = v.as_object()
+    {
+        for key in ["command", "cmd", "path", "file_path", "pattern", "query", "cwd"] {
+            if let Some(val) = obj.get(key).and_then(|x| x.as_str()) {
+                return val.to_string();
+            }
+        }
+    }
+    detail.to_string()
+}
+
+fn render_context_ring(used: u64, limit: u64, p: Palette) -> gpui::Div {
+    let ratio = if limit > 0 { (used as f32 / limit as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let pct = (ratio * 100.0).round() as u64;
+    let ring_col: gpui::Rgba = if ratio >= 0.9 {
+        p.status_error.into()
+    } else if ratio >= 0.75 {
+        p.status_permission.into()
+    } else {
+        p.text_bold_accent.into()
+    };
+    let track_col: gpui::Rgba = p.border_hover.into();
+
+    let ring = gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let cx = f32::from(bounds.origin.x) + w * 0.5;
+            let cy = f32::from(bounds.origin.y) + h * 0.5;
+            let r = (w.min(h) * 0.5 - 1.5).max(2.0);
+            let steps = 28usize;
+
+            let mut track = gpui::PathBuilder::stroke(px(1.8));
+            for i in 0..=steps {
+                let a = (i as f32 / steps as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                let pt = gpui::Point::new(px(cx + r * a.cos()), px(cy + r * a.sin()));
+                if i == 0 {
+                    track.move_to(pt);
+                } else {
+                    track.line_to(pt);
+                }
+            }
+            if let Ok(path) = track.build() {
+                window.paint_path(path, track_col);
+            }
+
+            if ratio > 0.01 {
+                let arc_steps = ((steps as f32 * ratio).ceil() as usize).max(2);
+                let mut prog = gpui::PathBuilder::stroke(px(1.8));
+                for i in 0..=arc_steps {
+                    let frac = (i as f32 / arc_steps as f32) * ratio;
+                    let a = frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                    let pt = gpui::Point::new(px(cx + r * a.cos()), px(cy + r * a.sin()));
+                    if i == 0 {
+                        prog.move_to(pt);
+                    } else {
+                        prog.line_to(pt);
+                    }
+                }
+                if let Ok(path) = prog.build() {
+                    window.paint_path(path, ring_col);
+                }
+            }
+        },
+    )
+    .size(px(14.));
+
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_1p5()
+        .py_0p5()
+        .text_xs()
+        .text_color(if used > 0 { p.text_muted } else { p.text_subtle })
+        .child(ring)
+        .child(format!("{pct}%"))
 }
 
 fn btn_primary(id: &'static str, label: &str, p: Palette) -> gpui::Stateful<gpui::Div> {
@@ -1663,17 +1747,45 @@ impl LunaApp {
                 self.list_state.clone(),
                 cx.processor(move |this, idx, _, cx| {
                     let st_b = this.state.borrow();
-                    let (item, streaming) = match st_b.selected() {
+                    let (item, streaming, tool_group) = match st_b.selected() {
                         Some(sv) => {
                             let it = sv.items.get(idx).cloned();
+                            let is_tool = it.as_ref().is_some_and(|m: &ChatItem| matches!(m.kind, ItemKind::Tool { .. }));
+                            let prev_is_tool = idx > 0
+                                && sv.items.get(idx - 1).is_some_and(|m: &ChatItem| matches!(m.kind, ItemKind::Tool { .. }));
+                            if is_tool && prev_is_tool {
+                                return div().into_any_element();
+                            }
+                            let group = if is_tool {
+                                let end = sv.items[idx..]
+                                    .iter()
+                                    .position(|m| !matches!(m.kind, ItemKind::Tool { .. }))
+                                    .map(|rel| idx + rel)
+                                    .unwrap_or(sv.items.len());
+                                Some((idx, sv.items[idx..end].to_vec()))
+                            } else {
+                                None
+                            };
                             let streaming = sv.info.turn_active
                                 && it.as_ref().is_some_and(|m: &ChatItem| m.kind == ItemKind::Reasoning)
                                 && !sv.items[idx + 1..].iter().any(|m| m.kind == ItemKind::Assistant);
-                            (it, streaming)
+                            (it, streaming, group)
                         }
-                        None => (None, false),
+                        None => (None, false, None),
                     };
                     drop(st_b);
+                    if let Some((start_idx, group)) = tool_group
+                        && group.len() > 1
+                    {
+                        return div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .child(div().w_full().max_w(tokens::CHAT_MAX_WIDTH).child(
+                                this.render_tool_group(start_idx, &group, p, cx),
+                            ))
+                            .into_any_element();
+                    }
                     let Some(it) = item else {
                         return div().into_any_element();
                     };
@@ -1941,6 +2053,139 @@ impl LunaApp {
         }
 
         div().w_full().flex().justify_center().child(card)
+    }
+
+    fn render_tool_group(&self, start_idx: usize, group: &[ChatItem], p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let group_id = group.first().map(|g| g.id.clone()).unwrap_or_default();
+        let expanded = self.expanded_tool_groups.contains(&group_id);
+        let any_running = group.iter().any(|it| matches!(&it.kind, ItemKind::Tool { status, .. } if status == "running"));
+
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for it in group {
+            if let ItemKind::Tool { name, .. } = &it.kind {
+                *counts.entry(name.as_str()).or_insert(0) += 1;
+            }
+        }
+        let mut summary_parts: Vec<String> = counts.into_iter().map(|(k, v)| format!("{v} {k}")).collect();
+        summary_parts.sort();
+        let summary = summary_parts.join(" · ");
+
+        let title = if any_running {
+            format!("Executando ações ({})...", group.len())
+        } else {
+            format!("{} ações concluídas", group.len())
+        };
+
+        let gid_click = group_id.clone();
+        let head = div()
+            .id(("tool-grp", start_idx))
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_xs()
+            .hover(move |s| s.bg(p.bg_surface_elevated))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.expanded_tool_groups.remove(&gid_click) {
+                    this.expanded_tool_groups.insert(gid_click.clone());
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().text_color(p.text_subtle).child(if expanded { "▾" } else { "▸" }))
+                    .child(div().flex_none().text_color(p.text_primary).child(title))
+                    .child(div().min_w_0().truncate().text_color(p.text_subtle).child(summary)),
+            )
+            .child(if any_running {
+                div().flex_none().size(px(6.)).rounded_full().bg(p.status_working).into_any_element()
+            } else {
+                div().flex_none().text_color(p.status_idle).child("✓").into_any_element()
+            });
+
+        let mut box_div = div()
+            .w_full()
+            .my_1()
+            .rounded(px(7.))
+            .bg(p.bg_surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .overflow_hidden()
+            .child(head);
+
+        if expanded {
+            let mut list = div()
+                .w_full()
+                .border_t_1()
+                .border_color(p.border_subtle)
+                .bg(p.bg_code_block)
+                .p_1p5()
+                .flex()
+                .flex_col()
+                .gap_0p5();
+            for (offset, it) in group.iter().enumerate() {
+                if let ItemKind::Tool { name, status } = &it.kind {
+                    let brief = summarize_tool_detail(&it.detail);
+                    let row_idx = start_idx + offset;
+                    let state_ref = self.state.clone();
+                    let st_col = if status == "completed" { p.status_idle } else { p.text_subtle };
+                    list = list.child(
+                        div()
+                            .id(("tool-grp-item", row_idx))
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .hover(move |s| s.bg(p.bg_surface))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if let Some(s) = state_ref.borrow_mut().selected_mut()
+                                    && let Some(item) = s.items.get_mut(row_idx)
+                                {
+                                    item.expanded = !item.expanded;
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(div().flex_none().text_color(p.text_muted).child(name.clone()))
+                                    .child(div().min_w_0().truncate().text_color(p.text_subtle).child(brief)),
+                            )
+                            .child(div().flex_none().text_color(st_col).child(status.clone())),
+                    );
+                    if it.expanded && !it.text.is_empty() {
+                        list = list.child(
+                            div()
+                                .px_2p5()
+                                .py_1()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(it.text.clone()),
+                        );
+                    }
+                }
+            }
+            box_div = box_div.child(list);
+        }
+
+        div().w_full().py_1().child(box_div)
     }
 
     fn render_dock(&self, selected: Option<&SessionView>, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
@@ -2323,6 +2568,10 @@ impl LunaApp {
                 self.tr("Pedir aprovacao", "Ask approval")
             });
 
+        let (ctx_used, ctx_limit) = selected
+            .map(|s| (s.context_used, s.context_limit))
+            .unwrap_or((0, 200_000));
+
         let composer_box = div()
             .flex()
             .flex_col()
@@ -2379,7 +2628,15 @@ impl LunaApp {
                     .pt_1p5()
                     .border_t_1()
                     .border_color(p.border_subtle)
-                    .child(div().flex().items_center().gap_1p5().child(model_wrap).children(effort_wrap))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(model_wrap)
+                            .children(effort_wrap)
+                            .child(render_context_ring(ctx_used, ctx_limit, p)),
+                    )
                     .child(perm_toggle),
             );
 
