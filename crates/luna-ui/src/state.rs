@@ -3,7 +3,7 @@
 use crate::{models::CliErrorInfo, prefs::Lang};
 use luna_protocol::{
     api::{PendingPermission, PendingQuestion, SessionInfo, SessionState, WorkspaceInfo},
-    Event, Role, State,
+    CommandInfo, Event, Role, State,
 };
 use std::collections::HashMap;
 
@@ -42,6 +42,8 @@ pub struct SessionView {
     pub context_limit: u64,
     pub queued_prompts: Vec<String>,
     pub send_now_pending: Option<String>,
+    /// Último `commands_available` da sessão (lista completa). Guardado já; o menu «/» (P9) o lê no próximo PR.
+    pub commands: Vec<CommandInfo>,
 }
 
 impl SessionView {
@@ -58,6 +60,7 @@ impl SessionView {
             context_limit: 200_000,
             queued_prompts: Vec::new(),
             send_now_pending: None,
+            commands: Vec::new(),
         }
     }
 
@@ -132,6 +135,10 @@ impl SessionView {
             if limit > 0 {
                 self.context_limit = limit;
             }
+            return;
+        }
+        if let Event::CommandsAvailable { commands } = ev {
+            self.commands = commands;
             return;
         }
         let seq_tag = seq.unwrap_or(0);
@@ -284,7 +291,7 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
                 info.pending_question = None;
             }
         }
-        Event::ContextUsage { .. } | Event::Raw { .. } => {}
+        Event::ContextUsage { .. } | Event::CommandsAvailable { .. } | Event::Raw { .. } => {}
     }
 }
 
@@ -1045,5 +1052,18 @@ mod tests {
         let mut cache = CacheBusca::default();
         assert_eq!(cache.hits(&st, "nova", Lang::PtBr).len(), 1);
         assert_eq!(cache.hits(&st, "nova", Lang::En).len(), 0);
+    }
+
+    /// `commands_available` guarda a ultima lista (substitui a anterior) e nao vai ao chat.
+    #[test]
+    fn ultima_lista_de_comandos_substitui_a_anterior_e_nao_vai_ao_chat() {
+        use luna_protocol::CommandSource;
+        let cmd = |n: &str| CommandInfo { name: n.into(), description: String::new(), hint: None, source: CommandSource::Cli };
+        let mut s = SessionView::from_info(sample_info("s1"));
+        assert!(s.commands.is_empty());
+        s.apply_event(Some(1), Event::CommandsAvailable { commands: vec![cmd("a"), cmd("b")] });
+        s.apply_event(Some(2), Event::CommandsAvailable { commands: vec![cmd("c")] });
+        assert_eq!(s.commands, vec![cmd("c")]);
+        assert!(s.items.is_empty());
     }
 }

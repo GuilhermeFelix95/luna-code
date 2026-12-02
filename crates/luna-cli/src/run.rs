@@ -163,7 +163,13 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode, String> {
                 let Some(n) = n else { break };
                 match n.parse() {
                     ServerMessage::Event(e) => {
-                        if opts.raw || !matches!(e.event, Event::Raw { .. }) {
+                        // `commands_available` e so para a GUI (menu «/»): o `run` nao o imprime.
+                        let oculto = match &e.event {
+                            Event::Raw { .. } => !opts.raw,
+                            Event::CommandsAvailable { .. } => true,
+                            _ => false,
+                        };
+                        if !oculto {
                             println!("{}", serde_json::to_string(&e.event).map_err(|e| e.to_string())?);
                         }
                         if let Some(resposta) = resposta_para(opts.policy, &e.event)

@@ -6,7 +6,7 @@
 //! final e montado ao fim do turno a partir dos chunks.
 
 use crate::{Error, Result};
-use luna_protocol::{api::ModelInfo, Decision, Event, Role, State};
+use luna_protocol::{api::ModelInfo, CommandInfo, CommandSource, Decision, Event, Role, State};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -314,8 +314,25 @@ fn map_update(cli: &str, u: &Value, turn: u64) -> Vec<Event> {
             }],
             _ => vec![],
         },
+        "available_commands_update" => match u["availableCommands"].as_array() {
+            Some(items) => vec![Event::CommandsAvailable { commands: commands_from_acp(items) }],
+            None => raw(),
+        },
         _ => raw(),
     }
+}
+
+/// `availableCommands` do ACP -> comandos. O ACP nao diz a origem (`Unknown`); `input.hint` vira a dica.
+/// Entradas sem `name` sao ignoradas.
+fn commands_from_acp(items: &[Value]) -> Vec<CommandInfo> {
+    items
+        .iter()
+        .filter_map(|c| {
+            let name = c["name"].as_str().filter(|n| !n.is_empty())?;
+            let hint = c["input"]["hint"].as_str().filter(|h| !h.trim().is_empty()).map(str::to_string);
+            Some(CommandInfo { name: name.to_string(), description: text(&c["description"]), hint, source: CommandSource::Unknown })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -463,5 +480,38 @@ mod tests {
         let out = t.on_request(&json!(9), "fs/read_text_file", &json!({ "path": "a" }));
         assert_eq!(out.error_reply, Some((-32601, "nao suportado pelo Luna")));
         assert!(matches!(&out.events[..], [Event::Raw { .. }]));
+    }
+
+    /// Lista sintetica (a fixture real tem `availableCommands` vazio): origem desconhecida, dica de `input.hint`.
+    #[test]
+    fn available_commands_update_vira_lista_de_comandos_sem_origem() {
+        let mut t = Translator::new("opencode");
+        let ev = t.on_notification(
+            "session/update",
+            &json!({ "sessionId": "s1", "update": { "sessionUpdate": "available_commands_update", "availableCommands": [
+                { "name": "init", "description": "Cria o AGENTS.md" },
+                { "name": "review", "description": "Revisa a branch", "input": { "hint": "branch" } },
+                { "description": "sem nome, ignorado" }
+            ] } }),
+        );
+        assert_eq!(
+            ev,
+            vec![Event::CommandsAvailable {
+                commands: vec![
+                    CommandInfo { name: "init".into(), description: "Cria o AGENTS.md".into(), hint: None, source: CommandSource::Unknown },
+                    CommandInfo { name: "review".into(), description: "Revisa a branch".into(), hint: Some("branch".into()), source: CommandSource::Unknown },
+                ]
+            }]
+        );
+    }
+
+    /// Lista vazia e um evento novo que substitui a anterior (nao e erro); sem o campo, vira `Raw`.
+    #[test]
+    fn lista_vazia_emite_evento_e_campo_ausente_vira_raw() {
+        let mut t = Translator::new("antigravity");
+        let vazia = t.on_notification("session/update", &json!({ "update": { "sessionUpdate": "available_commands_update", "availableCommands": [] } }));
+        assert_eq!(vazia, vec![Event::CommandsAvailable { commands: vec![] }]);
+        let sem_campo = t.on_notification("session/update", &json!({ "update": { "sessionUpdate": "available_commands_update" } }));
+        assert!(matches!(&sem_campo[..], [Event::Raw { .. }]));
     }
 }

@@ -1,5 +1,5 @@
 {"type":"status","state":"working","detail":null}
-{"type":"raw","cli":"opencode","payload":{"availableCommands":[],"sessionUpdate":"available_commands_update"}}
+{"type":"commands_available","commands":[]}
 {"type":"message_delta","id":"a1","role":"assistant","text":"OK"}
 {"type":"raw","cli":"opencode","payload":{"cost":{"amount":0,"currency":"USD"},"sessionUpdate":"usage_update","size":200000,"used":14609}}
 {"type":"message_final","id":"a1","role":"assistant","text":"OK"}

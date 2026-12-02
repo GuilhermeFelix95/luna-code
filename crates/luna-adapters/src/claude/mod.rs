@@ -6,7 +6,7 @@
 mod translate;
 
 pub use translate::{ControlReply, LineOutcome, Translator};
-use translate::auto_approve_reply;
+use translate::{auto_approve_reply, commands_event, COMMANDS_INIT_ID};
 
 use crate::{process::{command, resolve_command}, record::Recorder, Adapter, Error, Result};
 use luna_protocol::{
@@ -232,6 +232,14 @@ impl ClaudeAdapter {
         send_to(&self.stdin, self.recorder.as_deref(), v).await
     }
 
+    /// Pede a lista de comandos (`initialize`). A resposta chega pelo leitor de linhas e vira
+    /// `commands_available`. Falha de envio nao derruba a sessao: so fica sem lista.
+    async fn request_commands(&self) {
+        let _ = self
+            .send(&json!({ "type": "control_request", "request_id": COMMANDS_INIT_ID, "request": { "subtype": "initialize" } }))
+            .await;
+    }
+
     async fn announce(&self, session_ref: &str) {
         emit(
             &self.tx,
@@ -262,6 +270,7 @@ impl Adapter for ClaudeAdapter {
     async fn start(&mut self) -> Result<String> {
         let id = new_uuid_v4();
         self.launch(["--session-id", &id]).await?;
+        self.request_commands().await;
         self.announce(&id).await;
         Ok(id)
     }
@@ -313,7 +322,7 @@ impl Adapter for ClaudeAdapter {
                         }
                         return Err(Error::Protocol(msg));
                     }
-                    return Ok(());
+                    return Ok(val);
                 }
             }
             Err(Error::ResumeRejected("claude encerrou ao retomar a sessao".into()))
@@ -321,7 +330,7 @@ impl Adapter for ClaudeAdapter {
         .await;
 
         match wait {
-            Ok(Ok(())) => {
+            Ok(Ok(init)) => {
                 tokio::spawn(read_lines_loop(
                     lines,
                     self.stdin.clone(),
@@ -331,6 +340,8 @@ impl Adapter for ClaudeAdapter {
                     self.auto_approve_tools.clone(),
                 ));
                 self.announce(session_ref).await;
+                // A resposta ao initialize ja foi lida aqui; a lista de comandos sai dela.
+                emit(&self.tx, commands_event(&init).into_iter().collect()).await;
                 Ok(session_ref.to_string())
             }
             Ok(Err(e)) => {

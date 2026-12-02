@@ -100,7 +100,8 @@ impl CodexAdapter {
         let rpc = Arc::new(Rpc::new(stdin, recorder.clone()));
         let translator = Arc::new(Mutex::new(Translator::new()));
 
-        tokio::spawn(read_loop(stdout, rpc.clone(), translator.clone(), tx.clone(), recorder));
+        let cwd = opts.cwd.display().to_string();
+        tokio::spawn(read_loop(stdout, rpc.clone(), translator.clone(), tx.clone(), recorder, cwd));
         tokio::spawn(stderr_loop(stderr, tx.clone()));
         Ok((Self { opts, rpc, translator, tx, child, thread_id: None, initialized: false }, rx))
     }
@@ -161,6 +162,11 @@ impl CodexAdapter {
         Ok(id)
     }
 
+    /// Lista as skills da pasta da sessao em segundo plano (nao bloqueia o inicio da sessao).
+    fn spawn_skills_refresh(&self) {
+        tokio::spawn(refresh_skills(self.rpc.clone(), self.translator.clone(), self.tx.clone(), self.cwd_str()));
+    }
+
     fn thread_id(&self) -> Result<&str> {
         self.thread_id.as_deref().ok_or_else(|| Error::State("sessao nao iniciada".into()))
     }
@@ -182,7 +188,9 @@ impl Adapter for CodexAdapter {
             params["model"] = json!(m);
         }
         let r = self.rpc.request("thread/start", params, HANDSHAKE_TIMEOUT).await?;
-        self.session_started(&r).await
+        let id = self.session_started(&r).await?;
+        self.spawn_skills_refresh();
+        Ok(id)
     }
 
     async fn resume(&mut self, session_ref: &str) -> Result<String> {
@@ -200,14 +208,17 @@ impl Adapter for CodexAdapter {
                 HANDSHAKE_TIMEOUT,
             )
             .await?;
-        self.session_started(&r).await
+        let id = self.session_started(&r).await?;
+        self.spawn_skills_refresh();
+        Ok(id)
     }
 
     async fn prompt(&mut self, text: &str) -> Result<()> {
         let thread_id = self.thread_id()?.to_string();
+        let input = lock(&self.translator).user_input(text);
         let mut params = json!({
             "threadId": thread_id,
-            "input": [{ "type": "text", "text": text, "text_elements": [] }],
+            "input": input,
             "approvalPolicy": self.opts.approval_policy,
         });
         if let Some(m) = &self.opts.model {
@@ -259,12 +270,23 @@ impl Adapter for CodexAdapter {
     }
 }
 
+/// Pede `skills/list` da pasta e emite `commands_available`. Se o app-server recusar (versao sem o metodo,
+/// erro transitorio), so nao emite: a sessao segue sem lista e sem erro.
+async fn refresh_skills(rpc: Arc<Rpc>, translator: Arc<Mutex<Translator>>, tx: mpsc::Sender<Event>, cwd: String) {
+    let Ok(result) = rpc.request("skills/list", json!({ "cwds": [cwd] }), HANDSHAKE_TIMEOUT).await else {
+        return;
+    };
+    let event = lock(&translator).skills_loaded(&result);
+    emit(&tx, vec![event]).await;
+}
+
 async fn read_loop(
     stdout: ChildStdout,
     rpc: Arc<Rpc>,
     translator: Arc<Mutex<Translator>>,
     tx: mpsc::Sender<Event>,
     recorder: Option<Arc<Recorder>>,
+    cwd: String,
 ) {
     let mut lines = BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -281,6 +303,10 @@ async fn read_loop(
                 }
             }
             Incoming::Notification { method, params } => {
+                if method == translate::SKILLS_CHANGED {
+                    // Em tarefa propria: pedir `skills/list` aqui travaria o proprio leitor (a resposta chega por ele).
+                    tokio::spawn(refresh_skills(rpc.clone(), translator.clone(), tx.clone(), cwd.clone()));
+                }
                 let events = lock(&translator).on_notification(&method, &params);
                 emit(&tx, events).await;
             }

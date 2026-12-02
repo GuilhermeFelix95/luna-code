@@ -48,6 +48,33 @@ pub enum QuestionOutcome {
     Cancelled,
 }
 
+/// De onde a CLI diz que o comando vem. `Unknown`: a CLI não informa.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandSource {
+    /// Embutido ou empacotado na CLI.
+    Cli,
+    /// Do usuário, fora do projeto.
+    Global,
+    /// Da pasta do projeto.
+    Project,
+    Unknown,
+}
+
+/// Comando (ou skill) que a sessão aceita. A GUI o invoca sempre como texto `/name args`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommandInfo {
+    /// Sem a barra.
+    pub name: String,
+    /// Sem o sufixo de origem que a CLI acrescenta.
+    #[serde(default)]
+    pub description: String,
+    /// Dica de argumentos; `None` quando ausente ou vazia.
+    #[serde(default)]
+    pub hint: Option<String>,
+    pub source: CommandSource,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -64,6 +91,8 @@ pub enum Event {
     Status { state: State, detail: Option<String> },
     TurnFinished { ok: bool, error: Option<String> },
     ContextUsage { used: u64, limit: u64 },
+    /// Lista completa de comandos da sessão; cada evento substitui o anterior.
+    CommandsAvailable { commands: Vec<CommandInfo> },
     /// Payload original da CLI: so para depuracao e fixtures. A GUI ignora.
     Raw { cli: String, payload: Value },
 }
@@ -164,6 +193,9 @@ mod tests {
             },
             Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Dismissed },
             Event::Raw { cli: "x".into(), payload: json!({ "a": [1, 2] }) },
+            Event::CommandsAvailable {
+                commands: vec![CommandInfo { name: "review".into(), description: "d".into(), hint: None, source: CommandSource::Global }],
+            },
         ];
         for e in eventos {
             let volta: Event = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
@@ -245,5 +277,52 @@ mod tests {
     fn eventos_de_pergunta_sao_persistidos() {
         assert!(Event::QuestionRequested { id: "q1".into(), questions: vec![] }.is_persisted());
         assert!(Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Answered }.is_persisted());
+    }
+
+    /// Lista de comandos (menu «/»): formato no fio fixado (protocol.md, seção 2, "Comandos disponíveis").
+    #[test]
+    fn formato_da_lista_de_comandos_no_fio() {
+        let e = Event::CommandsAvailable {
+            commands: vec![
+                CommandInfo { name: "review".into(), description: "Revisa".into(), hint: Some("<arq>".into()), source: CommandSource::Project },
+                CommandInfo { name: "clear".into(), description: "Limpa".into(), hint: None, source: CommandSource::Cli },
+            ],
+        };
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            json!({
+                "type": "commands_available",
+                "commands": [
+                    { "name": "review", "description": "Revisa", "hint": "<arq>", "source": "project" },
+                    { "name": "clear", "description": "Limpa", "hint": null, "source": "cli" }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn origem_do_comando_nomes_no_fio() {
+        for (origem, nome) in [
+            (CommandSource::Cli, "cli"),
+            (CommandSource::Global, "global"),
+            (CommandSource::Project, "project"),
+            (CommandSource::Unknown, "unknown"),
+        ] {
+            assert_eq!(serde_json::to_value(origem).unwrap(), json!(nome));
+            assert_eq!(serde_json::from_value::<CommandSource>(json!(nome)).unwrap(), origem);
+        }
+    }
+
+    /// `hint` ausente na leitura vira `None`; `description` ausente vira vazio.
+    #[test]
+    fn comando_sem_hint_nem_descricao_le_com_padrao() {
+        let c: CommandInfo = serde_json::from_value(json!({ "name": "x", "source": "unknown" })).unwrap();
+        assert_eq!(c, CommandInfo { name: "x".into(), description: String::new(), hint: None, source: CommandSource::Unknown });
+    }
+
+    /// A lista é persistida (entra no replay para quem assina depois).
+    #[test]
+    fn lista_de_comandos_e_persistida() {
+        assert!(Event::CommandsAvailable { commands: vec![] }.is_persisted());
     }
 }
