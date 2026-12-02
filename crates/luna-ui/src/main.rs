@@ -558,6 +558,29 @@ impl LunaApp {
         cx.notify();
     }
 
+    fn start_new_session(&mut self, cli: &'static str, cx: &mut Context<Self>) {
+        if self.creating_session {
+            return;
+        }
+        let Some((wid, cwd)) = self
+            .state
+            .borrow()
+            .active_workspace()
+            .map(|w| (w.info.workspace_id.clone(), w.info.path.clone()))
+        else {
+            return;
+        };
+        self.new_cli = cli;
+        self.creating_session = true;
+        self.new_session_error = None;
+        let _ = self.cmd.send(BridgeCmd::CreateSession {
+            cli: cli.to_string(),
+            cwd,
+            workspace_id: Some(wid),
+        });
+        cx.notify();
+    }
+
     fn open_rename(&mut self, sid: String, current_title: String, window: &mut Window, cx: &mut Context<Self>) {
         self.rename_target = Some(sid);
         self.rename_input.update(cx, |inp, cx| inp.set_text(&current_title, cx));
@@ -2599,11 +2622,29 @@ impl LunaApp {
                     .child(div().flex_1().min_w_0().child(self.composer.clone()))
                     .when(turn_active, |d| {
                         let sid_int = sid.clone();
-                        d.child(btn_ghost("btn-interrupt", self.tr("Interromper", "Stop"), true, p).on_click(cx.listener(
-                            move |this, _, _, _| {
-                                let _ = this.cmd.send(BridgeCmd::Interrupt { session_id: sid_int.clone() });
-                            },
-                        )))
+                        d.child(
+                            div()
+                                .id("btn-interrupt")
+                                .flex_none()
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(7.))
+                                .bg(rgba(0xEF444424))
+                                .border_1()
+                                .border_color(p.status_error)
+                                .text_xs()
+                                .text_color(p.status_error)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .hover(move |s| s.bg(rgba(0xEF444438)))
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    let _ = this.cmd.send(BridgeCmd::Interrupt { session_id: sid_int.clone() });
+                                }))
+                                .child("■")
+                                .child(self.tr("Interromper", "Stop")),
+                        )
                     })
                     .child(
                         div()
@@ -2702,9 +2743,7 @@ impl LunaApp {
                             })
                             .when(!not_installed, |d| {
                                 d.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.new_cli = cli;
-                                    this.new_session_error = None;
-                                    cx.notify();
+                                    this.start_new_session(cli, cx);
                                 }))
                             })
                             .child(
@@ -2746,6 +2785,15 @@ impl LunaApp {
                     )
                     .child(pills);
 
+                if self.creating_session {
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!("{} ({})...", self.tr("Iniciando sessão", "Starting session"), cli_display_name(self.new_cli))),
+                    );
+                }
+
                 if let Some(err) = &self.new_session_error {
                     let (t, d) = if err.is_not_authenticated() {
                         (
@@ -2782,8 +2830,6 @@ impl LunaApp {
                     );
                 }
 
-                let start_disabled = self.creating_session || self.models_state(self.new_cli).is_not_installed();
-
                 let card = div()
                     .w(px(420.))
                     .bg(p.bg_surface)
@@ -2809,47 +2855,7 @@ impl LunaApp {
                                 cx.notify();
                             }))),
                     )
-                    .child(body)
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .px_3p5()
-                            .py_2p5()
-                            .border_t_1()
-                            .border_color(p.border_subtle)
-                            .child(btn_ghost("cancel-new-sess", self.tr("Cancelar", "Cancel"), false, p).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.modal = Modal::None;
-                                    cx.notify();
-                                },
-                            )))
-                            .child(
-                                btn_primary("start-new-sess", self.tr("Iniciar sessão", "Start session"), p)
-                                    .when(start_disabled, |d| d.opacity(0.45))
-                                    .when(!start_disabled, |d| {
-                                        d.on_click(cx.listener(|this, _, _, cx| {
-                                            let Some((wid, cwd)) = this
-                                                .state
-                                                .borrow()
-                                                .active_workspace()
-                                                .map(|w| (w.info.workspace_id.clone(), w.info.path.clone()))
-                                            else {
-                                                return;
-                                            };
-                                            this.creating_session = true;
-                                            this.new_session_error = None;
-                                            let _ = this.cmd.send(BridgeCmd::CreateSession {
-                                                cli: this.new_cli.to_string(),
-                                                cwd,
-                                                workspace_id: Some(wid),
-                                            });
-                                            cx.notify();
-                                        }))
-                                    }),
-                            ),
-                    );
+                    .child(body);
 
                 Some(div().absolute().inset_0().bg(p.modal_backdrop).flex().items_center().justify_center().child(card))
             }
