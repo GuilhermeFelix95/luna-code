@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod changes;
 mod file_editor;
 mod files;
 mod git_panel;
@@ -92,6 +93,7 @@ struct LunaApp {
     git_state: GitState,
     term_state: TerminalState,
     file_editor: FileEditorState,
+    expanded_changes: HashSet<String>,
     new_cli: &'static str,
     new_session_error: Option<CliErrorInfo>,
     creating_session: bool,
@@ -191,6 +193,7 @@ impl LunaApp {
             git_state: GitState::default(),
             term_state: TerminalState::default(),
             file_editor: FileEditorState::default(),
+            expanded_changes: HashSet::new(),
             new_cli: "claude",
             new_session_error: None,
             creating_session: false,
@@ -380,6 +383,7 @@ impl LunaApp {
                 if let Some(wid) = active_wid {
                     self.resume_workspace_sessions(&wid);
                 }
+                self.sync_right_workspace();
                 self.sync_list_len(true);
                 cx.notify();
             }
@@ -399,6 +403,7 @@ impl LunaApp {
                     st.active_workspace_id = Some(wid.clone());
                 }
                 self.resume_workspace_sessions(&wid);
+                self.sync_right_workspace();
                 self.sync_list_len(true);
                 cx.notify();
             }
@@ -472,6 +477,7 @@ impl LunaApp {
             }
             BridgeMsg::DaemonEvent { session_id, seq, event } => {
                 let mut st = self.state.borrow_mut();
+                let turn_done = matches!(event, luna_protocol::Event::TurnFinished { .. });
                 let is_selected = st.selected_session_id() == Some(session_id.as_str());
                 if let Some(s) = st.sessions.get_mut(&session_id) {
                     let prev_len = s.items.len();
@@ -479,6 +485,10 @@ impl LunaApp {
                     if is_selected {
                         let new_len = s.items.len();
                         drop(st);
+                        if turn_done {
+                            self.sync_right_workspace();
+                            self.git_state.refresh();
+                        }
                         if new_len > prev_len {
                             self.list_state.splice(prev_len..prev_len, new_len - prev_len);
                             self.list_state.scroll_to_reveal_item(new_len - 1);
@@ -494,6 +504,10 @@ impl LunaApp {
                     return;
                 }
                 drop(st);
+                if turn_done {
+                    self.sync_right_workspace();
+                    self.git_state.refresh();
+                }
                 cx.notify();
             }
             BridgeMsg::SessionClosed { session_id } => {
@@ -1729,7 +1743,131 @@ impl LunaApp {
             col = col.child(notice);
         }
 
+        if !s.info.turn_active && !s.items.is_empty() && !self.git_state.summaries.is_empty() {
+            col = col.child(self.render_changes_card(p, cx));
+        }
+
         col
+    }
+
+    fn render_changes_card(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let total_add: usize = self.git_state.summaries.iter().map(|s| s.added).sum();
+        let total_del: usize = self.git_state.summaries.iter().map(|s| s.removed).sum();
+        let count = self.git_state.summaries.len();
+        let title = if count == 1 {
+            "1 arquivo alterado".to_string()
+        } else {
+            format!("{count} arquivos alterados")
+        };
+
+        let mut card = div()
+            .w_full()
+            .max_w(tokens::CHAT_MAX_WIDTH)
+            .mt_2()
+            .rounded(px(8.))
+            .bg(p.bg_surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .overflow_hidden()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(div().text_color(p.text_muted).child(title))
+                    .when(total_add > 0, |d| {
+                        d.child(div().text_color(p.status_idle).child(format!("+{total_add}")))
+                    })
+                    .when(total_del > 0, |d| {
+                        d.child(div().text_color(p.status_error).child(format!("-{total_del}")))
+                    })
+                    .when(!self.git_state.is_repo, |d| {
+                        d.child(div().text_color(p.text_subtle).child("Snapshot local"))
+                    }),
+            );
+
+        for (idx, item) in self.git_state.summaries.iter().enumerate() {
+            let expanded = self.expanded_changes.contains(&item.rel_path);
+            let rel_toggle = item.rel_path.clone();
+            let row = div()
+                .id(("chg-row", idx))
+                .w_full()
+                .px_3()
+                .py_1p5()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .text_xs()
+                .hover(move |s| s.bg(p.bg_surface_elevated))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.expanded_changes.remove(&rel_toggle) {
+                        this.expanded_changes.insert(rel_toggle.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().text_color(p.text_subtle).child(if expanded { "▾" } else { "▸" }))
+                        .child(div().flex_none().text_color(p.text_primary).child(item.name.clone()))
+                        .child(div().min_w_0().truncate().text_color(p.text_subtle).child(item.rel_path.clone())),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when(item.added > 0, |d| {
+                            d.child(div().text_color(p.status_idle).child(format!("+{}", item.added)))
+                        })
+                        .when(item.removed > 0, |d| {
+                            d.child(div().text_color(p.status_error).child(format!("-{}", item.removed)))
+                        }),
+                );
+            card = card.child(row);
+
+            if expanded && !item.diff_lines.is_empty() {
+                let mut diff_box = div()
+                    .w_full()
+                    .max_h(px(160.))
+                    .id(("chg-diff", idx))
+                    .overflow_y_scroll()
+                    .scrollbar_width(px(5.))
+                    .bg(p.bg_code_block)
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .px_3()
+                    .py_1p5()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5();
+                for line in item.diff_lines.iter().take(60) {
+                    let lc = if line.starts_with('+') && !line.starts_with("+++") {
+                        p.status_idle
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        p.status_error
+                    } else {
+                        p.text_subtle
+                    };
+                    diff_box = diff_box.child(div().text_xs().text_color(lc).child(line.clone()));
+                }
+                card = card.child(diff_box);
+            }
+        }
+
+        div().w_full().flex().justify_center().child(card)
     }
 
     fn render_dock(&self, selected: Option<&SessionView>, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
