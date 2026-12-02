@@ -547,6 +547,8 @@ fn btn_ghost(id: &'static str, label: &str, danger: bool, p: Palette) -> gpui::S
 fn render_chat_item(
     idx: usize,
     item: &ChatItem,
+    streaming: bool,
+    lang: Lang,
     state: Rc<RefCell<AppState>>,
     p: Palette,
     cx: &mut Context<LunaApp>,
@@ -574,18 +576,12 @@ fn render_chat_item(
             .text_color(p.allow_all_text)
             .text_xs()
             .child(item.text.clone()),
-        ItemKind::Reasoning => render_compact_row(
-            idx,
-            "Raciocinio",
-            &item.text,
-            if item.expanded { "recolher" } else { "expandir" },
-            false,
-            item.expanded,
-            &item.text,
-            state,
-            p,
-            cx,
-        ),
+        ItemKind::Reasoning => {
+            if item.text.trim().is_empty() && !streaming {
+                return div().into_any_element();
+            }
+            render_reasoning_row(idx, item, streaming, lang, state, p, cx)
+        }
         ItemKind::Tool { name, status } => {
             let body = if item.text.is_empty() { item.detail.clone() } else { item.text.clone() };
             render_compact_row(idx, name, &item.detail, status, status == "completed", item.expanded, &body, state, p, cx)
@@ -593,6 +589,65 @@ fn render_chat_item(
     };
 
     div().w_full().py_1p5().child(row).into_any_element()
+}
+
+fn render_reasoning_row(
+    idx: usize,
+    item: &ChatItem,
+    streaming: bool,
+    lang: Lang,
+    state: Rc<RefCell<AppState>>,
+    p: Palette,
+    cx: &mut Context<LunaApp>,
+) -> gpui::Div {
+    let label = match (streaming, lang) {
+        (true, Lang::PtBr) => "Pensando...",
+        (true, Lang::En) => "Thinking...",
+        (false, Lang::PtBr) => "Raciocínio",
+        (false, Lang::En) => "Reasoning",
+    };
+    let chevron = if item.expanded { "▾" } else { "▸" };
+    let trigger = div()
+        .id(("reasoning-head", idx))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(p.text_muted)
+        .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
+        .on_click(cx.listener(move |_, _: &gpui::ClickEvent, _, cx| {
+            if let Some(s) = state.borrow_mut().selected_mut()
+                && let Some(it) = s.items.get_mut(idx)
+            {
+                it.expanded = !it.expanded;
+            }
+            cx.notify();
+        }))
+        .child(div().text_color(p.text_subtle).child(chevron))
+        .when(streaming, |d| d.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(p.status_working)))
+        .child(label);
+
+    let mut wrap = div().flex().flex_col().items_start().child(trigger);
+    if item.expanded && !item.text.trim().is_empty() {
+        wrap = wrap.child(
+            div()
+                .w_full()
+                .mt_1p5()
+                .ml(px(5.))
+                .pl_3()
+                .py_0p5()
+                .border_l_2()
+                .border_color(p.border_hover)
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(item.text.clone()),
+        );
+    }
+    wrap
 }
 
 fn render_readonly_item(item: &ChatItem, p: Palette) -> gpui::Div {
@@ -619,14 +674,18 @@ fn render_readonly_item(item: &ChatItem, p: Palette) -> gpui::Div {
             .text_color(p.text_subtle)
             .text_xs()
             .child(item.text.clone()),
-        ItemKind::Reasoning => div()
-            .px_2p5()
-            .py_1()
-            .rounded(px(6.))
-            .bg(p.bg_surface)
-            .text_xs()
-            .text_color(p.text_subtle)
-            .child(format!("Raciocinio: {}", item.text)),
+        ItemKind::Reasoning => {
+            if item.text.trim().is_empty() {
+                div()
+            } else {
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(p.text_subtle)
+                    .child("▸ Raciocínio")
+            }
+        }
         ItemKind::Tool { name, status } => div()
             .px_2p5()
             .py_1()
@@ -1432,7 +1491,16 @@ impl LunaApp {
                 self.list_state.clone(),
                 cx.processor(move |this, idx, _, cx| {
                     let st_b = this.state.borrow();
-                    let item = st_b.selected().and_then(|sv| sv.items.get(idx)).cloned();
+                    let (item, streaming) = match st_b.selected() {
+                        Some(sv) => {
+                            let it = sv.items.get(idx).cloned();
+                            let streaming = sv.info.turn_active
+                                && it.as_ref().is_some_and(|m: &ChatItem| m.kind == ItemKind::Reasoning)
+                                && !sv.items[idx + 1..].iter().any(|m| m.kind == ItemKind::Assistant);
+                            (it, streaming)
+                        }
+                        None => (None, false),
+                    };
                     drop(st_b);
                     let Some(it) = item else {
                         return div().into_any_element();
@@ -1444,6 +1512,8 @@ impl LunaApp {
                         .child(div().w_full().max_w(tokens::CHAT_MAX_WIDTH).child(render_chat_item(
                             idx,
                             &it,
+                            streaming,
+                            this.prefs.lang,
                             this.state.clone(),
                             p,
                             cx,

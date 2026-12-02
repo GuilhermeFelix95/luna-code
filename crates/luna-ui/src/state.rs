@@ -114,14 +114,14 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
             if role == Role::User {
                 return;
             }
-            if let Some(existing) = items.iter_mut().find(|m| m.id == id) {
+            let kind = match role {
+                Role::Reasoning => ItemKind::Reasoning,
+                Role::System => ItemKind::System,
+                _ => ItemKind::Assistant,
+            };
+            if let Some(existing) = items.iter_mut().find(|m| m.id == id && m.kind == kind) {
                 existing.text.push_str(&text);
             } else {
-                let kind = match role {
-                    Role::Reasoning => ItemKind::Reasoning,
-                    Role::System => ItemKind::System,
-                    _ => ItemKind::Assistant,
-                };
                 items.push(ChatItem { id, kind, text, detail: String::new(), expanded: false });
             }
         }
@@ -150,14 +150,14 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
                 }
                 return;
             }
-            if let Some(existing) = items.iter_mut().find(|m| m.id == id) {
+            let kind = match role {
+                Role::Reasoning => ItemKind::Reasoning,
+                Role::System => ItemKind::System,
+                _ => ItemKind::Assistant,
+            };
+            if let Some(existing) = items.iter_mut().find(|m| m.id == id && m.kind == kind) {
                 existing.text = text;
             } else {
-                let kind = match role {
-                    Role::Reasoning => ItemKind::Reasoning,
-                    Role::System => ItemKind::System,
-                    _ => ItemKind::Assistant,
-                };
                 items.push(ChatItem { id, kind, text, detail: String::new(), expanded: false });
             }
         }

@@ -19,7 +19,7 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 - **Cabeçalho (`44 px`, estilo Herdr):** sem título de conversa nem caminho; exibe apenas as **abas/cards das CLIs** com seus ícones oficiais e um botão **`+`** (somente ícone) à direita para abrir um agente na pasta atual.
 - **Stream de mensagens (`max-width: 680 px`, virtualizado com `ListState`):**
   - **Empty state:** ícone da Lua Crescente, CLI + workspace atual e atalhos quando não há mensagens.
-  - **Usuário / Assistente / Raciocínio / Ferramentas:** usuário em bloco discreto à direita; assistente sem caixa; raciocínio e ferramentas recolhidos por padrão e expansíveis por clique.
+  - **Usuário / Assistente / Raciocínio / Ferramentas:** usuário em bloco discreto à direita; assistente sem caixa; raciocínio em bloco minimalista recolhido por padrão (`▸ Pensando...` com indicador ativo durante o turno e `▸ Raciocínio` após finalizar, sem preview no cabeçalho, expandindo em texto com borda lateral sutil à esquerda; oculto se vazio); ferramentas recolhidas por padrão e expansíveis por clique.
 - **Dock inferior (`max-width: 680 px`):**
   - **Card de permissão** fixo acima do composer quando houver pedido pendente.
   - **Composer** com balões ancorados para **Modelo** (lista vinda de `models.list` do daemon, não descoberta pela UI; com scroll e sem opção "Padrão") e **Effort** (`low`, `medium`, `high`), além do botão **Pedir aprovação / Permitir tudo**.
