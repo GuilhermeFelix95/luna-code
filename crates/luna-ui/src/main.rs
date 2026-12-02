@@ -3117,7 +3117,9 @@ impl LunaApp {
         let sid_skip = session_id.to_string();
         let qid_skip = question_id.clone();
 
+        // Cabeçalho fixo (flex_none): o badge trunca em 1 linha dentro de 180 px; contador e Ignorar não encolhem.
         let header = div()
+            .flex_none()
             .flex()
             .items_center()
             .justify_between()
@@ -3127,8 +3129,12 @@ impl LunaApp {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .flex_1()
+                    .min_w_0()
                     .child(
                         div()
+                            .max_w(px(180.))
+                            .min_w_0()
                             .px_2()
                             .py_0p5()
                             .rounded(px(5.))
@@ -3136,11 +3142,13 @@ impl LunaApp {
                             .text_size(px(11.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(p.allow_all_text)
+                            .truncate()
                             .child(badge),
                     )
                     .when(total > 1, |d| {
                         d.child(
                             div()
+                                .flex_none()
                                 .text_size(px(11.))
                                 .text_color(p.text_subtle)
                                 .child(format!("{} / {}", step + 1, total)),
@@ -3150,6 +3158,7 @@ impl LunaApp {
             .child(
                 div()
                     .id("q-skip")
+                    .flex_none()
                     .px_2()
                     .py_0p5()
                     .rounded(px(5.))
@@ -3188,6 +3197,7 @@ impl LunaApp {
                     .text_size(px(13.))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(p.text_primary)
+                    .line_clamp(6)
                     .child(q_cur.question.clone()),
             );
 
@@ -3239,6 +3249,7 @@ impl LunaApp {
                                     .text_size(px(12.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(p.text_primary)
+                                    .line_clamp(2)
                                     .child(opt.label.clone()),
                             )
                             .when(!opt.description.is_empty(), |d| {
@@ -3246,6 +3257,7 @@ impl LunaApp {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(p.text_muted)
+                                        .line_clamp(3)
                                         .child(opt.description.clone()),
                                 )
                             }),
@@ -3309,7 +3321,8 @@ impl LunaApp {
             );
         }
 
-        card = card.child(opts_col);
+        // Lista de opções + "Outro..." + campo: até 320 px, com rolagem. Fora dela ficam cabeçalho e rodapé.
+        card = card.child(div().id("q-opts-scroll").max_h(px(320.)).overflow_y_scroll().child(opts_col));
 
         let sid_sub = session_id.to_string();
         let qid_sub = question_id;
@@ -3317,7 +3330,7 @@ impl LunaApp {
         let qs_all = questions;
         let is_last = step + 1 >= total;
 
-        let mut footer = div().flex().items_center().justify_between().pt_1();
+        let mut footer = div().flex_none().flex().items_center().justify_between().pt_1();
         if step > 0 {
             let (sid_back, key_back) = (sid_sub.clone(), key_sub.clone());
             footer = footer.child(btn_ghost("q-back", self.tr("Voltar", "Back"), true, p).on_click(cx.listener(
@@ -3341,6 +3354,8 @@ impl LunaApp {
         footer = footer.child(
             div()
                 .id("q-submit")
+                .flex_none()
+                .whitespace_nowrap()
                 .px_3()
                 .py_1p5()
                 .rounded(px(6.))

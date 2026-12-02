@@ -169,6 +169,13 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 - **Outro...** como última opção, com o mesmo marcador. Ativa, mostra o campo de texto abaixo (placeholder `Escreva sua resposta...`).
 - Rodapé: **Voltar** à esquerda (só a partir do 2º passo); à direita **Próxima** ou, no último passo, **Enviar resposta**.
 
+**Limites de texto e altura** (aprovado pelo usuário em 2026-12-02, pacote Confortável). Truncamento só na UI: o protocolo e o adaptador enviam o texto inteiro, e a resposta é por índice.
+- Badge: largura máxima 180 px, 1 linha, com reticências. Nunca decide a largura do cabeçalho.
+- Texto da pergunta: até 6 linhas, corte limpo (sem reticências; o `line_clamp` do gpui 0.2.2 não as desenha).
+- Rótulo da opção: até 2 linhas. Descrição da opção: até 3 linhas.
+- Lista de opções (incluindo **Outro...** e o campo de texto): altura máxima 320 px, com rolagem vertical.
+- Cabeçalho (badge, contador, **Ignorar**) e rodapé (**Voltar**, **Próxima** / **Enviar resposta**) fixos, fora da área de rolagem. Os botões não encolhem nem mudam de largura por causa do texto.
+
 **Estados:**
 - Botão de avanço desabilitado (fundo `bg_surface_elevated`, texto `text_subtle`, sem cursor de clique) enquanto o passo não tem resposta.
 - Seleção única: escolher uma opção substitui a do passo; escolher **Outro...** remove a opção e ativa o campo.
@@ -196,7 +203,9 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 | Rodapé, último passo | Enviar resposta | Submit answer |
 | Linha de permissão genérica (com **Permitir**; não aparece para `AskUserQuestion`, ver acima) | Negar | Deny |
 
-**Pendências conhecidas (fora desta revisão):** o card não trunca texto vindo da CLI (regra do `CLAUDE.md` do projeto); o card usa `question_requested`/`question.respond` (E7).
+**Decisão (usuário, 2026-12-02):** texto de várias linhas (pergunta, rótulo e descrição) usa corte limpo, sem reticências; só o badge (1 linha) as tem.
+
+**Pendências conhecidas (fora desta revisão):** verificação visual dos limites na GUI. O card usa `question_requested`/`question.respond` (E7).
 
 **Débitos documentados (fora desta revisão, sem correção):**
 - P7.1: o fim do turno não limpa `questions` nem `perms` do tradutor Claude (`TurnFinished`). O estado do card zera no `turn_finished` (ver acima), mas a pergunta pendente do tradutor pode continuar e reabrir o card com seletor vazio.
