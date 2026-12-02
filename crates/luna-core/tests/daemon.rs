@@ -516,6 +516,19 @@ async fn shutdown_fecha_as_sessoes_avisa_e_libera_o_endpoint() {
         }
     }
     assert!(avisado, "os assinantes recebem session.closed no shutdown");
-    // O endpoint ficou livre: um novo daemon pode subir.
-    let _novo = luna_ipc::Listener::bind(&d.endpoint).expect("o endpoint deveria estar livre");
+    // O endpoint ficou livre: um novo daemon pode subir. No Windows o named pipe so some quando
+    // o cliente solta a instancia conectada; por isso soltamos `c`/`n` e tentamos por ate 5 s.
+    drop(c);
+    drop(n);
+    let inicio = std::time::Instant::now();
+    let _novo = loop {
+        match luna_ipc::Listener::bind(&d.endpoint) {
+            Ok(l) => break l,
+            Err(e) if inicio.elapsed() < Duration::from_secs(5) => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("o endpoint deveria estar livre: {e}"),
+        }
+    };
 }
