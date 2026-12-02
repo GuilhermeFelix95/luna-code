@@ -262,7 +262,7 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 > Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção B). A escolha de um item cria card (P10), não insere texto.
 
 **Abertura e filtro:**
-- Abre quando o texto do campo começa com `/` e ainda não tem espaço. Filtra por nome e por descrição, sem diferenciar maiúsculas.
+- Abre quando o texto do campo começa com `/` e ainda não tem espaço. Filtra por nome e por descrição, sem diferenciar maiúsculas. Com filtro, dentro de cada grupo a ordem é: nome igual ao filtro, nome que começa com o filtro, nome que contém o filtro, e só a descrição contém; em cada faixa vale a ordem original. Sem filtro, ordem original. *(decisão do usuário)*
 - Abre acima do composer, com a largura do composer, altura máxima de 260 px e rolagem interna. Raio 10 px, fundo `bg-elev`, borda `border-hover`, sombra.
 - Fecha com Esc (volta a abrir quando o texto mudar), ao escolher um item ou quando o texto ganha espaço.
 
