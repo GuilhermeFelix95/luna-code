@@ -485,6 +485,11 @@ pub fn larguras_colunas(header: &[StyledTextData], rows: &[Vec<StyledTextData>])
         .collect()
 }
 
+/// Largura da tabela: soma das colunas (bordas internas de 1 px entram no padding da célula).
+pub fn largura_total(larguras: &[f32]) -> f32 {
+    larguras.iter().sum()
+}
+
 fn render_tabela(aligns: &[ColAlign], header: &[StyledTextData], rows: &[Vec<StyledTextData>], p: Palette) -> gpui::Div {
     let larguras = larguras_colunas(header, rows);
     let celula = |d: Option<&StyledTextData>, c: usize, cabecalho: bool, ultima_linha: bool| {
@@ -522,7 +527,9 @@ fn render_tabela(aligns: &[ColAlign], header: &[StyledTextData], rows: &[Vec<Sty
         }
         l
     };
-    let mut corpo = div().flex().flex_col().flex_none().child(linha(header, true, rows.is_empty()));
+    // Largura explícita: o gpui calcula a área rolável pelos filhos diretos da caixa; sem isso o corpo
+    // encolhe junto com a caixa e só as células transbordam (nada para rolar).
+    let mut corpo = div().w(px(largura_total(&larguras))).flex().flex_col().flex_none().child(linha(header, true, rows.is_empty()));
     for (i, r) in rows.iter().enumerate() {
         corpo = corpo.child(linha(r, false, i + 1 == rows.len()));
     }
@@ -704,5 +711,17 @@ Depois");
 | 1 |
 ", crate::tokens::Palette::dark());
         assert!(matches!(blocks[0], MdBlock::Table { .. }));
+    }
+
+    #[test]
+    fn largura_total_soma_as_colunas_para_haver_area_rolavel() {
+        let blocks = parse_blocks(&format!("| a | b | c |
+|---|---|---|
+| {} | {} | {} |
+", "x".repeat(60), "y".repeat(60), "z".repeat(60)));
+        let (_, header, rows) = cel(&blocks);
+        let w = larguras_colunas(header, rows);
+        assert_eq!(largura_total(&w), w[0] + w[1] + w[2]);
+        assert!(largura_total(&w) > 680., "tabela larga passa da coluna do chat: {}", largura_total(&w));
     }
 }
