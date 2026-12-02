@@ -3,6 +3,7 @@
 use crate::{
     icons::icon,
     prefs::Lang,
+    syntax,
     terminal::TerminalEvent,
     tokens::Palette,
     LunaApp,
@@ -278,10 +279,11 @@ impl LunaApp {
                 let prefix = if is_dir {
                     if entry.expanded { "▾ " } else { "▸ " }
                 } else {
-                    "  "
+                    ""
                 };
                 let label = format!("{prefix}{}", entry.name);
                 let indent = px(8. + (entry.depth as f32) * 14.);
+                let badge = (!is_dir).then(|| syntax::file_badge(&entry.name));
 
                 tree = tree.child(
                     div()
@@ -292,6 +294,9 @@ impl LunaApp {
                         .py_1()
                         .rounded(px(5.))
                         .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .text_xs()
                         .text_color(if is_sel || is_dir { p.text_primary } else { p.text_muted })
                         .when(is_sel, |d| d.bg(p.bg_surface_elevated))
@@ -305,6 +310,18 @@ impl LunaApp {
                                 this.open_file_split(&path, cx);
                             }
                         }))
+                        .when_some(badge, |d, (tag, fg, bg)| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px_1()
+                                    .rounded(px(3.))
+                                    .bg(bg)
+                                    .text_size(px(9.))
+                                    .text_color(fg)
+                                    .child(tag),
+                            )
+                        })
                         .child(div().min_w_0().truncate().child(label)),
                 );
             }
