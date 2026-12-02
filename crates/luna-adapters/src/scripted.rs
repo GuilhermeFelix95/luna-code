@@ -125,6 +125,9 @@ impl Adapter for ScriptedAdapter {
             let _ = tx.send(Event::Status { state: State::Idle, detail: None }).await;
             running.store(false, Ordering::SeqCst);
         });
+        // Como uma CLI real (escrita no stdin), cede o controle antes de devolver: os eventos do turno podem ser
+        // gravados antes de `prompt` voltar ao chamador. Sem isto a ordem de chamada nao se manifesta.
+        tokio::task::yield_now().await;
         Ok(())
     }
 

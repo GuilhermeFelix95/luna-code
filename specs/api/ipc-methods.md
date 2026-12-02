@@ -58,7 +58,8 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 ### `session.prompt`
 - Params: `{ session_id: string, text: string }` · Result: `{ ok: true }`
 - Retorna assim que a CLI aceita o prompt; o andamento vem pelos eventos.
-- Erros: `-32001` (sessão desconhecida), `-32005` (já existe um turno em andamento nessa sessão; um prompt por vez).
+- A mensagem do usuário é gravada no log (`message_final`, `role: user`) **antes** de a CLI receber o prompt. Se a CLI recusar (`-32003`), a mensagem **permanece** no log e no histórico, sem `status: working` nem `turn_finished` para ela; `turn_active` volta a `false` e a sessão aceita outro prompt. O título automático, se a sessão ainda não tinha, também fica. Reenviar o mesmo texto gera outra mensagem.
+- Erros: `-32001` (sessão desconhecida), `-32005` (já existe um turno em andamento nessa sessão; um prompt por vez), `-32003` (a CLI recusou ou falhou; a mensagem fica no log, ver acima).
 
 ### `session.interrupt`
 - Params: `{ session_id }` · Result: `{ ok: true }` · Erro `-32001`.
@@ -112,7 +113,7 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 - A resposta **sempre chega antes** da primeira notificação `event`. Depois dela o daemon envia a notificação `event` para cada evento persistido com `seq > from` (o histórico) e segue ao vivo, **sem lacunas e sem duplicatas** nos persistidos. Os voláteis (`message_delta`, `raw`) chegam ao vivo com `seq: null`; se há mensagem em andamento, o acumulado dela vem como um `message_delta` logo após o histórico.
 - `truncated: true` quando `from + 1 < first_seq`: o histórico antigo já foi descartado pela rotação (limite de 50.000 eventos por sessão; database/schema.md); o cliente recebe a partir de `first_seq`.
 - Erros: `-32001`, `-32007` (esta conexão já assina essa sessão).
-- Assinatura vale para a conexão e termina quando ela fecha, na `events.unsubscribe` ou na `events.lagged`.
+- Assinatura vale para a conexão e termina quando ela fecha, na `events.unsubscribe` ou na `events.lagged`. Depois de `events.lagged`, reassinar na mesma conexão é aceito de imediato, sem `-32007`.
 
 ### `events.unsubscribe`
 - Params: `{ session_id }` · Result: `{ ok: true }` (também quando não havia assinatura).

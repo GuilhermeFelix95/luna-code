@@ -164,7 +164,10 @@ async fn fechar_o_cliente_nao_encerra_a_sessao_e_outro_cliente_reanexa() {
         sid = s.session_id;
         a.events_subscribe(&sid, 0).await.unwrap();
         a.session_prompt(&sid, "x").await.unwrap();
-        vistos_pelo_primeiro = events_until(&mut na, is_permission_request).await;
+        // Espera o `status: waiting_permission`, que o adaptador emite logo depois do pedido e antes de bloquear na
+        // decisao. Parar no pedido deixava o log ainda mudando: `session.list` e `events.subscribe` podiam ler antes
+        // ou depois desse evento, e o historico do reanexar nao batia com o `last_seq` lido.
+        vistos_pelo_primeiro = events_until(&mut na, |e| matches!(e, Event::Status { state: State::WaitingPermission, .. })).await;
         // O cliente A sai com o turno parado na permissao.
     }
     let (b, mut nb) = connect(&d).await;
@@ -172,8 +175,7 @@ async fn fechar_o_cliente_nao_encerra_a_sessao_e_outro_cliente_reanexa() {
     assert_eq!(lista.len(), 1, "a sessao sobreviveu");
     assert_eq!(lista[0].pending_permission.as_ref().map(|p| p.id.as_str()), Some("0"), "o pedido continua pendente");
 
-    // O cliente B recebe o historico exatamente como o A viu (e mais o que o A ainda nao leu: depois do
-    // pedido de permissao vem o `status: waiting_permission`), alem do delta acumulado da mensagem em andamento...
+    // O cliente B recebe o historico exatamente como o A viu, alem do delta acumulado da mensagem em andamento...
     let sub = b.events_subscribe(&sid, 0).await.unwrap();
     assert_eq!(sub.replaying, lista[0].last_seq, "o historico inteiro e reenviado");
     let historico = events_until(&mut nb, |e| matches!(e, Event::Status { state: State::WaitingPermission, .. })).await;
@@ -318,18 +320,36 @@ async fn cliente_lento_recebe_lagged_e_se_recupera() {
     assert_eq!(recebidos.last().copied(), Some(last), "last_seq do lagged = ultimo seq entregue");
     assert_contiguous_u64(&recebidos);
 
-    // Recupera: reassina a partir do ultimo seq recebido e le ate o fim do turno.
-    c.events_subscribe(&s.session_id, last).await.unwrap();
+    // Recupera: reassina a partir do ultimo seq recebido e le ate o fim do turno. O flood pode ainda estar
+    // em andamento quando a nova assinatura comeca; nesse caso o canal ao vivo estoura de novo e o daemon
+    // manda outro `events.lagged`. O protocolo manda reassinar a partir do ultimo seq entregue, entao repete.
     let mut resto: Vec<u64> = vec![];
-    loop {
-        let m = timeout(Duration::from_secs(60), n.recv()).await.expect("travou na recuperacao").unwrap().parse();
-        if let ServerMessage::Event(e) = m {
-            let fim = matches!(e.event, Event::TurnFinished { .. });
-            if let Some(seq) = e.seq {
-                resto.push(seq);
-            }
-            if fim {
-                break;
+    let mut de = last;
+    let mut assinaturas = 0;
+    'recuperacao: loop {
+        // Teto: cada `events.lagged` na recuperacao gera uma nova assinatura. Passar de 20 significa que o cliente
+        // nunca alcanca o fluxo, e o teste falha em vez de travar.
+        assinaturas += 1;
+        assert!(assinaturas <= 20, "mais de 20 assinaturas na recuperacao (ultimo seq entregue: {de})");
+        c.events_subscribe(&s.session_id, de).await.unwrap();
+        loop {
+            let m = timeout(Duration::from_secs(60), n.recv()).await.expect("travou na recuperacao").unwrap().parse();
+            match m {
+                ServerMessage::Event(e) => {
+                    let fim = matches!(e.event, Event::TurnFinished { .. });
+                    if let Some(seq) = e.seq {
+                        resto.push(seq);
+                    }
+                    if fim {
+                        break 'recuperacao;
+                    }
+                }
+                ServerMessage::EventsLagged(l) => {
+                    assert_eq!(l.last_seq, resto.last().copied().unwrap_or(de), "last_seq do lagged na recuperacao");
+                    de = l.last_seq;
+                    break;
+                }
+                other => panic!("inesperado na recuperacao: {other:?}"),
             }
         }
     }
