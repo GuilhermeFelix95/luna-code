@@ -188,11 +188,6 @@ fn batch_counts_prepara_so_nao_preparados_sem_conflito() {
 }
 
 #[test]
-fn untracked_warning_usa_o_texto_da_spec() {
-    assert_eq!(untracked_warning(3), "Apaga 3 arquivo(s) não rastreado(s).");
-}
-
-#[test]
 fn push_e_pull_nunca_usam_forca() {
     let args: Vec<&str> = push_args().iter().chain(pull_args()).copied().collect();
     for a in &args {

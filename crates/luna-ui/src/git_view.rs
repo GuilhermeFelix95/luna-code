@@ -116,7 +116,7 @@ impl LunaApp {
 
     /// Refaz a lista achatada quando ela muda. `reset` só acontece nesse caso: a lista mede os itens.
     fn sincroniza_filas_git(&mut self) {
-        let novas = filas(&self.git_state.files, &self.git_state.recolhidas, &self.git_state.confirmacao);
+        let novas = filas(&self.git_state.files, &self.git_state.recolhidas);
         if novas != self.git_ui.filas {
             // `reset` zera a rolagem: guarda o item do topo e volta a ele, limitado ao novo tamanho.
             let topo = self.git_ui.list.logical_scroll_top();
@@ -289,7 +289,6 @@ impl LunaApp {
         match self.git_ui.filas.get(ix).cloned() {
             Some(Fila::Cabecalho { secao, total }) => self.render_git_secao(secao, total, p, cx),
             Some(Fila::Arquivo(i)) => self.render_git_arquivo(i, p, cx),
-            Some(Fila::Aviso(n)) => self.render_git_aviso(n, p),
             None => div().into_any_element(),
         }
     }

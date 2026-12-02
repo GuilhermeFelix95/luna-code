@@ -3,7 +3,7 @@
 
 use crate::{
     git_ops::{GitFile, CODE_CONFLICT, CODE_UNTRACKED},
-    git_selection::{Alvo, Confirmacao, Recolhidas},
+    git_selection::Recolhidas,
 };
 
 /// Seções do painel, na ordem da tela. Conflitos só aparece quando há conflito.
@@ -35,12 +35,10 @@ pub enum Fila {
     Cabecalho { secao: Secao, total: usize },
     /// Índice em `GitState::files`.
     Arquivo(usize),
-    /// Aviso da confirmação de descarte: `Apaga {N} arquivo(s) não rastreado(s).`
-    Aviso(usize),
 }
 
-/// Monta a lista achatada: cabeçalhos, linhas das seções abertas e avisos de confirmação.
-pub fn filas(files: &[GitFile], recolhidas: &Recolhidas, confirmacao: &Confirmacao) -> Vec<Fila> {
+/// Monta a lista achatada: cabeçalhos e linhas das seções abertas.
+pub fn filas(files: &[GitFile], recolhidas: &Recolhidas) -> Vec<Fila> {
     let mut out = Vec::with_capacity(files.len() + Secao::ORDEM.len());
     for secao in Secao::ORDEM {
         let indices: Vec<usize> = (0..files.len()).filter(|&i| secao_de(&files[i]) == secao).collect();
@@ -48,24 +46,11 @@ pub fn filas(files: &[GitFile], recolhidas: &Recolhidas, confirmacao: &Confirmac
             continue;
         }
         out.push(Fila::Cabecalho { secao, total: indices.len() });
-        if let (Secao::Alteracoes, Some(Alvo::Tudo)) = (secao, confirmacao.alvo()) {
-            let nao_rastreados = indices.iter().filter(|&&i| files[i].code == CODE_UNTRACKED).count();
-            if nao_rastreados > 0 {
-                out.push(Fila::Aviso(nao_rastreados));
-            }
-        }
         if recolhidas.esta(secao) {
             continue;
         }
         for i in indices {
             out.push(Fila::Arquivo(i));
-            if let Some(Alvo::Arquivo { path, staged }) = confirmacao.alvo()
-                && files[i].path == *path
-                && files[i].staged == *staged
-                && files[i].code == CODE_UNTRACKED
-            {
-                out.push(Fila::Aviso(1));
-            }
         }
     }
     out
@@ -120,7 +105,6 @@ pub fn tooltip_status(letra: &str) -> Option<(&'static str, &'static str)> {
 mod tests {
     use super::*;
     use crate::git_ops::CODE_CONFLICT;
-    use crate::git_selection::Alvo;
 
     fn arq(path: &str, code: &str, staged: bool) -> GitFile {
         GitFile { path: path.into(), code: code.into(), staged }
@@ -189,7 +173,7 @@ mod tests {
     #[test]
     fn filas_omite_conflitos_quando_nao_ha() {
         let files = vec![arq("p", "M", true), arq("a", "M", false)];
-        let f = filas(&files, &Recolhidas::default(), &Confirmacao::default());
+        let f = filas(&files, &Recolhidas::default());
         assert_eq!(
             f,
             vec![
@@ -204,7 +188,7 @@ mod tests {
     #[test]
     fn filas_mostra_conflitos_por_ultimo_e_seção_vazia_com_contagem_zero() {
         let files = vec![arq("c", CODE_CONFLICT, false)];
-        let f = filas(&files, &Recolhidas::default(), &Confirmacao::default());
+        let f = filas(&files, &Recolhidas::default());
         assert_eq!(f[0], Fila::Cabecalho { secao: Secao::Preparadas, total: 0 });
         assert_eq!(f[1], Fila::Cabecalho { secao: Secao::Alteracoes, total: 0 });
         assert_eq!(f[2], Fila::Cabecalho { secao: Secao::Conflitos, total: 1 });
@@ -216,32 +200,9 @@ mod tests {
         let files = vec![arq("a", "M", false)];
         let mut r = Recolhidas::default();
         r.alterna(Secao::Alteracoes);
-        let f = filas(&files, &r, &Confirmacao::default());
+        let f = filas(&files, &r);
         // Preparadas (vazia, sem linhas) e Alterações (recolhida): só os dois cabeçalhos.
         assert_eq!(f.len(), 2);
         assert_eq!(f[1], Fila::Cabecalho { secao: Secao::Alteracoes, total: 1 });
-    }
-
-    #[test]
-    fn filas_aviso_do_descarte_tudo_conta_so_nao_rastreados_de_alteracoes() {
-        let files = vec![arq("n.txt", "?", false), arq("m.rs", "M", false), arq("p.rs", "?", true)];
-        let mut c = Confirmacao::default();
-        c.clique(Alvo::Tudo);
-        let f = filas(&files, &Recolhidas::default(), &c);
-        assert!(f.contains(&Fila::Aviso(1)), "um não rastreado em Alterações");
-        assert!(!f.contains(&Fila::Aviso(2)), "o não rastreado preparado não entra");
-    }
-
-    #[test]
-    fn filas_aviso_do_descarte_de_um_arquivo_so_para_nao_rastreado() {
-        let files = vec![arq("n.txt", "?", false), arq("m.rs", "M", false)];
-        let mut c = Confirmacao::default();
-        c.clique(Alvo::Arquivo { path: "n.txt".into(), staged: false });
-        let f = filas(&files, &Recolhidas::default(), &c);
-        let pos = f.iter().position(|x| *x == Fila::Arquivo(0)).expect("linha do arquivo");
-        assert_eq!(f[pos + 1], Fila::Aviso(1));
-        c.clique(Alvo::Arquivo { path: "m.rs".into(), staged: false });
-        let f = filas(&files, &Recolhidas::default(), &c);
-        assert!(!f.iter().any(|x| matches!(x, Fila::Aviso(_))), "rastreado não mostra aviso de apagar");
     }
 }
