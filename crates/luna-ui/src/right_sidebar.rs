@@ -1,6 +1,7 @@
 //! Sidebar direita: rail de icones (44 px) + painel expansivel (Arquivos, Git, Terminal).
 
 use crate::{
+    diff_view,
     icons::icon,
     prefs::Lang,
     syntax,
@@ -430,32 +431,7 @@ impl LunaApp {
         let mut col = div().flex_1().min_h_0().flex().flex_col().child(list_box);
 
         if !self.git_state.diff_lines.is_empty() {
-            let mut diff_box = div()
-                .id("git-diff-scroll")
-                .flex_none()
-                .h(px(170.))
-                .overflow_y_scroll()
-                .scrollbar_width(px(5.))
-                .border_t_1()
-                .border_color(p.border_subtle)
-                .bg(p.bg_code_block)
-                .p_2()
-                .flex()
-                .flex_col()
-                .gap_0p5();
-            for line in &self.git_state.diff_lines {
-                let lc = if line.starts_with('+') && !line.starts_with("+++") {
-                    p.status_idle
-                } else if line.starts_with('-') && !line.starts_with("---") {
-                    p.status_error
-                } else if line.starts_with("@@") {
-                    p.text_bold_accent
-                } else {
-                    p.text_subtle
-                };
-                diff_box = diff_box.child(div().text_xs().text_color(lc).child(line.clone()));
-            }
-            col = col.child(diff_box);
+            col = col.child(diff_view::render_diff_lines("git-diff-scroll", &self.git_state.diff_lines, px(180.), p));
         }
 
         if self.git_state.is_repo {

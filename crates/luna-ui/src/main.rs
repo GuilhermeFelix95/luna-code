@@ -6,6 +6,7 @@
 mod anim;
 mod bridge;
 mod changes;
+mod diff_view;
 mod file_editor;
 mod files;
 mod git_panel;
@@ -2293,32 +2294,12 @@ impl LunaApp {
             card = card.child(row);
 
             if expanded && !item.diff_lines.is_empty() {
-                let mut diff_box = div()
-                    .w_full()
-                    .max_h(px(160.))
-                    .id(("chg-diff", idx))
-                    .overflow_y_scroll()
-                    .scrollbar_width(px(5.))
-                    .bg(p.bg_code_block)
-                    .border_t_1()
-                    .border_b_1()
-                    .border_color(p.border_subtle)
-                    .px_3()
-                    .py_1p5()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5();
-                for line in item.diff_lines.iter().take(60) {
-                    let lc = if line.starts_with('+') && !line.starts_with("+++") {
-                        p.status_idle
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        p.status_error
-                    } else {
-                        p.text_subtle
-                    };
-                    diff_box = diff_box.child(div().text_xs().text_color(lc).child(line.clone()));
-                }
-                card = card.child(diff_box);
+                card = card.child(diff_view::render_diff_lines(
+                    format!("chg-diff-{idx}"),
+                    &item.diff_lines,
+                    px(180.),
+                    p,
+                ));
             }
         }
 
