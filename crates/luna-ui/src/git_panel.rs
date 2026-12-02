@@ -1,5 +1,6 @@
 //! Painel Git da sidebar direita: branch, status, diff colorido, stage e commit.
 
+use crate::changes::{FileDiffSummary, WorkspaceSnapshot};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -18,9 +19,11 @@ pub struct GitState {
     pub is_repo: bool,
     pub branch: String,
     pub files: Vec<GitFile>,
+    pub summaries: Vec<FileDiffSummary>,
     pub selected: Option<(String, bool)>,
     pub diff_lines: Vec<String>,
     pub feedback: Option<String>,
+    snapshot: WorkspaceSnapshot,
 }
 
 impl GitState {
@@ -33,6 +36,7 @@ impl GitState {
         self.selected = None;
         self.diff_lines.clear();
         self.feedback = None;
+        self.snapshot.sync_root(root);
         self.refresh();
     }
 
@@ -41,14 +45,31 @@ impl GitState {
             self.is_repo = false;
             self.branch.clear();
             self.files.clear();
+            self.summaries.clear();
             self.diff_lines.clear();
             return;
         };
         let Ok(top) = run_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]) else {
             self.is_repo = false;
             self.branch.clear();
-            self.files.clear();
-            self.diff_lines.clear();
+            self.summaries = self.snapshot.diff();
+            self.files = self
+                .summaries
+                .iter()
+                .map(|s| GitFile {
+                    path: s.rel_path.clone(),
+                    code: s.code.clone(),
+                    staged: false,
+                })
+                .collect();
+            if let Some((path, _)) = self.selected.clone() {
+                if let Some(found) = self.summaries.iter().find(|s| s.rel_path == path) {
+                    self.diff_lines = found.diff_lines.clone();
+                } else {
+                    self.selected = None;
+                    self.diff_lines.clear();
+                }
+            }
             return;
         };
         self.is_repo = true;
@@ -56,6 +77,7 @@ impl GitState {
         self.files = run_git(&root, &["status", "--porcelain=v1", "-uall"])
             .map(|out| parse_porcelain(&out))
             .unwrap_or_default();
+        self.summaries = self.build_git_summaries(&root);
 
         if let Some((path, staged)) = self.selected.clone() {
             if self.files.iter().any(|f| f.path == path && f.staged == staged) {
@@ -67,8 +89,68 @@ impl GitState {
         }
     }
 
+    fn build_git_summaries(&self, root: &Path) -> Vec<FileDiffSummary> {
+        let mut counts: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+        for args in [&["diff", "--numstat"][..], &["diff", "--cached", "--numstat"][..]] {
+            if let Ok(out) = run_git(root, args) {
+                for line in out.lines() {
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    if parts.len() == 3 {
+                        let a = parts[0].parse::<usize>().unwrap_or(0);
+                        let r = parts[1].parse::<usize>().unwrap_or(0);
+                        let entry = counts.entry(parts[2].to_string()).or_insert((0, 0));
+                        entry.0 += a;
+                        entry.1 += r;
+                    }
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for f in &self.files {
+            if !seen.insert(f.path.clone()) {
+                continue;
+            }
+            let (mut added, removed) = counts.get(&f.path).copied().unwrap_or((0, 0));
+            let diff_lines = if f.code == "?" {
+                let full = root.join(&f.path);
+                if let Ok(c) = std::fs::read_to_string(&full) {
+                    let ls: Vec<String> = c.lines().take(120).map(|l| format!("+{l}")).collect();
+                    added = c.lines().count();
+                    ls
+                } else {
+                    Vec::new()
+                }
+            } else {
+                let raw = run_git(root, &["diff", "HEAD", "--", &f.path])
+                    .or_else(|_| run_git(root, &["diff", "--", &f.path]))
+                    .unwrap_or_default();
+                raw.lines().take(120).map(str::to_string).collect()
+            };
+            let name = Path::new(&f.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| f.path.clone());
+            out.push(FileDiffSummary {
+                name,
+                rel_path: f.path.clone(),
+                code: f.code.clone(),
+                added,
+                removed,
+                diff_lines,
+            });
+        }
+        out
+    }
+
     pub fn select_file(&mut self, path: &str, staged: bool) {
         self.selected = Some((path.to_string(), staged));
+        if !self.is_repo {
+            if let Some(found) = self.summaries.iter().find(|s| s.rel_path == path) {
+                self.diff_lines = found.diff_lines.clone();
+            }
+            return;
+        }
         if let Some(root) = self.root.clone() {
             self.load_diff(&root, path, staged);
         }

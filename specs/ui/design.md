@@ -27,7 +27,8 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 ### 3. Sidebar Direita (`44 px` rail + `320 px` painel)
 - **Rail direito (`44 px`, sempre visível):** ícones para **Arquivos**, **Git** (com badge quando há alterações) e **Terminal**. Clicar em um ícone abre ou alterna o painel direito diretamente naquela seção; clicar novamente no ícone ativo recolhe o painel.
 - **Arquivos:** árvore de arquivos da pasta do workspace ativo (ignorando `.git`, `target`, `node_modules`) e expandir/recolher pastas. Clicar em um arquivo abre-o na área central em **split view** ao lado do chat, com edição por linha e salvamento (`Salvar` / `Ctrl+S`).
-- **Git:** branch atual, lista de arquivos modificados/untracked com código de status (`M`, `A`, `D`, `?`), diff colorido (`+` verde / `-` vermelho), stage/unstage e commit rápido.
+- **Git / Alterações:** quando o workspace é repositório Git, exibe branch, lista de alterações, diff colorido, stage/unstage e commit rápido; quando não há Git, calcula o diff via snapshot local da sessão.
+- **Card resumo de alterações (estilo Orca):** exibido no final do chat **somente quando houver alterações** no workspace e o turno estiver concluído (`N arquivos alterados +X -Y`), com linhas expansíveis por arquivo.
 - **Terminal:** terminal interativo real (PTY) no `cwd` do workspace ativo.
 
 ### 4. Modais do MVP

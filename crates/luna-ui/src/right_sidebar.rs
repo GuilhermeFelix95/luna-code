@@ -28,7 +28,7 @@ impl LunaApp {
     }
 
     pub(crate) fn render_right_rail(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
-        let has_git_changes = self.git_state.is_repo && !self.git_state.files.is_empty();
+        let has_git_changes = !self.git_state.files.is_empty();
         div()
             .flex_none()
             .w(px(44.))
@@ -151,14 +151,11 @@ impl LunaApp {
                     .unwrap_or_else(|| "—".into()),
             ),
             RightTab::Git => (
-                "Git",
+                if self.git_state.is_repo { "Git" } else { "Alterações" },
                 if self.git_state.is_repo {
                     format!("{} · {}", self.git_state.branch, self.git_state.files.len())
                 } else {
-                    match self.prefs.lang {
-                        Lang::PtBr => "Sem repositório".into(),
-                        Lang::En => "Not a git repo".into(),
-                    }
+                    format!("Snapshot · {}", self.git_state.files.len())
                 },
             ),
             RightTab::Terminal => ("Terminal", "shell".into()),
@@ -287,15 +284,6 @@ impl LunaApp {
     }
 
     fn render_git_body(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
-        if !self.git_state.is_repo {
-            return div()
-                .flex_1()
-                .p_3()
-                .text_xs()
-                .text_color(p.text_subtle)
-                .child("Este workspace não é um repositório Git.");
-        }
-
         let mut list_box = div()
             .id("right-git-files")
             .flex_1()
@@ -365,22 +353,24 @@ impl LunaApp {
                                         .text_color(badge_col)
                                         .child(if staged { format!("{}·S", f.code) } else { f.code.clone() }),
                                 )
-                                .child(
-                                    div()
-                                        .id(("git-stage-btn", idx))
-                                        .px_1p5()
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(p.border_subtle)
-                                        .text_color(p.text_muted)
-                                        .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.git_state.toggle_stage(&path_stage, staged);
-                                            cx.notify();
-                                        }))
-                                        .child(stage_lbl),
-                                ),
+                                .when(self.git_state.is_repo, |d| {
+                                    d.child(
+                                        div()
+                                            .id(("git-stage-btn", idx))
+                                            .px_1p5()
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .text_color(p.text_muted)
+                                            .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.git_state.toggle_stage(&path_stage, staged);
+                                                cx.notify();
+                                            }))
+                                            .child(stage_lbl),
+                                    )
+                                }),
                         ),
                 );
             }
@@ -417,76 +407,79 @@ impl LunaApp {
             col = col.child(diff_box);
         }
 
-        let mut footer = div()
-            .flex_none()
-            .p_2()
-            .border_t_1()
-            .border_color(p.border_subtle)
-            .flex()
-            .flex_col()
-            .gap_1p5();
-        if let Some(fb) = &self.git_state.feedback {
-            footer = footer.child(div().text_xs().text_color(p.text_muted).child(fb.clone()));
-        }
-        footer = footer.child(
-            div()
+        if self.git_state.is_repo {
+            let mut footer = div()
+                .flex_none()
+                .p_2()
+                .border_t_1()
+                .border_color(p.border_subtle)
                 .flex()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.))
-                        .bg(p.bg_base)
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .child(self.git_commit_input.clone()),
-                )
-                .child(
-                    div()
-                        .id("git-stage-all")
-                        .flex_none()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .cursor_pointer()
-                        .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.git_state.stage_all();
-                            cx.notify();
-                        }))
-                        .child("+All"),
-                )
-                .child(
-                    div()
-                        .id("git-commit-btn")
-                        .flex_none()
-                        .px_2p5()
-                        .py_1()
-                        .rounded(px(6.))
-                        .bg(p.text_primary)
-                        .text_color(p.text_primary_fg)
-                        .text_xs()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let msg = this.git_commit_input.read(cx).text().to_string();
-                            if this.git_state.commit(&msg) {
-                                this.git_commit_input.update(cx, |inp, cx| inp.set_text("", cx));
-                            }
-                            cx.notify();
-                        }))
-                        .child("Commit"),
-                ),
-        );
+                .flex_col()
+                .gap_1p5();
+            if let Some(fb) = &self.git_state.feedback {
+                footer = footer.child(div().text_xs().text_color(p.text_muted).child(fb.clone()));
+            }
+            footer = footer.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(p.bg_base)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .child(self.git_commit_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("git-stage-all")
+                            .flex_none()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.git_state.stage_all();
+                                cx.notify();
+                            }))
+                            .child("+All"),
+                    )
+                    .child(
+                        div()
+                            .id("git-commit-btn")
+                            .flex_none()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(p.text_primary)
+                            .text_color(p.text_primary_fg)
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let msg = this.git_commit_input.read(cx).text().to_string();
+                                if this.git_state.commit(&msg) {
+                                    this.git_commit_input.update(cx, |inp, cx| inp.set_text("", cx));
+                                }
+                                cx.notify();
+                            }))
+                            .child("Commit"),
+                    ),
+            );
+            col = col.child(footer);
+        }
 
-        col.child(footer)
+        col
     }
 
     fn render_terminal_body(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
