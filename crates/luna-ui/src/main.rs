@@ -19,6 +19,7 @@ mod git_rows;
 mod git_selection;
 mod git_view;
 mod icons;
+mod layout_responsivo;
 mod markdown;
 mod models;
 mod prefs;
@@ -49,6 +50,7 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 use icons::{cli_badge, cli_brand_color, cli_display_name, icon, LunaAssets};
+use layout_responsivo::{clamp_right_width, is_narrow, largura_janela, rail_initials, right_panel_max};
 use luna_protocol::{
     api::{ModelInfo, QuestionRespondOutcome, SessionState},
     Decision,
@@ -888,11 +890,15 @@ impl LunaApp {
         cx.notify();
     }
 
-    fn close_overlays(&mut self, _: &CloseModal, _window: &mut Window, cx: &mut Context<Self>) {
+    fn close_overlays(&mut self, _: &CloseModal, window: &mut Window, cx: &mut Context<Self>) {
         let menu_commit = self.fecha_menu_commit();
         if self.modal != Modal::None || self.popover != Popover::None || menu_commit {
             self.modal = Modal::None;
             self.popover = Popover::None;
+            cx.notify();
+        } else if is_narrow(largura_janela(window)) && self.right_tab.is_some() {
+            // Janela estreita: Esc fecha o painel sobreposto.
+            self.fecha_painel_direito();
             cx.notify();
         }
     }
@@ -1319,13 +1325,19 @@ fn render_compact_row(
 impl Render for LunaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
-        let left_target = if self.prefs.sidebar_rail { 44.0 } else { 204.0 };
+        let window_w = largura_janela(window);
+        let narrow = is_narrow(window_w);
+        // Janela estreita força o rail à esquerda, sem alterar `prefs.sidebar_rail` (vale de novo ao alargar).
+        let rail = self.prefs.sidebar_rail || narrow;
+        let left_target = if rail { 44.0 } else { 204.0 };
         self.left_anim.set_target(left_target);
+        // O alvo da animação é a preferência; o teto da janela limita só o que é exibido (sem mudar a preferência).
         let right_target = if self.right_tab.is_some() { self.prefs.right_width } else { 0.0 };
         self.right_anim.set_target(right_target);
 
         let (left_w, left_busy) = self.left_anim.step();
-        let (right_w, right_busy) = self.right_anim.step();
+        let (right_anim_w, right_busy) = self.right_anim.step();
+        let right_w = right_anim_w.min(right_panel_max(window_w, narrow));
         if left_busy || right_busy {
             window.request_animation_frame();
         }
@@ -1335,10 +1347,10 @@ impl Render for LunaApp {
             .w(px(left_w))
             .h_full()
             .overflow_hidden()
-            .child(self.render_sidebar(p, cx));
+            .child(self.render_sidebar(p, rail, cx));
         let main = self.render_main(p, cx);
         let split_editor = self.render_split_editor(p, cx);
-        let right_panel = self.render_right_panel(right_w, p, cx);
+        let right_panel = self.render_right_panel(right_w, narrow, p, cx);
         let right_rail = self.render_right_rail(p, cx);
         let modal = self.render_modal(p, cx);
 
@@ -1355,11 +1367,10 @@ impl Render for LunaApp {
             .on_action(cx.listener(Self::close_overlays))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::on_save_file))
-            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                 if let Some((start_x, start_w)) = this.right_drag {
                     let cur_x: f32 = ev.position.x.into();
-                    let next_w = (start_w + (start_x - cur_x))
-                        .clamp(tokens::RIGHT_PANEL_MIN_WIDTH, tokens::RIGHT_PANEL_MAX_WIDTH);
+                    let next_w = clamp_right_width(start_w + (start_x - cur_x), largura_janela(window));
                     this.prefs.right_width = next_w;
                     this.right_anim.snap_to(next_w);
                     cx.notify();
@@ -1400,7 +1411,20 @@ impl Render for LunaApp {
         }
 
         if let Some(rp) = right_panel {
-            root = root.child(rp);
+            if narrow {
+                // Janela estreita: fundo escurecido e painel por cima do chat, à esquerda do rail direito.
+                root = root.child(self.render_painel_backdrop(p, cx)).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(tokens::SIDEBAR_RAIL_WIDTH)
+                        .w(px(right_w))
+                        .child(rp),
+                );
+            } else {
+                root = root.child(rp);
+            }
         }
         root = root.child(right_rail);
 
@@ -1501,7 +1525,8 @@ impl LunaApp {
             )
     }
 
-    fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+    /// `rail`: sidebar em modo rail (preferência do usuário ou janela estreita).
+    fn render_sidebar(&self, p: Palette, rail: bool, cx: &mut Context<Self>) -> gpui::Div {
         let st = self.state.borrow();
         let active_wid = st.active_workspace_id.clone();
         let active_cwd = st.active_workspace().map(|w| w.info.path.clone()).unwrap_or_default();
@@ -1511,19 +1536,19 @@ impl LunaApp {
         };
         let daemon_dot = if st.daemon_version.is_some() { p.status_idle } else { p.status_working };
 
-        if self.prefs.sidebar_rail {
+        if rail {
             let mut rail_spaces = div().flex().flex_col().items_center().gap_1p5().mt_2();
             for (wi, ws) in st.workspaces.iter().enumerate() {
                 let wid = ws.info.workspace_id.clone();
                 let is_active = active_wid.as_deref() == Some(wid.as_str());
-                let initial: String = ws.info.name.chars().take(1).collect::<String>().to_uppercase();
+                let initial = rail_initials(&ws.info.name);
                 let urgent = st.workspace_urgent_state(&wid);
                 rail_spaces = rail_spaces.child(
                     div()
                         .id(("rail-space", wi))
                         .relative()
-                        .size(px(28.))
-                        .rounded(px(6.))
+                        .size(px(30.))
+                        .rounded(px(8.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -4236,6 +4261,8 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Altura mínima não definida em `ui/design.md`: 0 mantém o comportamento anterior (sem mínimo).
+                window_min_size: Some(size(px(tokens::WINDOW_MIN_WIDTH), px(0.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Luna Code".into()),
                     ..Default::default()

@@ -2,6 +2,7 @@
 
 use crate::{
     icons::icon,
+    layout_responsivo::{badge_label, clamp_right_width, largura_janela},
     prefs::Lang,
     syntax,
     terminal::TerminalEvent,
@@ -37,8 +38,36 @@ impl LunaApp {
         cx.notify();
     }
 
+    /// Fecha o painel guardando a aba para o slide de saída. Mesmo efeito de clicar no ícone ativo.
+    pub(crate) fn fecha_painel_direito(&mut self) {
+        self.git_state.confirmacao.cancela();
+        if let Some(tab) = self.right_tab.take() {
+            self.right_last_tab = Some(tab);
+        }
+    }
+
+    /// Fundo escurecido do painel sobreposto (janela estreita). Cobre a janela, exceto o rail direito.
+    /// Label de acessibilidade do design: "Fechar painel".
+    pub(crate) fn render_painel_backdrop(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("right-backdrop")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .right(tokens::SIDEBAR_RAIL_WIDTH)
+            .bg(p.modal_backdrop)
+            .occlude()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.fecha_painel_direito();
+                cx.notify();
+            }))
+    }
+
     pub(crate) fn render_right_rail(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
-        let has_git_changes = !self.git_state.files.is_empty();
+        // Badge do Git: contagem de alterações (`ui/design.md` Decisões 22). Label de acessibilidade: "Painel direito".
+        let badge_git = badge_label(self.git_state.files.len());
         div()
             .flex_none()
             .w(px(44.))
@@ -51,25 +80,20 @@ impl LunaApp {
             .flex_col()
             .items_center()
             .gap_2()
-            .child(rail_btn("right-files", "icons/folder.svg", self.right_tab == Some(RightTab::Files), false, p).on_click(
+            .child(rail_btn("right-files", "icons/folder.svg", self.right_tab == Some(RightTab::Files), None, p).on_click(
                 cx.listener(|this, _, window, cx| {
                     this.toggle_right_tab(RightTab::Files, window, cx);
                 }),
             ))
             .child(
-                rail_btn(
-                    "right-git",
-                    "icons/git.svg",
-                    self.right_tab == Some(RightTab::Git),
-                    has_git_changes,
-                    p,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_right_tab(RightTab::Git, window, cx);
-                })),
+                rail_btn("right-git", "icons/git.svg", self.right_tab == Some(RightTab::Git), badge_git, p).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_right_tab(RightTab::Git, window, cx);
+                    }),
+                ),
             )
             .child(
-                rail_btn("right-term", "icons/terminal.svg", self.right_tab == Some(RightTab::Terminal), false, p).on_click(
+                rail_btn("right-term", "icons/terminal.svg", self.right_tab == Some(RightTab::Terminal), None, p).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.toggle_right_tab(RightTab::Terminal, window, cx);
                     }),
@@ -151,7 +175,8 @@ impl LunaApp {
         cx.notify();
     }
 
-    pub(crate) fn render_right_panel(&mut self, width: f32, p: Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    /// `overlay`: painel sobreposto (janela estreita), com sombra; senão empurra o chat.
+    pub(crate) fn render_right_panel(&mut self, width: f32, overlay: bool, p: Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let tab = self.right_tab.or(self.right_last_tab)?;
         if width <= 0.5 {
             return None;
@@ -239,9 +264,11 @@ impl LunaApp {
             .hover(move |s| s.bg(p.border_hover))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     let x: f32 = ev.position.x.into();
-                    this.right_drag = Some((x, this.prefs.right_width));
+                    // Início do arraste: a largura exibida (já limitada pela janela), não a preferência bruta.
+                    let start_w = clamp_right_width(this.prefs.right_width, largura_janela(window));
+                    this.right_drag = Some((x, start_w));
                     cx.stop_propagation();
                 }),
             );
@@ -255,6 +282,7 @@ impl LunaApp {
                 .bg(p.bg_surface)
                 .border_l_1()
                 .border_color(p.border_subtle)
+                .when(overlay, |d| d.shadow(vec![tokens::sombra_painel_direito()]))
                 .flex()
                 .child(resize_handle)
                 .child(
@@ -457,7 +485,7 @@ impl LunaApp {
     }
 }
 
-fn rail_btn(id: &'static str, icon_path: &'static str, active: bool, badge: bool, p: Palette) -> gpui::Stateful<gpui::Div> {
+fn rail_btn(id: &'static str, icon_path: &'static str, active: bool, badge: Option<String>, p: Palette) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
         .relative()
@@ -472,15 +500,24 @@ fn rail_btn(id: &'static str, icon_path: &'static str, active: bool, badge: bool
         .cursor_pointer()
         .hover(move |s| s.bg(p.bg_surface_elevated))
         .child(icon(icon_path, px(15.), if active { p.text_primary } else { p.text_muted }))
-        .when(badge, |d| {
+        // Badge de contagem: cores só dos tokens (`text-primary` sobre `text-primary-fg`, par de botão primário).
+        .when_some(badge, |d, texto| {
             d.child(
                 div()
                     .absolute()
-                    .top(px(3.))
-                    .right(px(3.))
-                    .size(px(6.))
+                    .top(px(-5.))
+                    .right(px(-6.))
+                    .min_w(px(15.))
+                    .h(px(15.))
+                    .px_1()
                     .rounded_full()
-                    .bg(p.status_working),
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(p.text_primary)
+                    .text_color(p.text_primary_fg)
+                    .text_size(px(11.))
+                    .child(texto),
             )
         })
 }
