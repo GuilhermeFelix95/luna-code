@@ -63,6 +63,14 @@ pub trait Adapter {
     async fn resume(&mut self, session_ref: &str) -> Result<String>;
     async fn prompt(&mut self, text: &str) -> Result<()>;
     async fn respond_permission(&mut self, id: &str, decision: Decision) -> Result<()>;
+    async fn respond_permission_with_answers(
+        &mut self,
+        id: &str,
+        decision: Decision,
+        _answers: Option<serde_json::Value>,
+    ) -> Result<()> {
+        self.respond_permission(id, decision).await
+    }
     async fn set_model(&mut self, _model: &str, _effort: Option<&str>) -> Result<()> {
         Err(Error::Unsupported("set_model nao suportado por este adaptador".into()))
     }

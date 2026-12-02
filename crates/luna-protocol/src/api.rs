@@ -204,6 +204,8 @@ pub struct PermissionRespondParams {
     pub session_id: String,
     pub id: String,
     pub decision: Decision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -379,7 +381,7 @@ mod tests {
         volta(SessionSetModelParams { session_id: "s1".into(), model: "m1".into(), effort: Some("low".into()) });
         volta(SessionSetPermissionModeParams { session_id: "s1".into(), mode: "ask".into() });
         volta(SessionRenameParams { session_id: "s1".into(), title: "Novo".into() });
-        volta(PermissionRespondParams { session_id: "s1".into(), id: "0".into(), decision: Decision::ApproveForSession });
+        volta(PermissionRespondParams { session_id: "s1".into(), id: "0".into(), decision: Decision::ApproveForSession, answers: None });
         volta(SubscribeResult { replaying: 3, first_seq: 1, last_seq: 3, truncated: false });
         volta(ModelsListParams { cli: "antigravity".into(), cwd: None, refresh: true });
         volta(ModelsListResult {
@@ -417,7 +419,7 @@ mod tests {
     #[test]
     fn formato_no_fio() {
         assert_eq!(
-            serde_json::to_value(PermissionRespondParams { session_id: "s1".into(), id: "0".into(), decision: Decision::ApproveForSession }).unwrap(),
+            serde_json::to_value(PermissionRespondParams { session_id: "s1".into(), id: "0".into(), decision: Decision::ApproveForSession, answers: None }).unwrap(),
             json!({ "session_id": "s1", "id": "0", "decision": "approve_session" })
         );
         assert_eq!(

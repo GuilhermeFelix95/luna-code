@@ -24,7 +24,12 @@ pub enum BridgeCmd {
     RenameSession { session_id: String, title: String },
     Prompt { session_id: String, text: String },
     Interrupt { session_id: String },
-    RespondPermission { session_id: String, id: String, decision: Decision },
+    RespondPermission {
+        session_id: String,
+        id: String,
+        decision: Decision,
+        answers: Option<serde_json::Value>,
+    },
     CloseSession { session_id: String },
 }
 
@@ -400,8 +405,11 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                 let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
             }
         }
-        BridgeCmd::RespondPermission { session_id, id, decision } => {
-            if let Err(e) = client.permission_respond(&session_id, &id, decision).await {
+        BridgeCmd::RespondPermission { session_id, id, decision, answers } => {
+            if let Err(e) = client
+                .permission_respond_with_answers(&session_id, &id, decision, answers)
+                .await
+            {
                 let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
             }
         }
