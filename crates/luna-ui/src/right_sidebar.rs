@@ -2,6 +2,7 @@
 
 use crate::{
     diff_view,
+    git_ops,
     icons::icon,
     prefs::Lang,
     syntax,
@@ -10,6 +11,7 @@ use crate::{
     LunaApp,
 };
 use gpui::{div, prelude::*, px, rgba, AsyncApp, Context, Focusable, MouseButton, MouseDownEvent, SharedString, WeakEntity, Window};
+use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
@@ -19,14 +21,54 @@ pub enum RightTab {
 }
 
 impl LunaApp {
-    pub(crate) fn sync_right_workspace(&mut self) {
+    pub(crate) fn sync_right_workspace(&mut self, cx: &mut Context<Self>) {
         let root = self
             .state
             .borrow()
             .active_workspace()
             .map(|w| std::path::PathBuf::from(&w.info.path));
         self.files_state.sync_root(root.as_deref());
-        self.git_state.sync_root(root.as_deref());
+        if self.git_state.sync_root(root.as_deref()) {
+            self.refresh_git(cx);
+        }
+    }
+
+    /// Operação do Git em segundo plano. Mostra o retorno no painel, atualiza o painel e, se deu certo,
+    /// roda `ao_concluir` (ex.: limpar a mensagem do commit).
+    pub(crate) fn git_op(
+        &mut self,
+        cx: &mut Context<Self>,
+        trabalho: impl FnOnce(&Path) -> Result<String, String> + Send + 'static,
+        ao_concluir: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let Some(root) = self.git_state.root.clone() else { return };
+        Self::spawn_bg(cx, move || trabalho(&root), move |app, res, cx| {
+            let res = res.and_then(|r| r);
+            if res.is_ok() {
+                ao_concluir(app, cx);
+            }
+            app.git_state.registra_resultado(res);
+            app.refresh_git(cx);
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn git_stage_path(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
+        self.git_op(
+            cx,
+            move |root| {
+                let paths = [path];
+                if staged { git_ops::unstage(root, &paths) } else { git_ops::stage(root, &paths) }
+            },
+            |_, _| {},
+        );
+    }
+
+    pub(crate) fn select_git_file(&mut self, path: &str, staged: bool, cx: &mut Context<Self>) {
+        if let Some(job) = self.git_state.select_file(path, staged) {
+            self.inicia_diff_git(job, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn render_right_rail(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
@@ -74,10 +116,10 @@ impl LunaApp {
             self.right_last_tab = Some(tab);
             self.right_tab = None;
         } else {
-            self.sync_right_workspace();
+            self.sync_right_workspace(cx);
             match tab {
                 RightTab::Files => self.files_state.refresh(),
-                RightTab::Git => self.git_state.refresh(),
+                RightTab::Git => self.refresh_git(cx),
                 RightTab::Terminal => {
                     self.ensure_terminal(cx);
                     let h = self.term_input.read(cx).focus_handle(cx);
@@ -146,7 +188,7 @@ impl LunaApp {
         if width <= 0.5 {
             return None;
         }
-        self.sync_right_workspace();
+        self.sync_right_workspace(cx);
 
         let (title, sub) = match tab {
             RightTab::Files => (
@@ -203,10 +245,10 @@ impl LunaApp {
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.bg_surface_elevated))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.sync_right_workspace();
+                        this.sync_right_workspace(cx);
                         match tab {
                             RightTab::Files => this.files_state.refresh(),
-                            RightTab::Git => this.git_state.refresh(),
+                            RightTab::Git => this.refresh_git(cx),
                             RightTab::Terminal => this.restart_terminal(cx),
                         }
                         cx.notify();
@@ -382,8 +424,7 @@ impl LunaApp {
                         .when(is_sel, |d| d.bg(p.bg_surface_elevated))
                         .hover(move |s| s.bg(p.bg_surface_elevated))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.git_state.select_file(&path_sel, staged);
-                            cx.notify();
+                            this.select_git_file(&path_sel, staged, cx);
                         }))
                         .child(
                             div()
@@ -417,8 +458,7 @@ impl LunaApp {
                                             .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.git_state.toggle_stage(&path_stage, staged);
-                                                cx.notify();
+                                                this.git_stage_path(path_stage.clone(), staged, cx);
                                             }))
                                             .child(stage_lbl),
                                     )
@@ -477,8 +517,7 @@ impl LunaApp {
                             .cursor_pointer()
                             .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.git_state.stage_all();
-                                cx.notify();
+                                this.git_op(cx, git_ops::stage_all, |_, _| {});
                             }))
                             .child("+All"),
                     )
@@ -495,10 +534,11 @@ impl LunaApp {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let msg = this.git_commit_input.read(cx).text().to_string();
-                                if this.git_state.commit(&msg) {
-                                    this.git_commit_input.update(cx, |inp, cx| inp.set_text("", cx));
-                                }
-                                cx.notify();
+                                this.git_op(
+                                    cx,
+                                    move |root| git_ops::commit(root, &msg),
+                                    |app, cx| app.git_commit_input.update(cx, |inp, cx| inp.set_text("", cx)),
+                                );
                             }))
                             .child("Commit"),
                     ),
