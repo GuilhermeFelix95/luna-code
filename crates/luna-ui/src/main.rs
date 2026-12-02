@@ -41,7 +41,7 @@ use luna_protocol::{
 };
 use models::{CliErrorInfo, ModelsState};
 use prefs::{Lang, UserPrefs};
-use question_card::{detect_text_question, zera_seletor_de_pergunta, QuestionItem, QuestionState};
+use question_card::{chave_da_pergunta, QuestionItem, QuestionStates};
 use quotas::CliQuota;
 use right_sidebar::RightTab;
 use state::{AppState, ChatItem, ItemKind, SessionView};
@@ -94,7 +94,9 @@ struct LunaApp {
     term_input: Entity<TextInput>,
     editor_line_input: Entity<TextInput>,
     question_other_input: Entity<TextInput>,
-    question_state: RefCell<QuestionState>,
+    /// Sessão cujo texto de "Outro..." está no campo `question_other_input`.
+    question_input_sid: Option<String>,
+    question_states: RefCell<QuestionStates>,
     rename_target: Option<String>,
     modal: Modal,
     settings_section: SettingsSection,
@@ -209,7 +211,8 @@ impl LunaApp {
             term_input,
             editor_line_input,
             question_other_input,
-            question_state: RefCell::new(QuestionState::default()),
+            question_input_sid: None,
+            question_states: RefCell::new(QuestionStates::default()),
             rename_target: None,
             modal: Modal::None,
             settings_section: SettingsSection::Themes,
@@ -416,6 +419,7 @@ impl LunaApp {
         let _ = self.cmd.send(BridgeCmd::SelectWorkspace { workspace_id: workspace_id.clone() });
         self.resume_workspace_sessions(&workspace_id);
         self.sync_list_len(true);
+        self.sync_question_input(cx);
         cx.notify();
     }
 
@@ -439,6 +443,7 @@ impl LunaApp {
         }
         self.modal = Modal::None;
         self.sync_list_len(false);
+        self.sync_question_input(cx);
         cx.notify();
     }
 
@@ -461,6 +466,11 @@ impl LunaApp {
     }
 
     fn on_bridge(&mut self, msg: BridgeMsg, cx: &mut Context<Self>) {
+        self.aplica_mensagem(msg, cx);
+        self.sync_question_input(cx);
+    }
+
+    fn aplica_mensagem(&mut self, msg: BridgeMsg, cx: &mut Context<Self>) {
         match msg {
             BridgeMsg::Connected {
                 daemon_version,
@@ -562,6 +572,12 @@ impl LunaApp {
                     st.replace_with_plan_b(&old_session_id, new_session);
                     st.selected_session_id() == Some(new_sid.as_str())
                 };
+                // Sessão antiga deixou de existir: descarta o seletor dela e não grava o texto vivo nela.
+                self.question_states.borrow_mut().esquece(&old_session_id);
+                if self.question_input_sid.as_deref() == Some(old_session_id.as_str()) {
+                    self.question_input_sid = None;
+                }
+                self.sync_question_input(cx);
                 if is_selected {
                     self.sync_list_len(true);
                 }
@@ -576,10 +592,10 @@ impl LunaApp {
                 cx.notify();
             }
             BridgeMsg::DaemonEvent { session_id, seq, event } => {
-                // Pergunta nova ou resolvida da sessão selecionada: o seletor começa do zero.
-                let selecionada = self.state.borrow().selected_session_id().map(str::to_string);
-                if zera_seletor_de_pergunta(&event, &session_id, selecionada.as_deref()) {
-                    self.reset_question_ui(cx);
+                // Pergunta nova, resolvida ou fim do turno zera o seletor só dessa sessão.
+                let zerou = self.question_states.borrow_mut().aplica_evento(&session_id, &event);
+                if zerou && self.question_input_sid.as_deref() == Some(session_id.as_str()) {
+                    self.question_other_input.update(cx, |t, cx| t.set_text("", cx));
                 }
                 let mut st = self.state.borrow_mut();
                 let turn_done = matches!(event, luna_protocol::Event::TurnFinished { .. });
@@ -618,11 +634,17 @@ impl LunaApp {
                 cx.notify();
             }
             BridgeMsg::SessionClosed { session_id } => {
+                self.question_states.borrow_mut().esquece(&session_id);
                 self.state.borrow_mut().remove_session(&session_id);
                 self.sync_list_len(false);
                 cx.notify();
             }
             BridgeMsg::EventsLagged => {}
+            BridgeMsg::QuestionRespondFailed { session_id, id, error } => {
+                self.question_states.borrow_mut().destrava_envio(&session_id, &chave_da_pergunta(&id));
+                self.state.borrow_mut().banner_error = Some(error);
+                cx.notify();
+            }
             BridgeMsg::Error(err) => {
                 self.state.borrow_mut().banner_error = Some(err);
                 cx.notify();
@@ -1774,6 +1796,7 @@ impl LunaApp {
                             session_id: sid_tab.clone(),
                         });
                         this.sync_list_len(true);
+                        this.sync_question_input(cx);
                         cx.notify();
                     }))
                     .child(cli_badge(&s.info.cli, px(13.), cli_col, p))
@@ -2562,8 +2585,7 @@ impl LunaApp {
         {
             dock_inner = dock_inner.child(self.render_question_card(
                 &s.info.session_id,
-                Some(pq.id.clone()),
-                format!("q:{}", pq.id),
+                pq.id.clone(),
                 pq.questions.clone(),
                 p,
                 cx,
@@ -2623,31 +2645,6 @@ impl LunaApp {
                             ))),
                     ),
             );
-        } else if let Some(s) = selected
-            && !s.info.turn_active
-            && !s.is_inactive()
-            && !s.resuming
-        {
-            let last_user_idx = s.items.iter().rposition(|it| it.kind == ItemKind::User);
-            let after_user = match last_user_idx {
-                Some(i) => &s.items[i + 1..],
-                None => &s.items[..],
-            };
-            if let Some(last_asst) = after_user.iter().rev().find(|it| it.kind == ItemKind::Assistant)
-                && let Some(q) = detect_text_question(&last_asst.text)
-            {
-                let q_key = format!("msg:{}:{}:{}", s.info.session_id, last_asst.id, last_asst.text.len());
-                if self.question_state.borrow().dismissed_key.as_deref() != Some(q_key.as_str()) {
-                    dock_inner = dock_inner.child(self.render_question_card(
-                        &s.info.session_id,
-                        None,
-                        q_key,
-                        vec![q],
-                        p,
-                        cx,
-                    ));
-                }
-            }
         }
 
         let Some(s) = selected else {
@@ -3073,26 +3070,33 @@ impl LunaApp {
             .child(dock_inner)
     }
 
-    /// Zera o seletor (passo, respostas e texto de "Outro..."). Usado ao chegar pergunta nova ou resolvida.
-    fn reset_question_ui(&mut self, cx: &mut Context<Self>) {
-        self.question_state.borrow_mut().clear();
-        self.question_other_input.update(cx, |t, cx| t.set_text("", cx));
+    /// Sincroniza o campo de "Outro..." com a sessão exibida: guarda o texto da que sai e carrega o da que entra.
+    /// Chamado após cada mensagem do daemon e após trocar de sessão/workspace pela UI (nunca dentro de `render`).
+    fn sync_question_input(&mut self, cx: &mut Context<Self>) {
+        let para = self.state.borrow().selected_session_id().map(str::to_string);
+        if para == self.question_input_sid {
+            return;
+        }
+        let vivo = self.question_other_input.read(cx).text();
+        let texto = self.question_states.borrow_mut().troca_sessao(self.question_input_sid.as_deref(), &vivo, para.as_deref());
+        self.question_other_input.update(cx, |t, cx| t.set_text(&texto, cx));
+        self.question_input_sid = para;
     }
 
-    /// `question_id` = `Some` para a pergunta do `AskUserQuestion` (`question.respond`); `None` para a detectada no texto.
+    /// `question_id` é o `id` do `question_requested` (`question.respond`). Só a pergunta estruturada abre o card.
     fn render_question_card(
         &self,
         session_id: &str,
-        question_id: Option<String>,
-        q_key: String,
+        question_id: String,
         questions: Vec<QuestionItem>,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let q_key = chave_da_pergunta(&question_id);
         let total = questions.len();
         let (step, other_active, can_submit, q_cur, opts_selected) = {
-            let mut qs = self.question_state.borrow_mut();
-            qs.sync_key(&q_key);
+            let mut states = self.question_states.borrow_mut();
+            let qs = states.para(session_id, &q_key);
             if qs.step >= total {
                 qs.step = 0;
             }
@@ -3112,7 +3116,6 @@ impl LunaApp {
 
         let sid_skip = session_id.to_string();
         let qid_skip = question_id.clone();
-        let key_skip = q_key.clone();
 
         let header = div()
             .flex()
@@ -3155,18 +3158,16 @@ impl LunaApp {
                     .cursor_pointer()
                     .hover(move |st| st.bg(p.bg_surface_elevated).text_color(p.text_primary))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(qid) = &qid_skip {
-                            let _ = this.cmd.send(BridgeCmd::RespondQuestion {
-                                session_id: sid_skip.clone(),
-                                id: qid.clone(),
-                                outcome: QuestionRespondOutcome::Dismissed,
-                                answers: Vec::new(),
-                            });
-                        } else {
-                            this.question_state.borrow_mut().dismissed_key = Some(key_skip.clone());
+                        // Envio em curso: o segundo clique é ignorado. O estado só sai com `question_resolved`.
+                        if !this.question_states.borrow_mut().marca_envio(&sid_skip, &chave_da_pergunta(&qid_skip)) {
+                            return;
                         }
-                        this.question_state.borrow_mut().clear();
-                        this.question_other_input.update(cx, |t, cx| t.set_text("", cx));
+                        let _ = this.cmd.send(BridgeCmd::RespondQuestion {
+                            session_id: sid_skip.clone(),
+                            id: qid_skip.clone(),
+                            outcome: QuestionRespondOutcome::Dismissed,
+                            answers: Vec::new(),
+                        });
                         cx.notify();
                     }))
                     .child(self.tr("Ignorar", "Skip")),
@@ -3194,6 +3195,7 @@ impl LunaApp {
         for (oi, opt) in q_cur.options.iter().enumerate() {
             let sel = opts_selected[oi];
             let multi = q_cur.multi_select;
+            let (sid_o, key_o) = (session_id.to_string(), q_key.clone());
             let marker = if multi {
                 if sel { "☑" } else { "☐" }
             } else if sel {
@@ -3216,7 +3218,7 @@ impl LunaApp {
                     .cursor_pointer()
                     .hover(move |st| st.border_color(p.border_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.question_state.borrow_mut().toggle_option(step, oi, multi);
+                        this.question_states.borrow_mut().para(&sid_o, &key_o).toggle_option(step, oi, multi);
                         cx.notify();
                     }))
                     .child(
@@ -3252,6 +3254,7 @@ impl LunaApp {
         }
 
         let multi_other = q_cur.multi_select;
+        let (sid_other, key_other) = (session_id.to_string(), q_key.clone());
         let other_marker = if multi_other {
             if other_active { "☑" } else { "☐" }
         } else if other_active {
@@ -3274,7 +3277,7 @@ impl LunaApp {
                 .cursor_pointer()
                 .hover(move |st| st.border_color(p.border_hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.question_state.borrow_mut().select_other(step, multi_other);
+                    this.question_states.borrow_mut().para(&sid_other, &key_other).select_other(step, multi_other);
                     let fh = this.question_other_input.read(cx).focus_handle(cx);
                     window.focus(&fh);
                     cx.notify();
@@ -3316,10 +3319,11 @@ impl LunaApp {
 
         let mut footer = div().flex().items_center().justify_between().pt_1();
         if step > 0 {
+            let (sid_back, key_back) = (sid_sub.clone(), key_sub.clone());
             footer = footer.child(btn_ghost("q-back", self.tr("Voltar", "Back"), true, p).on_click(cx.listener(
                 move |this, _, _, cx| {
                     let cur_other = this.question_other_input.read(cx).text();
-                    let prev_other = this.question_state.borrow_mut().prev_step(&cur_other);
+                    let prev_other = this.question_states.borrow_mut().para(&sid_back, &key_back).prev_step(&cur_other);
                     this.question_other_input.update(cx, |t, cx| t.set_text(&prev_other, cx));
                     cx.notify();
                 },
@@ -3351,39 +3355,22 @@ impl LunaApp {
                     }
                     let cur_other = this.question_other_input.read(cx).text();
                     if !is_last {
-                        let next_other = this.question_state.borrow_mut().next_step(&cur_other);
+                        let next_other = this.question_states.borrow_mut().para(&sid_sub, &key_sub).next_step(&cur_other);
                         this.question_other_input.update(cx, |t, cx| t.set_text(&next_other, cx));
                         cx.notify();
                         return;
                     }
-
-                    if let Some(qid) = &qid_sub {
-                        let answers = this.question_state.borrow().build_answers(&qs_all, &cur_other);
-                        let _ = this.cmd.send(BridgeCmd::RespondQuestion {
-                            session_id: sid_sub.clone(),
-                            id: qid.clone(),
-                            outcome: QuestionRespondOutcome::Answered,
-                            answers,
-                        });
-                    } else {
-                        let answer = this
-                            .question_state
-                            .borrow()
-                            .answer_for_step(&qs_all[step], step, &cur_other);
-                        if let Some(ans) = answer {
-                            if let Some(sv) = this.state.borrow_mut().sessions.get_mut(&sid_sub) {
-                                sv.push_user(ans.clone());
-                            }
-                            let _ = this.cmd.send(BridgeCmd::Prompt {
-                                session_id: sid_sub.clone(),
-                                text: ans,
-                            });
-                            this.sync_list_len(true);
-                        }
-                        this.question_state.borrow_mut().dismissed_key = Some(key_sub.clone());
+                    // Envio em curso: o segundo clique é ignorado. Respostas ficam até `question_resolved` ou erro.
+                    if !this.question_states.borrow_mut().marca_envio(&sid_sub, &key_sub) {
+                        return;
                     }
-                    this.question_state.borrow_mut().clear();
-                    this.question_other_input.update(cx, |t, cx| t.set_text("", cx));
+                    let answers = this.question_states.borrow_mut().para(&sid_sub, &key_sub).build_answers(&qs_all, &cur_other);
+                    let _ = this.cmd.send(BridgeCmd::RespondQuestion {
+                        session_id: sid_sub.clone(),
+                        id: qid_sub.clone(),
+                        outcome: QuestionRespondOutcome::Answered,
+                        answers,
+                    });
                     cx.notify();
                 }))
                 .child(action_label),
@@ -3941,6 +3928,7 @@ impl LunaApp {
                                 });
                                 this.modal = Modal::None;
                                 this.sync_list_len(true);
+                                this.sync_question_input(cx);
                                 cx.notify();
                             }))
                             .child(cli_badge(&s.info.cli, px(13.), cli_col, p))
