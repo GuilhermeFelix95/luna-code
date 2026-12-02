@@ -255,6 +255,8 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 | Tooltip do indicador de contexto † | Janela de contexto | Context window |
 | Aria do campo † | Instrução para a CLI | Instruction for the CLI |
 
+> Desvios de implementação (2026-12-02): o anel de foco da caixa (acima, "Componentes") ainda não foi implementado. O botão **Interromper** (durante o turno) fica na linha do campo, à direita; P8 não o especifica.
+
 ## P9. Menu «/»
 
 > Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção B). A escolha de um item cria card (P10), não insere texto.
