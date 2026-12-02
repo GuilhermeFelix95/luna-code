@@ -68,6 +68,11 @@ pub enum EnterAction {
 }
 
 /// Decide o efeito de Enter. Durante composicao de IME nunca envia nem quebra linha.
+/// Ctrl+Enter emite o envio no campo de commit: só com texto, sem composição IME.
+pub fn atalho_envia(enter_newline: bool, composing: bool, blank: bool) -> bool {
+    enter_newline && !composing && !blank
+}
+
 pub fn enter_action(shift: bool, composing: bool, multiline: bool) -> EnterAction {
     match (composing, shift, multiline) {
         (true, _, _) => EnterAction::Nothing,
@@ -153,6 +158,15 @@ pub fn utf16_range_to_bytes(text: &str, start: usize, end: usize) -> std::ops::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atalho_de_envio_do_commit_so_vale_no_campo_de_commit() {
+        // Ctrl+Enter emite o envio só no campo de commit (enter_newline), sem composição IME e com texto.
+        assert!(atalho_envia(true, false, false));
+        assert!(!atalho_envia(false, false, false), "composer: Ctrl+Enter nao envia");
+        assert!(!atalho_envia(true, true, false), "composicao IME em andamento");
+        assert!(!atalho_envia(true, false, true), "campo vazio");
+    }
 
     #[test]
     fn altura_cresce_de_1_a_8_linhas() {

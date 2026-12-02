@@ -1,17 +1,14 @@
 //! Sidebar direita: rail de icones (44 px) + painel expansivel (Arquivos, Git, Terminal).
 
 use crate::{
-    diff_view,
-    git_ops,
     icons::icon,
     prefs::Lang,
     syntax,
     terminal::TerminalEvent,
-    tokens::Palette,
+    tokens::{self, Palette},
     LunaApp,
 };
 use gpui::{div, prelude::*, px, rgba, AsyncApp, Context, Focusable, MouseButton, MouseDownEvent, SharedString, WeakEntity, Window};
-use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
@@ -31,37 +28,6 @@ impl LunaApp {
         if self.git_state.sync_root(root.as_deref()) {
             self.refresh_git(cx);
         }
-    }
-
-    /// Operação do Git em segundo plano. Mostra o retorno no painel, atualiza o painel e, se deu certo,
-    /// roda `ao_concluir` (ex.: limpar a mensagem do commit).
-    pub(crate) fn git_op(
-        &mut self,
-        cx: &mut Context<Self>,
-        trabalho: impl FnOnce(&Path) -> Result<String, String> + Send + 'static,
-        ao_concluir: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
-    ) {
-        let Some(root) = self.git_state.root.clone() else { return };
-        Self::spawn_bg(cx, move || trabalho(&root), move |app, res, cx| {
-            let res = res.and_then(|r| r);
-            if res.is_ok() {
-                ao_concluir(app, cx);
-            }
-            app.git_state.registra_resultado(res);
-            app.refresh_git(cx);
-            cx.notify();
-        });
-    }
-
-    pub(crate) fn git_stage_path(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
-        self.git_op(
-            cx,
-            move |root| {
-                let paths = [path];
-                if staged { git_ops::unstage(root, &paths) } else { git_ops::stage(root, &paths) }
-            },
-            |_, _| {},
-        );
     }
 
     pub(crate) fn select_git_file(&mut self, path: &str, staged: bool, cx: &mut Context<Self>) {
@@ -112,6 +78,8 @@ impl LunaApp {
     }
 
     fn toggle_right_tab(&mut self, tab: RightTab, window: &mut Window, cx: &mut Context<Self>) {
+        // Trocar de aba cancela a confirmação de descarte armada (G2).
+        self.git_state.confirmacao.cancela();
         if self.right_tab == Some(tab) {
             self.right_last_tab = Some(tab);
             self.right_tab = None;
@@ -258,14 +226,14 @@ impl LunaApp {
 
         let body = match tab {
             RightTab::Files => self.render_files_body(p, cx),
-            RightTab::Git => self.render_git_body(p, cx),
+            RightTab::Git => self.render_git_panel(p, cx),
             RightTab::Terminal => self.render_terminal_body(p, cx),
         };
 
         let resize_handle = div()
             .id("right-resize-handle")
             .flex_none()
-            .w(px(5.))
+            .w(px(tokens::RIGHT_RESIZE_HANDLE_WIDTH))
             .h_full()
             .cursor_col_resize()
             .hover(move |s| s.bg(p.border_hover))
@@ -292,11 +260,11 @@ impl LunaApp {
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(235.))
+                        .min_w(px(tokens::RIGHT_PANEL_MIN_WIDTH - tokens::RIGHT_RESIZE_HANDLE_WIDTH))
                         .h_full()
                         .flex()
                         .flex_col()
-                        .child(header)
+                        .when(tab != RightTab::Git, |d| d.child(header))
                         .child(body),
                 ),
         )
@@ -375,178 +343,6 @@ impl LunaApp {
         }
 
         div().flex_1().min_h_0().flex().flex_col().child(tree)
-    }
-
-    fn render_git_body(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
-        let mut list_box = div()
-            .id("right-git-files")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .scrollbar_width(px(5.))
-            .p_1p5()
-            .flex()
-            .flex_col()
-            .gap_0p5();
-
-        if self.git_state.files.is_empty() {
-            list_box = list_box.child(div().p_2().text_xs().text_color(p.text_subtle).child("Nenhuma alteração pendente."));
-        } else {
-            for (idx, f) in self.git_state.files.iter().enumerate() {
-                let is_sel = self
-                    .git_state
-                    .selected
-                    .as_ref()
-                    .is_some_and(|(sp, ss)| sp == &f.path && *ss == f.staged);
-                let path_sel = f.path.clone();
-                let staged = f.staged;
-                let path_stage = f.path.clone();
-                let badge_col = match f.code.as_str() {
-                    "A" | "?" => p.status_idle,
-                    "D" => p.status_error,
-                    _ => p.status_working,
-                };
-                let stage_lbl = if staged { "−" } else { "+" };
-
-                list_box = list_box.child(
-                    div()
-                        .id(("git-file", idx))
-                        .w_full()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1p5()
-                        .text_xs()
-                        .when(is_sel, |d| d.bg(p.bg_surface_elevated))
-                        .hover(move |s| s.bg(p.bg_surface_elevated))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_git_file(&path_sel, staged, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(if is_sel { p.text_primary } else { p.text_muted })
-                                .child(f.path.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(badge_col)
-                                        .child(if staged { format!("{}·S", f.code) } else { f.code.clone() }),
-                                )
-                                .when(self.git_state.is_repo, |d| {
-                                    d.child(
-                                        div()
-                                            .id(("git-stage-btn", idx))
-                                            .px_1p5()
-                                            .rounded(px(4.))
-                                            .border_1()
-                                            .border_color(p.border_subtle)
-                                            .text_color(p.text_muted)
-                                            .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.git_stage_path(path_stage.clone(), staged, cx);
-                                            }))
-                                            .child(stage_lbl),
-                                    )
-                                }),
-                        ),
-                );
-            }
-        }
-
-        let mut col = div().flex_1().min_h_0().flex().flex_col().child(list_box);
-
-        if !self.git_state.diff_lines.is_empty() {
-            col = col.child(diff_view::render_diff_lines("git-diff-scroll", &self.git_state.diff_lines, px(180.), p));
-        }
-
-        if self.git_state.is_repo {
-            let mut footer = div()
-                .flex_none()
-                .p_2()
-                .border_t_1()
-                .border_color(p.border_subtle)
-                .flex()
-                .flex_col()
-                .gap_1p5();
-            if let Some(fb) = &self.git_state.feedback {
-                footer = footer.child(div().text_xs().text_color(p.text_muted).child(fb.clone()));
-            }
-            footer = footer.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.))
-                            .bg(p.bg_base)
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .child(self.git_commit_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("git-stage-all")
-                            .flex_none()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .cursor_pointer()
-                            .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.git_op(cx, git_ops::stage_all, |_, _| {});
-                            }))
-                            .child("+All"),
-                    )
-                    .child(
-                        div()
-                            .id("git-commit-btn")
-                            .flex_none()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(6.))
-                            .bg(p.text_primary)
-                            .text_color(p.text_primary_fg)
-                            .text_xs()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let msg = this.git_commit_input.read(cx).text().to_string();
-                                this.git_op(
-                                    cx,
-                                    move |root| git_ops::commit(root, &msg),
-                                    |app, cx| app.git_commit_input.update(cx, |inp, cx| inp.set_text("", cx)),
-                                );
-                            }))
-                            .child("Commit"),
-                    ),
-            );
-            col = col.child(footer);
-        }
-
-        col
     }
 
     fn render_terminal_body(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {

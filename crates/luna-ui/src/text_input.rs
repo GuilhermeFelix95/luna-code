@@ -44,6 +44,7 @@ actions!(
         Copy,
         Submit,
         InsertNewline,
+        SubmitShortcut,
     ]
 );
 
@@ -79,6 +80,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", End, Some("TextInput")),
         KeyBinding::new("enter", Submit, Some("TextInput")),
         KeyBinding::new("shift-enter", InsertNewline, Some("TextInput")),
+        KeyBinding::new("ctrl-enter", SubmitShortcut, Some("TextInput")),
     ]);
 }
 
@@ -96,6 +98,8 @@ pub struct TextInput {
     text_color: u32,
     /// `Some(n)`: multilinha de ate `n` linhas visiveis (P8). `None`: uma linha.
     max_lines: Option<usize>,
+    /// Campo de commit: Enter quebra linha e Ctrl+Enter envia (`SubmitEvent`). Ver `new_multiline_enter_newline`.
+    enter_newline: bool,
     /// Rolagem vertical do conteudo, em px (so passa de zero no multilinha).
     scroll: f32,
     /// Rolagem horizontal do conteudo, em px (so passa de zero no campo de uma linha).
@@ -115,6 +119,13 @@ impl TextInput {
         Self::build(cx, placeholder, Some(max_lines))
     }
 
+    /// Multilinha em que Enter quebra linha e Ctrl+Enter emite `SubmitEvent` (mensagem de commit, P11).
+    pub fn new_multiline_enter_newline(cx: &mut Context<Self>, placeholder: &str, max_lines: usize) -> Self {
+        let mut t = Self::build(cx, placeholder, Some(max_lines));
+        t.enter_newline = true;
+        t
+    }
+
     fn build(cx: &mut Context<Self>, placeholder: &str, max_lines: Option<usize>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
@@ -131,6 +142,7 @@ impl TextInput {
             scroll: 0.0,
             scroll_x: 0.0,
             follow_cursor: false,
+            enter_newline: false,
         }
     }
 
@@ -168,7 +180,11 @@ impl TextInput {
         cx.notify();
     }
 
-    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+    fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.enter_newline {
+            self.insert_newline(&InsertNewline, window, cx);
+            return;
+        }
         let multiline = self.max_lines.is_some();
         let composing = self.marked_range.is_some();
         if enter_action(false, composing, multiline) != EnterAction::Submit || self.is_blank() {
@@ -181,6 +197,13 @@ impl TextInput {
         }
         cx.emit(SubmitEvent(text));
         self.finish_edit(was_blank, cx);
+    }
+
+    fn submit_shortcut(&mut self, _: &SubmitShortcut, _: &mut Window, cx: &mut Context<Self>) {
+        if !text_layout::atalho_envia(self.enter_newline, self.marked_range.is_some(), self.is_blank()) {
+            return;
+        }
+        cx.emit(SubmitEvent(self.content.to_string()));
     }
 
     fn insert_newline(&mut self, _: &InsertNewline, window: &mut Window, cx: &mut Context<Self>) {
@@ -900,6 +923,7 @@ impl Render for TextInput {
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::submit_shortcut))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))

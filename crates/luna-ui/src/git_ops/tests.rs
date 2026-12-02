@@ -312,16 +312,39 @@ fn stage_e_unstage_movem_o_arquivo_entre_listas() {
 }
 
 #[test]
-fn stage_all_prepara_tudo_e_recusa_caminho_invalido() {
+fn preparar_so_os_caminhos_listados_ignora_arquivo_criado_depois() {
+    // Preparar todos (G2) prepara só os caminhos exibidos: nada de git add -A.
     exige_git!();
-    com_limite("stage-all", || {
-        let repo = Repo::com_commit_inicial("stage-all");
-        repo.escreve("novo.txt", "x\n");
-        stage_all(repo.dir()).expect("preparar tudo");
+    com_limite("stage-lista", || {
+        let repo = Repo::com_commit_inicial("stage-lista");
+        repo.escreve("listado.txt", "x\n");
+        let lista = read_git_snapshot(repo.dir(), &WorkspaceSnapshot::default()).expect("ler");
+        repo.escreve("criado-depois.txt", "y\n");
+        stage(repo.dir(), &s(&["listado.txt"])).expect("preparar a lista");
         let snap = read_git_snapshot(repo.dir(), &WorkspaceSnapshot::default()).expect("ler");
-        assert_eq!(caminhos(&snap.staged), vec![("novo.txt", "A")]);
+        assert_eq!(caminhos(&snap.staged), vec![("listado.txt", "A")]);
+        assert_eq!(caminhos(&snap.changes), vec![("criado-depois.txt", "?")]);
+        assert_eq!(lista.changes.len(), 1);
         assert!(stage(repo.dir(), &s(&["../fora.txt"])).is_err());
     });
+}
+
+#[test]
+fn diff_recusa_caminho_fora_do_repositorio() {
+    let job = DiffJob {
+        root: std::env::temp_dir(),
+        path: "../segredo.txt".into(),
+        target: DiffTarget::Selection { staged: false },
+    };
+    assert!(job.run().is_empty(), "caminho fora do repositorio nao e lido");
+}
+
+#[test]
+fn criou_commit_compara_head_antes_e_depois() {
+    assert!(criou_commit(None, Some("abc")), "primeiro commit do repositorio");
+    assert!(criou_commit(Some("abc"), Some("def")), "HEAD avancou");
+    assert!(!criou_commit(Some("abc"), Some("abc")), "HEAD parado: nenhum commit");
+    assert!(!criou_commit(None, None), "sem commit antes nem depois");
 }
 
 #[test]
@@ -484,4 +507,24 @@ fn commit_and_sync_com_remoto_sincroniza() {
         assert_eq!(commit_and_sync(repo.dir(), "sincroniza").expect("sync"), "Commit criado e sincronizado.");
         assert_eq!(rodar_git(&bare.0, &["rev-list", "--count", "main"]).unwrap().trim(), "2");
     });
+}
+
+#[test]
+fn por_lotes_divide_em_blocos_e_para_no_primeiro_erro() {
+    let caminhos: Vec<String> = (0..450).map(|i| format!("f{i}.txt")).collect();
+    let chamadas = std::cell::RefCell::new(Vec::new());
+    por_lotes(&caminhos, |lote| {
+        chamadas.borrow_mut().push(lote.len());
+        Ok(String::new())
+    })
+    .expect("todos os lotes");
+    assert_eq!(*chamadas.borrow(), vec![200, 200, 50]);
+
+    let tentativas = std::cell::Cell::new(0);
+    let erro = por_lotes(&caminhos, |_| {
+        tentativas.set(tentativas.get() + 1);
+        Err("falhou".into())
+    });
+    assert_eq!(erro, Err("falhou".to_string()));
+    assert_eq!(tentativas.get(), 1, "não segue para o próximo lote depois do erro");
 }

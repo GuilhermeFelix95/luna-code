@@ -3,7 +3,8 @@
 
 use crate::{
     changes::{FileDiffSummary, WorkspaceSnapshot},
-    git_ops::{DiffJob, DiffTarget, GitFile, GitSnapshot, CODE_UNTRACKED},
+    git_ops::{commit_block_reason, DiffJob, DiffTarget, GitFile, GitSnapshot, CODE_UNTRACKED},
+    git_selection::{Confirmacao, Recolhidas, Selecao},
 };
 use std::{
     collections::HashSet,
@@ -23,6 +24,24 @@ impl RefreshJob {
     }
 }
 
+/// Por que o Commit está desabilitado (P11), na ordem da spec. `Habilitado` = pode commitar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotivoCommit {
+    Habilitado,
+    /// Carregando, erro ou operação em curso: desabilitado sem motivo (Decisões 13).
+    Silencioso,
+    NaoRepo,
+    Conflitos,
+    SemPreparados,
+    SemMensagem,
+}
+
+impl MotivoCommit {
+    pub fn habilitado(self) -> bool {
+        self == MotivoCommit::Habilitado
+    }
+}
+
 #[derive(Default)]
 pub struct GitState {
     pub root: Option<PathBuf>,
@@ -36,6 +55,13 @@ pub struct GitState {
     pub feedback: Option<String>,
     pub loading: bool,
     pub error: bool,
+    /// Já houve uma leitura desta pasta (sem isso, carregando mostra os esqueletos).
+    pub carregado: bool,
+    /// Commit, push ou sync em curso: o botão de commit fica desabilitado.
+    pub operando: bool,
+    pub selecao: Selecao,
+    pub recolhidas: Recolhidas,
+    pub confirmacao: Confirmacao,
     pending: bool,
     snapshot: Arc<WorkspaceSnapshot>,
 }
@@ -51,6 +77,9 @@ impl GitState {
         self.selected = None;
         self.diff_lines.clear();
         self.feedback = None;
+        self.carregado = false;
+        self.selecao.limpa();
+        self.confirmacao.cancela();
         // Baseline do snapshot local (fora de repositório). Captura síncrona, como antes.
         let mut snapshot = WorkspaceSnapshot::default();
         snapshot.sync_root(root);
@@ -155,7 +184,60 @@ impl GitState {
         };
     }
 
+    /// Trava serial das operações de índice (commit, preparar, despreparar, descartar). `false` = já há uma
+    /// em curso: a chamada é recusada e não enfileira.
+    pub fn inicia_operacao(&mut self) -> bool {
+        if self.operando {
+            return false;
+        }
+        self.operando = true;
+        true
+    }
+
+    /// Libera a trava. Chamado sempre ao fim da operação, mesmo em erro.
+    pub fn termina_operacao(&mut self) {
+        self.operando = false;
+    }
+
+    /// Mudar a seleção cancela a confirmação de descarte armada (G2).
+    pub fn alterna_selecao(&mut self, path: &str, staged: bool) {
+        self.selecao.alterna(path, staged);
+        self.confirmacao.cancela();
+    }
+
+    pub fn limpa_selecao(&mut self) {
+        self.selecao.limpa();
+        self.confirmacao.cancela();
+    }
+
+    /// Preparar, despreparar e descartar ficam bloqueados enquanto commit/push/sync roda (evita corrida no index.lock).
+    pub fn pode_alterar_arquivos(&self) -> bool {
+        !self.operando
+    }
+
+    /// Motivo que desabilita o Commit, pela ordem da spec (P11 e Decisões 13 e 14).
+    /// Só a primeira leitura (sem dados) desabilita sem motivo: recarga com dados não pisca o botão.
+    pub fn motivo_commit(&self, mensagem: &str) -> MotivoCommit {
+        if !self.carregado || self.error || self.operando {
+            return MotivoCommit::Silencioso;
+        }
+        if !self.is_repo {
+            return MotivoCommit::NaoRepo;
+        }
+        let conflitos = self.files.iter().filter(|f| f.code == crate::git_ops::CODE_CONFLICT).count();
+        let preparados = self.files.iter().filter(|f| f.staged).count();
+        match commit_block_reason(conflitos, preparados, mensagem) {
+            None => MotivoCommit::Habilitado,
+            Some(_) if conflitos > 0 => MotivoCommit::Conflitos,
+            Some(_) if preparados == 0 => MotivoCommit::SemPreparados,
+            Some(_) => MotivoCommit::SemMensagem,
+        }
+    }
+
     fn aplica(&mut self, res: Result<GitSnapshot, String>) {
+        self.carregado = true;
+        // Refresh cancela a confirmação de descarte armada (G2).
+        self.confirmacao.cancela();
         match res {
             Ok(snap) => {
                 self.error = false;
@@ -163,6 +245,7 @@ impl GitState {
                 self.branch = snap.branch;
                 self.files = snap.staged.into_iter().chain(snap.changes).chain(snap.conflicts).collect();
                 self.summaries = snap.summaries;
+                self.selecao.poda(&self.files);
                 let sumiu = self.selected.as_ref().is_some_and(|(p, s)| !self.files.iter().any(|f| f.path == *p && f.staged == *s));
                 if sumiu {
                     self.selected = None;
@@ -197,6 +280,8 @@ impl GitState {
         self.files.clear();
         self.summaries.clear();
         self.diff_lines.clear();
+        self.selecao.limpa();
+        self.confirmacao.cancela();
     }
 }
 
@@ -204,6 +289,7 @@ impl GitState {
 mod tests {
     use super::*;
     use crate::git_ops::CODE_CONFLICT;
+    use crate::git_selection::Alvo;
 
     fn pasta() -> PathBuf {
         std::env::temp_dir().join("luna-git-panel-inexistente")
@@ -350,5 +436,115 @@ mod tests {
         assert!(g.feedback.is_none());
         g.registra_resultado(Err("falhou".into()));
         assert_eq!(g.feedback.as_deref(), Some("falhou"));
+    }
+
+    fn com_arquivos(staged: Vec<GitFile>, changes: Vec<GitFile>, conflicts: Vec<GitFile>) -> GitState {
+        let mut g = com_repo();
+        let job = g.begin_refresh().expect("leitura");
+        g.finish_refresh(&job.root, Ok(snap(staged, changes, conflicts)));
+        g
+    }
+
+    #[test]
+    fn motivo_commit_segue_a_ordem_da_spec() {
+        let g = com_arquivos(vec![], vec![], vec![arquivo("c.rs", CODE_CONFLICT, false)]);
+        assert_eq!(g.motivo_commit(""), MotivoCommit::Conflitos, "conflito vem antes de tudo");
+        let g = com_arquivos(vec![], vec![arquivo("a.rs", "M", false)], vec![]);
+        assert_eq!(g.motivo_commit("msg"), MotivoCommit::SemPreparados);
+        let g = com_arquivos(vec![arquivo("a.rs", "M", true)], vec![], vec![]);
+        assert_eq!(g.motivo_commit("  "), MotivoCommit::SemMensagem);
+        assert_eq!(g.motivo_commit("feat: x"), MotivoCommit::Habilitado);
+        assert!(g.motivo_commit("feat: x").habilitado());
+    }
+
+    #[test]
+    fn recarga_silenciosa_com_dados_nao_desabilita_o_commit() {
+        // Decisão do dono (G2): só a primeira leitura (sem dados) desabilita; recarga não pisca o botão.
+        let mut g = com_arquivos(vec![arquivo("a.rs", "M", true)], vec![], vec![]);
+        g.loading = true;
+        assert_eq!(g.motivo_commit("msg"), MotivoCommit::Habilitado);
+    }
+
+    #[test]
+    fn primeira_leitura_erro_e_operacao_desabilitam_sem_motivo() {
+        let mut g = com_repo();
+        g.loading = true;
+        assert_eq!(g.motivo_commit("msg"), MotivoCommit::Silencioso, "carregando sem dados");
+        let mut g = com_arquivos(vec![arquivo("a.rs", "M", true)], vec![], vec![]);
+        g.operando = true;
+        assert_eq!(g.motivo_commit("msg"), MotivoCommit::Silencioso, "commit em curso");
+        g.operando = false;
+        g.error = true;
+        assert_eq!(g.motivo_commit("msg"), MotivoCommit::Silencioso, "erro");
+    }
+
+    #[test]
+    fn operacao_em_curso_bloqueia_preparar_despreparar_e_descartar() {
+        // Decisão do dono (G2): enquanto commit/push/sync roda, nenhuma ação de arquivo.
+        let mut g = com_arquivos(vec![arquivo("a.rs", "M", true)], vec![], vec![]);
+        assert!(g.pode_alterar_arquivos());
+        g.operando = true;
+        assert!(!g.pode_alterar_arquivos());
+    }
+
+    #[test]
+    fn motivo_commit_fora_de_repositorio_mostra_o_motivo_proprio() {
+        let mut g = com_repo();
+        let job = g.begin_refresh().expect("leitura");
+        g.finish_refresh(&job.root, Ok(GitSnapshot { is_repo: false, ..Default::default() }));
+        assert_eq!(g.motivo_commit("msg"), MotivoCommit::NaoRepo);
+    }
+
+    #[test]
+    fn selecao_some_quando_a_linha_some_no_refresh() {
+        let mut g = com_arquivos(vec![], vec![arquivo("a.rs", "M", false), arquivo("b.rs", "M", false)], vec![]);
+        g.selecao.alterna("a.rs", false);
+        g.selecao.alterna("b.rs", false);
+        let job = g.begin_refresh().expect("leitura");
+        g.finish_refresh(&job.root, Ok(snap(vec![], vec![arquivo("b.rs", "M", false)], vec![])));
+        assert_eq!(g.selecao.len(), 1);
+        assert!(g.selecao.contem("b.rs", false));
+    }
+
+    #[test]
+    fn trava_serial_recusa_segunda_operacao_e_libera_no_fim() {
+        let mut g = com_arquivos(vec![arquivo("a.rs", "M", true)], vec![], vec![]);
+        assert!(g.inicia_operacao());
+        assert!(!g.inicia_operacao(), "clique durante operacao e recusado, nao enfileira");
+        assert!(!g.pode_alterar_arquivos());
+        g.termina_operacao();
+        assert!(g.pode_alterar_arquivos(), "liberada ao terminar");
+        assert!(g.inicia_operacao());
+    }
+
+    #[test]
+    fn alterar_selecao_cancela_a_confirmacao_armada() {
+        let mut g = com_arquivos(vec![], vec![arquivo("a.rs", "M", false), arquivo("b.rs", "M", false)], vec![]);
+        g.confirmacao.clique(Alvo::Tudo);
+        g.alterna_selecao("a.rs", false);
+        assert!(g.confirmacao.alvo().is_none(), "mudou a selecao: confirmacao cancelada");
+        g.confirmacao.clique(Alvo::Tudo);
+        g.limpa_selecao();
+        assert!(g.confirmacao.alvo().is_none());
+    }
+
+    #[test]
+    fn refresh_cancela_a_confirmacao_armada() {
+        let mut g = com_arquivos(vec![], vec![arquivo("a.rs", "M", false)], vec![]);
+        g.confirmacao.clique(Alvo::Tudo);
+        let job = g.begin_refresh().expect("leitura");
+        g.finish_refresh(&job.root, Ok(snap(vec![], vec![arquivo("a.rs", "M", false)], vec![])));
+        assert!(g.confirmacao.alvo().is_none());
+    }
+
+    #[test]
+    fn primeira_leitura_marca_carregado_e_trocar_pasta_zera() {
+        let mut g = com_repo();
+        assert!(!g.carregado);
+        let job = g.begin_refresh().expect("leitura");
+        g.finish_refresh(&job.root, Ok(snap(vec![], vec![], vec![])));
+        assert!(g.carregado);
+        g.sync_root(Some(&std::env::temp_dir().join("luna-git-outra")));
+        assert!(!g.carregado, "pasta nova volta a carregar");
     }
 }
