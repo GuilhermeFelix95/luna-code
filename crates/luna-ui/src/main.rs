@@ -6,6 +6,7 @@
 mod anim;
 mod bridge;
 mod changes;
+mod chat_scroll;
 mod diff_view;
 mod file_editor;
 mod files;
@@ -26,6 +27,7 @@ mod tokens;
 
 use anim::SlideAnim;
 use bridge::{spawn_bridge, BridgeCmd, BridgeMsg, CLIS};
+use chat_scroll::{ancorar_no_fim, plano_de_insercao, SeguirFim};
 use file_editor::FileEditorState;
 use files::FilesState;
 use git_panel::GitState;
@@ -44,7 +46,7 @@ use prefs::{Lang, UserPrefs};
 use question_card::{chave_da_pergunta, QuestionItem, QuestionStates};
 use quotas::CliQuota;
 use right_sidebar::RightTab;
-use state::{AppState, ChatItem, ItemKind, SessionView};
+use state::{AberturaPasta, AppState, ChatItem, ItemKind, SessionView};
 use terminal::TerminalState;
 use std::{
     cell::RefCell,
@@ -87,6 +89,8 @@ struct LunaApp {
     models: HashMap<String, ModelsState>,
     requested_models: HashSet<String>,
     list_state: ListState,
+    /// Auto scroll: `true` enquanto o chat acompanha o fim (ver `chat_scroll`).
+    seguir_fim: Rc<RefCell<SeguirFim>>,
     composer: Entity<TextInput>,
     search_input: Entity<TextInput>,
     rename_input: Entity<TextInput>,
@@ -117,6 +121,8 @@ struct LunaApp {
     new_cli: &'static str,
     new_session_error: Option<CliErrorInfo>,
     creating_session: bool,
+    /// Seletor de pasta e abertura pendente (um pedido por vez).
+    abertura: AberturaPasta,
     cmd: UnboundedSender<BridgeCmd>,
     focus: FocusHandle,
     beam_epoch: std::time::Instant,
@@ -127,6 +133,9 @@ impl LunaApp {
         let prefs = UserPrefs::load();
         let state = Rc::new(RefCell::new(AppState::default()));
         let list_state = ListState::new(0, ListAlignment::Bottom, px(400.));
+        let seguir_fim = Rc::new(RefCell::new(SeguirFim::new()));
+        let seguir = seguir_fim.clone();
+        list_state.set_scroll_handler(move |ev, _, _| seguir.borrow_mut().ao_rolar(ev));
 
         let models = HashMap::new();
         let requested_models = HashSet::new();
@@ -204,6 +213,7 @@ impl LunaApp {
             models,
             requested_models,
             list_state,
+            seguir_fim,
             composer,
             search_input,
             rename_input,
@@ -233,6 +243,7 @@ impl LunaApp {
             new_cli: "claude",
             new_session_error: None,
             creating_session: false,
+            abertura: AberturaPasta::default(),
             cmd,
             focus: cx.focus_handle(),
             beam_epoch: std::time::Instant::now(),
@@ -356,11 +367,14 @@ impl LunaApp {
             session_id: session_id.to_string(),
             text: next_text,
         });
-        self.sync_list_len(true);
+        self.sincroniza_itens();
         cx.notify();
     }
 
     fn open_folder_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.abertura.abrir_seletor() {
+            return;
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -368,15 +382,18 @@ impl LunaApp {
             prompt: Some(self.tr("Abrir pasta", "Open folder").into()),
         });
         cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |app, cx| {
+            let escolhida = match rx.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.abertura.seletor_fechou(escolhida.is_some());
+                if let Some(dir) = escolhida {
                     let path = dir.display().to_string();
                     let _ = app.cmd.send(BridgeCmd::OpenWorkspace { path });
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -408,6 +425,15 @@ impl LunaApp {
         };
         for (session_id, cli, cwd, session_ref) in to_resume {
             let _ = self.cmd.send(BridgeCmd::ResumeSession { session_id, cli, cwd, session_ref });
+        }
+    }
+
+    /// Clique do usuario num projeto: abre o modal "Nova sessao" se o projeto nao tiver sessoes.
+    fn select_workspace_pelo_usuario(&mut self, workspace_id: String, cx: &mut Context<Self>) {
+        let abre_modal = self.state.borrow().deve_abrir_modal_nova_sessao(&workspace_id, true);
+        self.select_workspace(workspace_id, cx);
+        if abre_modal {
+            self.open_new_session(cx);
         }
     }
 
@@ -460,8 +486,23 @@ impl LunaApp {
     fn sync_list_len(&mut self, scroll_bottom: bool) {
         let len = self.state.borrow().selected().map(|s| s.items.len()).unwrap_or(0);
         self.list_state.reset(len);
+        // `reset` deixa a lista no fim: o auto scroll volta a acompanhar.
+        self.seguir_fim.borrow_mut().ao_reposicionar();
         if scroll_bottom && len > 0 {
-            self.list_state.scroll_to_reveal_item(len - 1);
+            ancorar_no_fim(&self.list_state);
+        }
+    }
+
+    /// Acrescenta a lista so os itens novos da sessao exibida (sem resetar a rolagem) e,
+    /// se o chat estiver seguindo o fim, mantem a lista ancorada nele.
+    fn sincroniza_itens(&mut self) {
+        let total = self.state.borrow().selected().map_or(0, |s| s.items.len());
+        let atual = self.list_state.item_count();
+        if let Some(faixa) = plano_de_insercao(atual, total) {
+            self.list_state.splice(faixa.start..faixa.start, faixa.len());
+        }
+        if self.seguir_fim.borrow().deve_ancorar(total) {
+            ancorar_no_fim(&self.list_state);
         }
     }
 
@@ -505,16 +546,26 @@ impl LunaApp {
                 self.models.insert(cli, next);
                 cx.notify();
             }
-            BridgeMsg::WorkspaceOpened { workspace } => {
+            BridgeMsg::WorkspaceOpened { workspace, sessions } => {
                 let wid = workspace.workspace_id.clone();
-                {
+                let pedido = self.abertura.concluir();
+                let abre_modal = {
                     let mut st = self.state.borrow_mut();
-                    st.upsert_workspace(workspace);
+                    st.anexa_workspace(workspace, sessions);
                     st.active_workspace_id = Some(wid.clone());
-                }
+                    st.deve_abrir_modal_nova_sessao(&wid, pedido)
+                };
                 self.resume_workspace_sessions(&wid);
                 self.sync_right_workspace();
                 self.sync_list_len(true);
+                if abre_modal {
+                    self.open_new_session(cx);
+                }
+                cx.notify();
+            }
+            BridgeMsg::WorkspaceOpenFailed { error } => {
+                self.abertura.falhou();
+                self.state.borrow_mut().banner_error = Some(error);
                 cx.notify();
             }
             BridgeMsg::WorkspaceClosed { workspace_id } => {
@@ -601,20 +652,15 @@ impl LunaApp {
                 let turn_done = matches!(event, luna_protocol::Event::TurnFinished { .. });
                 let is_selected = st.selected_session_id() == Some(session_id.as_str());
                 if let Some(s) = st.sessions.get_mut(&session_id) {
-                    let prev_len = s.items.len();
                     s.apply_event(seq, event);
                     if is_selected {
-                        let new_len = s.items.len();
                         drop(st);
                         if turn_done {
                             self.sync_right_workspace();
                             self.git_state.refresh();
                             self.dispatch_next_queued(&session_id, cx);
                         }
-                        if new_len > prev_len {
-                            self.list_state.splice(prev_len..prev_len, new_len - prev_len);
-                            self.list_state.scroll_to_reveal_item(new_len - 1);
-                        }
+                        self.sincroniza_itens();
                         cx.notify();
                         return;
                     }
@@ -1318,7 +1364,7 @@ impl LunaApp {
                                 .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_workspace(wid.clone(), cx);
+                            this.select_workspace_pelo_usuario(wid.clone(), cx);
                         }))
                         .text_xs()
                         .child(initial)
@@ -1494,7 +1540,7 @@ impl LunaApp {
                     .when(is_active, |d| d.bg(p.bg_surface_elevated).text_color(p.text_primary))
                     .when(!is_active, |d| d.text_color(p.text_muted).hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_workspace(wid.clone(), cx);
+                        this.select_workspace_pelo_usuario(wid.clone(), cx);
                     }))
                     .child(
                         div()
@@ -2549,6 +2595,8 @@ impl LunaApp {
                                             if q_active {
                                                 let _ = this.cmd.send(BridgeCmd::Interrupt { session_id: sid_now.clone() });
                                             } else {
+                                                // Envio do proprio usuario: vai ao fim, mesmo com a rolagem pausada.
+                                                this.seguir_fim.borrow_mut().ao_reposicionar();
                                                 this.dispatch_next_queued(&sid_now, cx);
                                             }
                                             cx.notify();

@@ -50,8 +50,14 @@ pub enum BridgeMsg {
         cli: String,
         result: Result<Vec<ModelInfo>, CliErrorInfo>,
     },
+    /// `sessions`: sessões do workspace no daemon (reabrir pasta devolve as que ela tinha, `inactive`).
     WorkspaceOpened {
         workspace: WorkspaceInfo,
+        sessions: Vec<SessionInfo>,
+    },
+    /// `workspace.open` ou a listagem de sessões falhou: libera o pedido de abertura pendente.
+    WorkspaceOpenFailed {
+        error: String,
     },
     WorkspaceClosed {
         workspace_id: String,
@@ -152,6 +158,18 @@ async fn connect_autostart() -> Result<(Client, mpsc::UnboundedReceiver<luna_ipc
     ))
 }
 
+/// Assina primeiro o historico de sessoes anteriores (plano B) e depois as sessoes atuais.
+async fn assina_sessoes(client: &Client, sessions: &[SessionInfo]) {
+    for s in sessions {
+        if let Some(prev) = &s.previous_session_id {
+            let _ = client.events_subscribe(prev, 0).await;
+        }
+    }
+    for s in sessions {
+        let _ = client.events_subscribe(&s.session_id, 0).await;
+    }
+}
+
 async fn run_bridge(mut cmds: mpsc::UnboundedReceiver<BridgeCmd>, ui: async_channel::Sender<BridgeMsg>) {
     let (client, mut notifs) = match connect_autostart().await {
         Ok(c) => c,
@@ -176,15 +194,7 @@ async fn run_bridge(mut cmds: mpsc::UnboundedReceiver<BridgeCmd>, ui: async_chan
     });
     let sessions = client.session_list().await.unwrap_or_default();
 
-    // Assina primeiro o historico de sessoes anteriores (plano B) e depois as sessoes atuais.
-    for s in &sessions {
-        if let Some(prev) = &s.previous_session_id {
-            let _ = client.events_subscribe(prev, 0).await;
-        }
-    }
-    for s in &sessions {
-        let _ = client.events_subscribe(&s.session_id, 0).await;
-    }
+    assina_sessoes(&client, &sessions).await;
 
     let mut startup_clis: Vec<String> = sessions.iter().map(|s| s.cli.clone()).collect();
     startup_clis.sort();
@@ -255,10 +265,19 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                         session_order: None,
                     })
                     .await;
-                let _ = ui.send(BridgeMsg::WorkspaceOpened { workspace: ws }).await;
+                match client.session_list_in(Some(&ws.workspace_id)).await {
+                    Ok(sessions) => {
+                        assina_sessoes(&client, &sessions).await;
+                        let _ = ui.send(BridgeMsg::WorkspaceOpened { workspace: ws, sessions }).await;
+                    }
+                    Err(e) => {
+                        let error = format!("nao consegui carregar as sessoes do projeto: {e}");
+                        let _ = ui.send(BridgeMsg::WorkspaceOpenFailed { error }).await;
+                    }
+                }
             }
             Err(e) => {
-                let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
+                let _ = ui.send(BridgeMsg::WorkspaceOpenFailed { error: e.to_string() }).await;
             }
         },
         BridgeCmd::SelectWorkspace { workspace_id } => {

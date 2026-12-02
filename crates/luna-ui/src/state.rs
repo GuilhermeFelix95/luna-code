@@ -356,6 +356,25 @@ impl AppState {
         }
     }
 
+    /// Anexa um workspace (aberto ou reaberto) com as sessões que o daemon devolveu para ele.
+    pub fn anexa_workspace(&mut self, info: WorkspaceInfo, mut sessions: Vec<SessionInfo>) {
+        sessions.sort_by_key(|s| s.position);
+        self.upsert_workspace(info);
+        for s in sessions {
+            self.upsert_session(s);
+        }
+    }
+
+    /// Modal "Nova sessão" só para pedido do usuário (seletor ou clique) em workspace sem sessões.
+    pub fn deve_abrir_modal_nova_sessao(&self, workspace_id: &str, pedido_pelo_usuario: bool) -> bool {
+        pedido_pelo_usuario
+            && self
+                .workspaces
+                .iter()
+                .find(|w| w.info.workspace_id == workspace_id)
+                .is_some_and(|w| w.session_ids.is_empty())
+    }
+
     pub fn upsert_session(&mut self, info: SessionInfo) {
         let sid = info.session_id.clone();
         let wid = info.workspace_id.clone();
@@ -524,6 +543,40 @@ impl AppState {
             }
         }
         out
+    }
+}
+
+/// Pedido de abertura de pasta feito pelo usuário: um seletor e um `workspace.open` por vez.
+#[derive(Default)]
+pub struct AberturaPasta {
+    seletor_aberto: bool,
+    aguardando: bool,
+}
+
+impl AberturaPasta {
+    /// Abre o seletor. `false` se já há seletor aberto ou abertura pendente.
+    pub fn abrir_seletor(&mut self) -> bool {
+        if self.seletor_aberto || self.aguardando {
+            return false;
+        }
+        self.seletor_aberto = true;
+        true
+    }
+
+    /// O seletor fechou. `escolhida`: o usuário escolheu uma pasta (segue para `workspace.open`).
+    pub fn seletor_fechou(&mut self, escolhida: bool) {
+        self.seletor_aberto = false;
+        self.aguardando = escolhida;
+    }
+
+    /// `workspace.open` concluiu. `true` se havia pedido do usuário pendente (consome o pedido).
+    pub fn concluir(&mut self) -> bool {
+        std::mem::take(&mut self.aguardando)
+    }
+
+    /// `workspace.open` falhou: libera o próximo pedido.
+    pub fn falhou(&mut self) {
+        self.aguardando = false;
     }
 }
 
@@ -715,5 +768,83 @@ mod tests {
             .unwrap()
             .apply_event(None, Event::QuestionRequested { id: "q1".into(), questions: vec![pergunta("Qual?")] });
         assert!(st.workspace_has_pending_work("w1"));
+    }
+
+    #[test]
+    fn pasta_reaberta_com_sessoes_nao_abre_modal() {
+        let mut st = AppState::default();
+        st.anexa_workspace(sample_ws("w1", "C:/work/luna", None), vec![sample_info("s1"), sample_info("s2")]);
+        assert_eq!(st.workspaces[0].session_ids.len(), 2);
+        assert!(!st.deve_abrir_modal_nova_sessao("w1", true));
+    }
+
+    #[test]
+    fn pasta_reaberta_sem_sessoes_abre_modal_so_se_pedida() {
+        let mut st = AppState::default();
+        st.anexa_workspace(sample_ws("w1", "C:/work/luna", None), vec![]);
+        assert!(st.deve_abrir_modal_nova_sessao("w1", true));
+        assert!(!st.deve_abrir_modal_nova_sessao("w1", false));
+    }
+
+    #[test]
+    fn clique_em_projeto_com_sessoes_do_startup_nao_abre_modal() {
+        let mut st = AppState::default();
+        st.sync_snapshot(vec![sample_ws("w1", "C:/work/luna", None)], Some("w1".into()), vec![sample_info("s1")]);
+        assert!(!st.deve_abrir_modal_nova_sessao("w1", true));
+    }
+
+    #[test]
+    fn restauracao_no_startup_nao_abre_modal() {
+        let mut st = AppState::default();
+        st.sync_snapshot(vec![sample_ws("w1", "C:/work/luna", None)], Some("w1".into()), vec![]);
+        assert!(!st.deve_abrir_modal_nova_sessao("w1", false));
+    }
+
+    #[test]
+    fn um_seletor_por_vez_e_cancelar_nao_pede_abertura() {
+        let mut a = AberturaPasta::default();
+        assert!(a.abrir_seletor());
+        assert!(!a.abrir_seletor(), "segundo clique não abre outro seletor");
+        a.seletor_fechou(false);
+        assert!(!a.concluir(), "cancelar não gera abertura");
+        assert!(a.abrir_seletor(), "depois de cancelar, o seletor volta a abrir");
+    }
+
+    #[test]
+    fn pasta_escolhida_bloqueia_novo_seletor_ate_a_abertura_concluir() {
+        let mut a = AberturaPasta::default();
+        assert!(a.abrir_seletor());
+        a.seletor_fechou(true);
+        assert!(!a.abrir_seletor(), "dois pedidos não correm juntos");
+        assert!(a.concluir(), "a abertura veio de pedido do usuário");
+        assert!(!a.concluir(), "o pedido é consumido uma vez");
+        assert!(a.abrir_seletor());
+    }
+
+    #[test]
+    fn falha_na_abertura_libera_e_nao_deixa_pedido_ligado() {
+        let mut a = AberturaPasta::default();
+        assert!(a.abrir_seletor());
+        a.seletor_fechou(true);
+        a.falhou();
+        assert!(a.abrir_seletor());
+        a.seletor_fechou(false);
+        assert!(!a.concluir(), "falha não deixa a próxima abertura pedir modal");
+    }
+
+    #[test]
+    fn erro_de_turno_mais_envio_da_fila_acrescenta_so_as_linhas_novas() {
+        use crate::chat_scroll::plano_de_insercao;
+        let mut s = SessionView::from_info(sample_info("s1"));
+        s.push_user("primeiro".into());
+        s.enqueue_prompt("segundo".into());
+        let linhas_na_lista = s.items.len();
+        s.apply_event(Some(3), Event::TurnFinished { ok: false, error: Some("falhou".into()) });
+        let proximo = s.take_next_queued().expect("fila tem uma mensagem");
+        s.push_user(proximo);
+        let faixa = plano_de_insercao(linhas_na_lista, s.items.len()).expect("ha itens novos");
+        assert_eq!(faixa, linhas_na_lista..linhas_na_lista + 2);
+        let ids: std::collections::HashSet<_> = s.items.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(ids.len(), s.items.len(), "ids de linha duplicados");
     }
 }
