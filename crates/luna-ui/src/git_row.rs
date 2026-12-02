@@ -1,6 +1,7 @@
 //! Linhas do painel Git (P11): cabeçalho de seção (30 px) e linha de arquivo (28 px), com seleção,
 //! badge, nome e pasta, letra de status e a camada de ações que aparece no hover.
 
+use crate::text_clip::UmaLinha;
 use crate::{
     git_ops::{self, GitFile},
     git_rows::{badge_extensao, caminhos_da_secao, letra_status, nome_e_pasta, secao_de, tooltip_status, Secao},
@@ -105,7 +106,7 @@ impl LunaApp {
                 div()
                     .flex_shrink()
                     .min_w_0()
-                    .truncate()
+                    .uma_linha()
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
@@ -233,13 +234,13 @@ impl LunaApp {
                         div()
                             .flex_none()
                             .max_w_full()
-                            .truncate()
+                            .uma_linha()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_primary)
                             .child(nome),
                     )
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(p.text_subtle).child(pasta)),
+                    .child(div().flex_1().min_w_0().uma_linha().text_size(px(11.)).text_color(p.text_subtle).child(pasta)),
             )
             .child(self.render_letra_status(i, &letra, p))
             .when_some(self.overlay_arquivo(i, &f, p, cx), |d, over| d.child(over));

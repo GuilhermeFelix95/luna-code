@@ -1,6 +1,7 @@
 //! Corpo do painel Git (P11): cabeçalho, barra de lote, estados e lista virtualizada (`ListState`,
 //! como o chat). As linhas estão em `git_row`; o rodapé de commit, em `git_commit_footer`.
 
+use crate::text_clip::UmaLinha;
 use crate::{
     diff_view,
     git_ops::batch_counts,
@@ -143,7 +144,7 @@ impl LunaApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .uma_linha()
                     .font_family(FONTE_MONO)
                     .text_size(px(12.))
                     .text_color(p.text_primary)
@@ -200,7 +201,7 @@ impl LunaApp {
             .flex_wrap()
             .items_center()
             .gap_1p5()
-            .child(div().flex_grow().flex_shrink().min_w(px(60.)).truncate().text_size(px(11.5)).text_color(p.text_primary).child(rotulo_n))
+            .child(div().flex_grow().flex_shrink().min_w(px(60.)).uma_linha().text_size(px(11.5)).text_color(p.text_primary).child(rotulo_n))
             .child(
                 acao_btn("git-lote-preparar", btn_preparar, p, ativo_preparar).when(ativo_preparar, |d| {
                     d.on_click(cx.listener(|this, _, _, cx| {

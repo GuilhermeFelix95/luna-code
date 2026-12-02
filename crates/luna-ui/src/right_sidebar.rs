@@ -1,5 +1,6 @@
 //! Sidebar direita: rail de icones (44 px) + painel expansivel (Arquivos, Git, Terminal).
 
+use crate::text_clip::UmaLinha;
 use crate::{
     icons::icon,
     layout_responsivo::{badge_label, clamp_right_width, largura_janela},
@@ -224,7 +225,7 @@ impl LunaApp {
                     .gap_2()
                     .min_w_0()
                     .child(div().text_xs().text_color(p.text_primary).child(title))
-                    .child(div().min_w_0().truncate().text_xs().text_color(p.text_subtle).child(sub)),
+                    .child(div().min_w_0().uma_linha().text_xs().text_color(p.text_subtle).child(sub)),
             )
             .child(
                 div()
@@ -365,7 +366,7 @@ impl LunaApp {
                                     .child(tag),
                             )
                         })
-                        .child(div().min_w_0().truncate().child(label)),
+                        .child(div().min_w_0().uma_linha().child(label)),
                 );
             }
         }
