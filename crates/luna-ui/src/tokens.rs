@@ -1,6 +1,6 @@
 //! Tokens visuais da UI (`specs/ui/tokens.md`). Suporta Dark AMOLED e Light.
 
-use gpui::{px, rgb, rgba, Hsla, Pixels};
+use gpui::{hsla, point, px, rgb, rgba, BoxShadow, Hsla, Pixels};
 use luna_protocol::State;
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,10 @@ pub struct Palette {
     pub allow_all_bg: Hsla,
     pub allow_all_text: Hsla,
     pub modal_backdrop: Hsla,
+    /// Linha selecionada no painel Git (`tokens.md` §4.1).
+    pub bg_selection: Hsla,
+    /// Borda de ação destrutiva por linha ou botão (`tokens.md` §4.1, 50%).
+    pub error_border: Hsla,
 }
 
 impl Palette {
@@ -64,6 +68,8 @@ impl Palette {
             allow_all_bg: rgba(0xF9731624).into(),
             allow_all_text: rgb(0xFDBA74).into(),
             modal_backdrop: rgba(0x000000BD).into(),
+            bg_selection: rgba(0xEEF3F829).into(),
+            error_border: rgba(0xEF444480).into(),
         }
     }
 
@@ -88,6 +94,9 @@ impl Palette {
             allow_all_bg: rgba(0xEA580C1F).into(),
             allow_all_text: rgb(0xC2410C).into(),
             modal_backdrop: rgba(0x0F172A7A).into(),
+            // Sem valor Light na spec (Decisões 4): mesma regra do Dark, text-primary Light a 16%.
+            bg_selection: rgba(0x0F172A29).into(),
+            error_border: rgba(0xDC262680).into(),
         }
     }
 
@@ -108,6 +117,18 @@ pub const SELECTION_BG: u32 = 0xEEF3F828;
 pub const SIDEBAR_WIDTH: Pixels = px(204.);
 pub const SIDEBAR_RAIL_WIDTH: Pixels = px(44.);
 pub const RIGHT_PANEL_DEFAULT_WIDTH: f32 = 320.0;
-pub const RIGHT_PANEL_MIN_WIDTH: f32 = 240.0;
+pub const RIGHT_PANEL_MIN_WIDTH: f32 = 220.0;
 pub const RIGHT_PANEL_MAX_WIDTH: f32 = 560.0;
+/// Largura da alça de redimensionar o painel direito (px).
+pub const RIGHT_RESIZE_HANDLE_WIDTH: f32 = 5.0;
 pub const CHAT_MAX_WIDTH: Pixels = px(680.);
+
+/// Sombra `shadow-popover` (menus: «/» e o do commit). `tokens.md` §4.1.
+pub fn sombra_popover() -> BoxShadow {
+    BoxShadow { color: hsla(0., 0., 0., 0.6), offset: point(px(0.), px(12.)), blur_radius: px(32.), spread_radius: px(0.) }
+}
+
+/// Sombra `shadow-card` (balão de cotas; painel direito sobreposto). `tokens.md` §4.1.
+pub fn sombra_card() -> BoxShadow {
+    BoxShadow { color: hsla(0., 0., 0., 0.6), offset: point(px(0.), px(16.)), blur_radius: px(40.), spread_radius: px(0.) }
+}

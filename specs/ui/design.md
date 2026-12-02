@@ -573,6 +573,45 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 - **Extra (fora dos itens 1–27):** removidos os trechos "pendente de aprovação" de P5, P6 e "Decisões registradas", que contradiziam a aprovação de P1–P6 em 2026-12-01. *(padrão, revisável)*
 - **Notas do mockup, sem decisão nova:** o painel Git ocupa a altura disponível da janela *(padrão, revisável)*; toast e cores do aviso são do Windows (P13); controles do protótipo e dados de exemplo não são textos do app.
 
+### Decisões do painel Git (G2)
+
+> Decisões de implementação do painel Git (P11), registradas em 2026-12-02. Todas *(padrão, revisável)*: o dono do projeto pode mudar qualquer uma.
+
+- **G2.1 Fora de repositório:** a mensagem `Esta pasta não é um repositório Git.` aparece só no rodapé (P11); o corpo fica vazio. Isso deixa de mostrar a lista do snapshot local que §3 descreve para o painel. *(padrão, revisável)*
+- **G2.2 Retornos:** descarte ("Alterações descartadas.", "Arquivos não rastreados apagados.") e commit ("Commit criado.", "Commit criado e enviado.", "Commit criado e sincronizado.") aparecem na linha de retorno do rodapé como última ação. O backend fala pt; a UI traduz pelo idioma do app. English *(proposta)*: "Changes discarded.", "Untracked files deleted.", "Commit created.", "Commit created and pushed.", "Commit created and synced.". A linha de retorno só aparece com o Commit habilitado (P11); com o motivo desabilitado, o motivo ocupa a linha. *(padrão, revisável)*
+- **G2.3 Menu do commit:** fecha com clique fora e com Esc, pelo mesmo padrão do balão de cotas (Decisões 19). *(padrão, revisável)*
+- **G2.4 Clique simples com seleção ativa:** mantém a seleção múltipla e abre o diff. Ctrl+clique só alterna a seleção. *(padrão, revisável)*
+- **G2.5 Foco de teclado nas ações de linha:** fica como pendência (ver abaixo). Hoje as ações de linha aparecem só no hover. Enter e Espaço funcionam nos cabeçalhos de seção. *(padrão, revisável)*
+- **G2.6 Badge de extensão:** 11 px (mínimo de `tokens.md` §2). A Pendência 4 propõe 8,5 px e segue em aberto. *(padrão, revisável)*
+- **G2.7 Caixa de commit:** usa o campo multilinha com 13 / 20 px (métrica do `TextInput`), não 12 / 18 px. Mínimo 30 px e máximo 5 linhas (≈102 px). *(padrão, revisável)*
+- **G2.8 Seções fixas:** Preparadas e Alterações aparecem sempre, mesmo vazias. Conflitos só aparece com conflito (P11). *(padrão, revisável)*
+- **G2.9 Commit e recarga:** o botão Commit só fica desabilitado sem motivo na primeira leitura (sem dados), em erro e durante a operação. Recarga silenciosa com dados não desabilita o botão, para não piscar. Ao fim de um commit criado, o campo só é limpo se o texto ainda for o que foi commitado (comparação sem espaços nas pontas); se o usuário digitou durante o commit, o texto é preservado. Decisões 13 ajustada neste ponto. *(padrão, revisável)*
+- **G2.10 Trava serial:** commit, push, sync, preparar, despreparar e descartar usam uma trava única. Enquanto uma roda, as outras são recusadas e não entram em fila; a trava é liberada ao fim, inclusive em erro. Os controles de Preparar, Despreparar e Descartar (linha, seção e lote) ficam com estilo inativo. Evita corrida no `index.lock`. *(padrão, revisável)*
+
+Outras escolhas de implementação, sem texto na spec:
+
+- **G2.11 Erros:** qualquer falha de operação do Git vai ao banner de erro existente (`banner_error`). Em commit com push falhando, o commit fica feito, a mensagem é limpa, a linha mostra "Commit criado." e o erro vai ao banner. *(padrão, revisável)*
+- **G2.12 Preparar todos (Alterações):** prepara só os caminhos da seção Alterações exibida na lista atual. Nunca usa `git add -A`: arquivo criado depois da lista não entra no índice, e conflito não é marcado como resolvido. *(padrão, revisável)*
+- **G2.13 Cabeçalho da aba Git:** o cabeçalho genérico do painel direito não aparece na aba Git; o cabeçalho de P11 o substitui. *(padrão, revisável)*
+- **G2.14 Menu do commit:** abre empurrando o conteúdo para cima, dentro do rodapé, e não flutua sobre a lista. *(padrão, revisável)*
+- **G2.15 Estilos sem spec:** tooltip com tokens de popover (`bg-surface-elevated`, `border-hover`, 11 px); checkbox marcado com fundo `text-primary`; botões da barra de lote com o estilo das ações de linha; badge com `bg-surface-elevated` e texto `text-muted`; aviso de confirmação em `status-error`, numa linha própria; fonte mono "Consolas". *(padrão, revisável)*
+- **G2.16 Camada das ações de linha:** gradiente de transparente a `bg-elev` (texto da spec), mesmo com o hover em `bg-surface`. *(padrão, revisável)*
+- **G2.17 Tokens Light:** `bg-selection` e `error-border` derivados da regra do Dark, pois a spec não tem valores Light (Decisões 4). *(padrão, revisável)*
+- **G2.18 Confirmação armada:** o descarte armado ("Confirmar descarte") cancela quando o ponteiro sai da própria linha ou do cabeçalho da seção, quando a seleção muda (Ctrl+clique, checkbox ou Limpar), quando a aba do painel troca e em qualquer atualização do Git. *(padrão, revisável)*
+- **G2.19 Checkbox com seleção:** enquanto houver seleção ativa, o checkbox aparece em todas as linhas, não só no hover. *(padrão, revisável)*
+- **G2.20 Largura de 220 px:** o título da seção trunca; as ações da seção não encolhem; a barra de lote quebra linha e o rótulo trunca; os botões de linha têm no máximo 140 px; `Confirmar descarte` tem no máximo 100 px e trunca. Texto da CLI ou do Git nunca decide a largura de um controle de ação (`tokens.md` §3). *(padrão, revisável)*
+- **G2.21 Rolagem ao atualizar:** ao atualizar a lista, o painel mantém o item do topo; se a lista encolheu, volta ao último item. *(padrão, revisável)*
+- **G2.22 Cabeçalho de seção desabilitado:** botões de ação desabilitados não recolhem a seção. *(padrão, revisável)*
+- **G2.23 Caminho fora do repositório:** o diff recusa caminho fora do repositório (`..` ou absoluto), pela mesma validação do backend de preparar e descartar. *(padrão, revisável)*
+
+**Pendências do painel Git (G2):**
+
+1. **Foco de teclado nas ações de linha** (G2.5): mostrar a camada de ações no foco, além do hover.
+2. **Badge de extensão 8,5 px** (Pendência 4): confirmar entre 8,5 px e 11 px (G2.6).
+3. **Estilos de tooltip, checkbox e botões de lote** (G2.15): confirmar em design próprio.
+4. **Badge de contagem do rail** (`99+`, `tokens.md` §4.2): fica para a entrega G3.
+5. **Validação na GUI:** rolagem preservada, hover que cancela a confirmação, layout em 220 px, Ctrl+Enter e Esc no menu. Os testes automáticos cobrem só a lógica pura (ver G2.18 a G2.23).
+
 ## Pendências (mockup de 2026-12-02)
 
 > Itens em aberto. O restante foi resolvido em **Decisões (2026-12-02)**.

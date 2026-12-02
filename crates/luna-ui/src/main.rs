@@ -10,8 +10,14 @@ mod chat_scroll;
 mod diff_view;
 mod file_editor;
 mod files;
+mod git_actions;
+mod git_commit_footer;
 mod git_ops;
 mod git_panel;
+mod git_row;
+mod git_rows;
+mod git_selection;
+mod git_view;
 mod icons;
 mod markdown;
 mod models;
@@ -33,8 +39,10 @@ use bridge::{spawn_bridge, BridgeCmd, BridgeMsg, CLIS};
 use chat_scroll::{ancorar_no_fim, plano_de_insercao, SeguirFim};
 use file_editor::FileEditorState;
 use files::FilesState;
+use git_actions::ModoCommit;
 use git_ops::DiffJob;
 use git_panel::{GitState, RefreshJob};
+use git_view::GitUi;
 use gpui::{
     actions, div, list, prelude::*, px, rgb, rgba, size, App, Application, AsyncApp, Bounds, Context, Entity, FocusHandle,
     Focusable, KeyBinding, ListAlignment, ListState, PathPromptOptions, SharedString, TitlebarOptions, WeakEntity, Window,
@@ -59,7 +67,7 @@ use std::{
     time::{Duration, Instant},
 };
 use text_input::{BlankChanged, SubmitEvent, TextInput};
-use tokens::{Palette, ThemeMode};
+use tokens::{sombra_card, Palette, ThemeMode};
 use tokio::sync::mpsc::UnboundedSender;
 
 actions!(luna_app, [OpenSearch, CloseModal, ToggleSidebar, SaveFile]);
@@ -120,6 +128,7 @@ struct LunaApp {
     right_anim: SlideAnim,
     files_state: FilesState,
     git_state: GitState,
+    git_ui: GitUi,
     term_state: TerminalState,
     file_editor: FileEditorState,
     expanded_changes: HashSet<String>,
@@ -169,7 +178,8 @@ impl LunaApp {
             t
         });
         let git_commit_input = cx.new(|cx| {
-            let mut t = TextInput::new(cx, "Mensagem de commit...");
+            // Mensagem do commit (P11): Enter quebra linha; Ctrl+Enter commita.
+            let mut t = TextInput::new_multiline_enter_newline(cx, "Mensagem do commit", 5);
             t.set_text_color(text_col, cx);
             t
         });
@@ -212,6 +222,12 @@ impl LunaApp {
 
         cx.subscribe(&editor_line_input, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
             this.submit_editor_line(ev.0.clone(), None, cx);
+        })
+        .detach();
+
+        // Ctrl+Enter na mensagem do commit (P11).
+        cx.subscribe(&git_commit_input, |this: &mut LunaApp, _, _: &SubmitEvent, cx| {
+            this.commit_op(cx, ModoCommit::Commit);
         })
         .detach();
 
@@ -261,6 +277,7 @@ impl LunaApp {
             right_anim: SlideAnim::new(0.0),
             files_state: FilesState::default(),
             git_state: GitState::default(),
+            git_ui: GitUi::new(cx),
             term_state: TerminalState::default(),
             file_editor: FileEditorState::default(),
             expanded_changes: HashSet::new(),
@@ -872,7 +889,8 @@ impl LunaApp {
     }
 
     fn close_overlays(&mut self, _: &CloseModal, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal != Modal::None || self.popover != Popover::None {
+        let menu_commit = self.fecha_menu_commit();
+        if self.modal != Modal::None || self.popover != Popover::None || menu_commit {
             self.modal = Modal::None;
             self.popover = Popover::None;
             cx.notify();
@@ -978,16 +996,6 @@ fn render_context_ring(used: u64, limit: u64, p: Palette) -> gpui::Div {
         .text_color(if used > 0 { p.text_muted } else { p.text_subtle })
         .child(ring)
         .child(format!("{pct}%"))
-}
-
-/// Sombra `shadow-card` do balão de cotas (`tokens.md` §4.1).
-fn sombra_card() -> gpui::BoxShadow {
-    gpui::BoxShadow {
-        color: gpui::hsla(0., 0., 0., 0.6),
-        offset: gpui::point(px(0.), px(16.)),
-        blur_radius: px(40.),
-        spread_radius: px(0.),
-    }
 }
 
 /// Uma barra de janela (5 h ou semanal). Sem dado (`None`) mostra `—` em `text-subtle`.
@@ -1368,6 +1376,10 @@ impl Render for LunaApp {
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.popover != Popover::None {
                     this.popover = Popover::None;
+                    cx.notify();
+                }
+                // Clique fora fecha o menu do commit (P11, mesmo padrão do balão de cotas).
+                if this.fecha_menu_commit() {
                     cx.notify();
                 }
             }))

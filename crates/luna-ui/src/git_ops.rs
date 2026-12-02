@@ -139,19 +139,14 @@ pub fn unstage(root: &Path, paths: &[String]) -> Result<String, String> {
     com_caminhos(root, &["restore", "--staged", "--"], paths).map(|_| String::new())
 }
 
-pub fn stage_all(root: &Path) -> Result<String, String> {
-    run_git(root, &["add", "-A"]).map(|_| String::new())
-}
 
 /// Descarta alterações de arquivos rastreados (origem: índice). Arquivo não rastreado dá erro.
 /// Usa o índice como origem para não desfazer o que já está preparado.
-#[allow(dead_code)] // Consumida pelo rodapé de commit (P11); ainda sem uso na UI.
 pub fn discard_tracked(root: &Path, paths: &[String]) -> Result<String, String> {
     com_caminhos(root, &["restore", "--worktree", "--"], paths).map(|_| "Alterações descartadas.".into())
 }
 
 /// Apaga arquivos não rastreados. `git clean` nunca toca em arquivos rastreados.
-#[allow(dead_code)] // Consumida pelo rodapé de commit (P11); ainda sem uso na UI.
 pub fn discard_untracked(root: &Path, paths: &[String]) -> Result<String, String> {
     com_caminhos(root, &["clean", "-f", "--"], paths).map(|_| "Arquivos não rastreados apagados.".into())
 }
@@ -165,7 +160,6 @@ pub fn commit(root: &Path, msg: &str) -> Result<String, String> {
 }
 
 /// Commit e `git push`. Sem upstream, erro com a orientação (nada cria upstream). O commit local fica.
-#[allow(dead_code)] // Consumida pelo rodapé de commit (P11); ainda sem uso na UI.
 pub fn commit_and_push(root: &Path, msg: &str) -> Result<String, String> {
     commit(root, msg)?;
     garante_upstream(root)?;
@@ -174,7 +168,6 @@ pub fn commit_and_push(root: &Path, msg: &str) -> Result<String, String> {
 }
 
 /// Commit, `git pull --ff-only` e `git push`. Falha em qualquer etapa após o commit mantém o commit local.
-#[allow(dead_code)] // Consumida pelo rodapé de commit (P11); ainda sem uso na UI.
 pub fn commit_and_sync(root: &Path, msg: &str) -> Result<String, String> {
     commit(root, msg)?;
     garante_upstream(root)?;
@@ -184,19 +177,16 @@ pub fn commit_and_sync(root: &Path, msg: &str) -> Result<String, String> {
 }
 
 /// Argumentos do push. Nunca contém força (`--force`, `-f`, `--force-with-lease`, refspec com `+`).
-#[allow(dead_code)] // Consumida pelo rodapé de commit (P11); ainda sem uso na UI.
 pub fn push_args() -> &'static [&'static str] {
     &["push"]
 }
 
 /// Argumentos do pull da sincronização: só fast-forward.
-#[allow(dead_code)] // Consumida pelo rodapé de commit (P11); ainda sem uso na UI.
 pub fn pull_args() -> &'static [&'static str] {
     &["pull", "--ff-only"]
 }
 
 /// Motivo que desabilita o Commit, pela ordem: conflitos, nenhum preparado, sem mensagem.
-#[allow(dead_code)] // Consumida pelo rodapé de commit (P11); ainda sem uso na UI.
 pub fn commit_block_reason(conflicts: usize, staged: usize, message: &str) -> Option<&'static str> {
     if conflicts > 0 {
         Some("Resolva os conflitos antes de commitar")
@@ -210,7 +200,6 @@ pub fn commit_block_reason(conflicts: usize, staged: usize, message: &str) -> Op
 }
 
 /// `selected` são chaves `(caminho, preparado)` de `files`. Devolve (preparar, despreparar).
-#[allow(dead_code)] // Consumida pelo rodapé de commit (P11); ainda sem uso na UI.
 pub fn batch_counts(selected: &[(String, bool)], files: &[GitFile]) -> (usize, usize) {
     let (mut preparar, mut despreparar) = (0, 0);
     for (path, staged) in selected {
@@ -224,14 +213,36 @@ pub fn batch_counts(selected: &[(String, bool)], files: &[GitFile]) -> (usize, u
     (preparar, despreparar)
 }
 
-#[allow(dead_code)] // Consumida pelo rodapé de commit (P11); ainda sem uso na UI.
+/// Um commit foi criado quando o HEAD passou a existir ou mudou (comparado antes e depois da operação).
+pub fn criou_commit(antes: Option<&str>, depois: Option<&str>) -> bool {
+    depois.is_some() && antes != depois
+}
+
 pub fn untracked_warning(n: usize) -> String {
     format!("Apaga {n} arquivo(s) não rastreado(s).")
+}
+
+/// SHA do HEAD, ou `None` sem commit. Comparando antes e depois da operação, sabe-se se um commit
+/// foi criado mesmo quando o push que veio em seguida falhou.
+pub fn head_commit(root: &Path) -> Option<String> {
+    run_git(root, &["rev-parse", "--verify", "-q", "HEAD"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Caminhos por comando: evita estourar o limite da linha de comando do Windows.
+const LOTE_CAMINHOS: usize = 200;
+
+/// Roda `comando` em lotes de caminhos e para no primeiro erro.
+pub fn por_lotes(paths: &[String], comando: impl Fn(&[String]) -> Result<String, String>) -> Result<(), String> {
+    paths.chunks(LOTE_CAMINHOS).try_for_each(|lote| comando(lote).map(|_| ()))
 }
 
 impl DiffJob {
     /// Lê o diff desta seleção ou bloco (bloqueante).
     pub fn run(&self) -> Vec<String> {
+        // Caminho fora do repositório (`..`, absoluto) nunca é lido.
+        if validate_rel_paths(std::slice::from_ref(&self.path)).is_err() {
+            return Vec::new();
+        }
         match self.target {
             DiffTarget::Selection { staged } => {
                 let out = if staged {
@@ -272,7 +283,6 @@ fn branch_atual(root: &Path) -> Result<String, String> {
 }
 
 /// Confirma que a branch atual tem upstream. Nunca cria um.
-#[allow(dead_code)] // Consumida pelo rodapé de commit (P11); ainda sem uso na UI.
 fn garante_upstream(root: &Path) -> Result<(), String> {
     let branch = branch_atual(root)?;
     if run_git(root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).is_err() {
