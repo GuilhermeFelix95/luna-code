@@ -9,6 +9,7 @@ Complementa o `CLAUDE.md` global. Em conflito, vale o que está aqui.
 ## Comandos
 - `cargo test --workspace`: deve passar sem avisos.
 - `cargo run -p luna-cli -- --version`.
+- `scripts\luna.cmd` (ou `luna` no PATH, se configurado): compila (incremental) e abre o app. `-NoBuild` só abre; `-Force` encerra app/daemon em execução antes (o Windows trava o exe em uso); `-Release` usa o perfil release.
 - Spikes (`spikes/`) têm workspace próprio: rode `cargo` dentro de `spikes/spike` ou `spikes/spike-ui`. Não são parte do produto.
 
 ## Regras do projeto
