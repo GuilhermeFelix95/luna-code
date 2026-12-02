@@ -13,7 +13,7 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 - **Topo:** ícone oficial da Lua Crescente (visível também no topo do rail quando recolhida) + `Luna Code`, botão de busca (`Ctrl+K`) e botão de recolher para rail de `44 px` (`Ctrl+B`).
 - **Seção `Spaces`:** lista dos workspaces/pastas abertos com botão `+` (abre o modal **Nova sessão** com seletor nativo de pastas).
 - **Seção `Agents`:** lista das sessões com ícone oficial da CLI, nome do workspace + título automático (gerado pelo 1º prompt; `"Nova conversa"` antes disso), ponto de estado e ações de **Renomear** e **Excluir** no hover.
-- **Rodapé:** item **Configurações** (ícone de engrenagem) e, logo abaixo, status do `daemon` + caminho completo (`cwd`) da pasta atual.
+- **Rodapé:** item **Configurações** (ícone de engrenagem), botão compacto apenas com ícone de medidor (`icons/gauge.svg`) que abre o balão de cotas (5h e semanal + tempo para resetar por CLI) e, logo abaixo, status do `daemon` + caminho completo (`cwd`) da pasta atual.
 
 ### 2. Área Principal do Chat
 - **Cabeçalho (`44 px`, estilo Herdr):** sem título de conversa nem caminho; exibe as **abas/cards das CLIs** com seus ícones oficiais (com feixe de luz contínuo circulando a borda da aba focada na cor da marca da CLI, acelerando enquanto `Working`) e um botão **`+`** (somente ícone) à direita para abrir um agente na pasta atual.

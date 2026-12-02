@@ -13,6 +13,7 @@ mod icons;
 mod markdown;
 mod models;
 mod prefs;
+mod quotas;
 mod right_sidebar;
 mod state;
 mod syntax;
@@ -38,6 +39,7 @@ use luna_protocol::{
 };
 use models::{CliErrorInfo, ModelsState};
 use prefs::{Lang, UserPrefs};
+use quotas::CliQuota;
 use right_sidebar::RightTab;
 use state::{AppState, ChatItem, ItemKind, SessionView};
 use terminal::TerminalState;
@@ -73,6 +75,7 @@ enum Popover {
     None,
     Model,
     Effort,
+    Quotas,
 }
 
 struct LunaApp {
@@ -102,6 +105,8 @@ struct LunaApp {
     file_editor: FileEditorState,
     expanded_changes: HashSet<String>,
     expanded_tool_groups: HashSet<String>,
+    quotas: Vec<CliQuota>,
+    quotas_loading: bool,
     new_cli: &'static str,
     new_session_error: Option<CliErrorInfo>,
     creating_session: bool,
@@ -208,6 +213,8 @@ impl LunaApp {
             file_editor: FileEditorState::default(),
             expanded_changes: HashSet::new(),
             expanded_tool_groups: HashSet::new(),
+            quotas: Vec::new(),
+            quotas_loading: false,
             new_cli: "claude",
             new_session_error: None,
             creating_session: false,
@@ -250,6 +257,42 @@ impl LunaApp {
                 refresh: false,
             });
         }
+    }
+
+    fn toggle_quotas_popover(&mut self, cx: &mut Context<Self>) {
+        if self.popover == Popover::Quotas {
+            self.popover = Popover::None;
+            cx.notify();
+            return;
+        }
+        self.popover = Popover::Quotas;
+        if self.quotas.is_empty() {
+            self.refresh_quotas(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn refresh_quotas(&mut self, cx: &mut Context<Self>) {
+        if self.quotas_loading {
+            return;
+        }
+        self.quotas_loading = true;
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(quotas::fetch_all_quotas());
+        });
+        cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| {
+            if let Ok(list) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.quotas = list;
+                    app.quotas_loading = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     fn send_prompt(&mut self, raw: String, cx: &mut Context<Self>) {
@@ -739,6 +782,34 @@ fn render_context_ring(used: u64, limit: u64, p: Palette) -> gpui::Div {
         .child(format!("{pct}%"))
 }
 
+fn render_quota_bar(label: &str, pct: f32, resets_in: &str, fill_col: gpui::Hsla, p: Palette) -> gpui::Div {
+    let pct_round = pct.round() as u64;
+    let frac = (pct / 100.0).clamp(0.0, 1.0);
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(10.5))
+                .text_color(p.text_muted)
+                .child(format!("{label} · {pct_round}%"))
+                .child(div().text_color(p.text_subtle).child(format!("reseta em {resets_in}"))),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded(px(2.))
+                .bg(p.bg_base)
+                .overflow_hidden()
+                .child(div().h_full().w(gpui::relative(frac)).bg(fill_col)),
+        )
+}
+
 fn btn_primary(id: &'static str, label: &str, p: Palette) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -1078,6 +1149,10 @@ impl Render for LunaApp {
         }
         root = root.child(right_rail);
 
+        if self.popover == Popover::Quotas {
+            root = root.child(self.render_quotas_popover(p, cx));
+        }
+
         if let Some(m) = modal {
             root = root.child(m);
         }
@@ -1086,6 +1161,88 @@ impl Render for LunaApp {
 }
 
 impl LunaApp {
+    fn render_quotas_popover(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let mut pop = div()
+            .id("pop-quotas")
+            .absolute()
+            .bottom(px(58.))
+            .left(px(12.))
+            .w(px(292.))
+            .p_3()
+            .rounded(px(10.))
+            .bg(p.bg_surface_elevated)
+            .border_1()
+            .border_color(p.border_hover)
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(p.text_primary).child("Uso das CLIs (5h / semanal)"))
+                    .child(
+                        div()
+                            .id("quotas-refresh")
+                            .size(px(22.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.bg_surface))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_quotas(cx);
+                            }))
+                            .child(icon("icons/refresh.svg", px(12.), p.text_muted)),
+                    ),
+            );
+
+        if self.quotas_loading && self.quotas.is_empty() {
+            return pop.child(div().text_xs().text_color(p.text_subtle).child("Consultando..."));
+        }
+
+        for q in &self.quotas {
+            let brand = cli_brand_color(q.cli, p.text_primary);
+            let mut block = div()
+                .pt_2()
+                .border_t_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(cli_badge(q.cli, px(12.), brand, p))
+                                .child(div().text_xs().text_color(p.text_primary).child(cli_display_name(q.cli))),
+                        )
+                        .when_some(q.note.clone(), |d, note| {
+                            d.child(div().text_size(px(10.5)).text_color(p.text_subtle).child(note))
+                        }),
+                );
+
+            if let Some(fh) = &q.five_hour {
+                block = block.child(render_quota_bar("Janela 5h", fh.pct, &fh.resets_in, brand, p));
+            }
+            if let Some(wk) = &q.weekly {
+                block = block.child(render_quota_bar("Semanal", wk.pct, &wk.resets_in, brand, p));
+            }
+            pop = pop.child(block);
+        }
+
+        pop
+    }
+
     fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
         let st = self.state.borrow();
         let active_wid = st.active_workspace_id.clone();
@@ -1233,6 +1390,27 @@ impl LunaApp {
                         .border_t_1()
                         .border_color(p.border_subtle)
                         .w_full()
+                        .child(
+                            div()
+                                .id("rail-quotas")
+                                .size(px(28.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .when(self.popover == Popover::Quotas, |d| d.bg(p.bg_surface_elevated))
+                                .hover(move |s| s.bg(p.bg_surface))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_quotas_popover(cx);
+                                }))
+                                .child(icon(
+                                    "icons/gauge.svg",
+                                    px(15.),
+                                    if self.popover == Popover::Quotas { p.text_bold_accent } else { p.text_muted },
+                                )),
+                        )
                         .child(
                             div()
                                 .id("rail-settings")
@@ -1428,23 +1606,52 @@ impl LunaApp {
                     .border_color(p.border_subtle)
                     .child(
                         div()
-                            .id("btn-settings")
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py_1p5()
-                            .rounded(px(6.))
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.modal = Modal::Settings;
-                                cx.notify();
-                            }))
-                            .child(icon("icons/settings.svg", px(13.), p.text_muted))
-                            .child(self.tr("Configuracoes", "Settings")),
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("btn-settings")
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded(px(6.))
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = Modal::Settings;
+                                        cx.notify();
+                                    }))
+                                    .child(icon("icons/settings.svg", px(13.), p.text_muted))
+                                    .child(self.tr("Configuracoes", "Settings")),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-quotas")
+                                    .flex_none()
+                                    .size(px(28.))
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .when(self.popover == Popover::Quotas, |d| d.bg(p.bg_surface_elevated))
+                                    .hover(move |s| s.bg(p.bg_surface))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_quotas_popover(cx);
+                                    }))
+                                    .child(icon(
+                                        "icons/gauge.svg",
+                                        px(14.),
+                                        if self.popover == Popover::Quotas { p.text_bold_accent } else { p.text_muted },
+                                    )),
+                            ),
                     )
                     .child(
                         div()
