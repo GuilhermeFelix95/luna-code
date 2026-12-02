@@ -217,7 +217,7 @@ mod tests {
         let mut term = TerminalState::default();
         let cwd = std::env::temp_dir();
         let rx = term.start(&cwd).expect("shell deve iniciar");
-        term.send_line("Write-Output LUNA_TERM_OK");
+        term.send_line("echo LUNA_TERM_OK");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         let mut collected = String::new();
         while std::time::Instant::now() < deadline {
