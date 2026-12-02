@@ -16,7 +16,7 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 - **Rodapé:** item **Configurações** (ícone de engrenagem) e, logo abaixo, status do `daemon` + caminho completo (`cwd`) da pasta atual.
 
 ### 2. Área Principal do Chat
-- **Cabeçalho (`44 px`, estilo Herdr):** sem título de conversa nem caminho; exibe apenas as **abas/cards das CLIs** com seus ícones oficiais e um botão **`+`** (somente ícone) à direita para abrir um agente na pasta atual.
+- **Cabeçalho (`44 px`, estilo Herdr):** sem título de conversa nem caminho; exibe as **abas/cards das CLIs** com seus ícones oficiais (com feixe de luz contínuo circulando a borda da aba focada na cor da marca da CLI, acelerando enquanto `Working`) e um botão **`+`** (somente ícone) à direita para abrir um agente na pasta atual.
 - **Stream de mensagens (`max-width: 680 px`, virtualizado com `ListState`):**
   - **Empty state:** ícone da Lua Crescente, CLI + workspace atual e atalhos quando não há mensagens.
   - **Usuário / Assistente / Raciocínio / Ferramentas:** usuário em bloco discreto à direita; assistente sem caixa com renderização Markdown completa (títulos, listas, blocos de código, código inline, itálico e negrito destacado em `text-bold-accent` no modo Dark, nunca exibindo asteriscos crus); raciocínio em bloco minimalista recolhido por padrão (`▸ Pensando...` com indicador ativo durante o turno e `▸ Raciocínio` após finalizar, sem preview no cabeçalho, expandindo em texto com borda lateral sutil à esquerda; oculto se vazio); ferramentas recolhidas por padrão e expansíveis por clique.

@@ -9,6 +9,7 @@ mod markdown;
 mod models;
 mod prefs;
 mod state;
+mod tab_beam;
 mod text_input;
 mod tokens;
 
@@ -78,6 +79,7 @@ struct LunaApp {
     creating_session: bool,
     cmd: UnboundedSender<BridgeCmd>,
     focus: FocusHandle,
+    beam_epoch: std::time::Instant,
 }
 
 impl LunaApp {
@@ -143,6 +145,7 @@ impl LunaApp {
             creating_session: false,
             cmd,
             focus: cx.focus_handle(),
+            beam_epoch: std::time::Instant::now(),
         }
     }
 
@@ -1204,6 +1207,7 @@ impl LunaApp {
                 div()
                     .id(SharedString::from(format!("tab-{}", s.info.session_id)))
                     .group("tab_row")
+                    .relative()
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -1214,6 +1218,14 @@ impl LunaApp {
                     .border_1()
                     .cursor_pointer()
                     .when(is_act, |d| d.bg(p.bg_surface_elevated).border_color(p.border_subtle).text_color(p.text_primary))
+                    .when(is_act, |d| {
+                        d.child(tab_beam::render_tab_beam(
+                            self.beam_epoch,
+                            &s.info.cli,
+                            s.info.turn_active,
+                            px(7.),
+                        ))
+                    })
                     .when(!is_act, |d| {
                         d.border_color(rgba(0x00000000))
                             .text_color(p.text_muted)
