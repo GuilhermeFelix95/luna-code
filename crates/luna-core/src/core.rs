@@ -30,6 +30,7 @@ use std::{
 use tokio::sync::{mpsc, Notify};
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MODELS_CACHE_TTL_SECS: i64 = 6 * 3600;
 
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
@@ -58,7 +59,8 @@ pub struct Core {
     db: Arc<Db>,
     workspaces: Mutex<WorkspaceStore>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
-    models_cache: Mutex<HashMap<String, Vec<ModelInfo>>>,
+    models_cache: Mutex<HashMap<String, (Vec<ModelInfo>, i64)>>,
+    models_refreshing: Mutex<HashSet<String>>,
     next_ws_id: AtomicU64,
     next_session_id: AtomicU64,
     shutdown: Notify,
@@ -195,13 +197,16 @@ impl Core {
             sessions_map.insert(row.id, sess);
         }
 
+        let cached_models = db.load_models_cache().unwrap_or_default();
+
         Arc::new(Self {
             factory: Arc::new(factory),
             config,
             db,
             workspaces: Mutex::new(WorkspaceStore { by_id: ws_map, active_id }),
             sessions: Mutex::new(sessions_map),
-            models_cache: Mutex::default(),
+            models_cache: Mutex::new(cached_models),
+            models_refreshing: Mutex::default(),
             next_ws_id: AtomicU64::new(loaded.max_workspace_num + 1),
             next_session_id: AtomicU64::new(loaded.max_session_num + 1),
             shutdown: Notify::new(),
@@ -455,12 +460,37 @@ impl Core {
             let _ = normalize_dir(cwd)?;
         }
         if !p.refresh
-            && let Some(cached) = self.models_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&p.cli).cloned()
+            && let Some((cached, _)) = self.models_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&p.cli).cloned()
         {
             return Ok(ModelsListResult { models: cached });
         }
+        let models = self.probe_and_store_models(&p.cli, p.cwd.as_deref()).await?;
+        Ok(ModelsListResult { models })
+    }
+
+    pub(crate) fn is_models_cache_stale(&self, cli: &str, max_age_secs: i64) -> bool {
+        let now = now_unix();
+        let cache = self.models_cache.lock().unwrap_or_else(|e| e.into_inner());
+        match cache.get(cli) {
+            Some((_, updated_at)) => now.saturating_sub(*updated_at) >= max_age_secs,
+            None => false,
+        }
+    }
+
+    pub(crate) async fn refresh_models_silent(&self, cli: String) {
+        {
+            let mut refreshing = self.models_refreshing.lock().unwrap_or_else(|e| e.into_inner());
+            if !refreshing.insert(cli.clone()) {
+                return;
+            }
+        }
+        let _ = self.probe_and_store_models(&cli, None).await;
+        self.models_refreshing.lock().unwrap_or_else(|e| e.into_inner()).remove(&cli);
+    }
+
+    async fn probe_and_store_models(&self, cli: &str, cwd: Option<&str>) -> Result<Vec<ModelInfo>, RpcFailure> {
         let _temp_guard;
-        let probe_path = match &p.cwd {
+        let probe_path = match cwd {
             Some(c) => PathBuf::from(c),
             None => {
                 let t = TempProbeDir::create().map_err(|e| RpcFailure::models_unavailable("failed", e.to_string(), vec![]))?;
@@ -469,11 +499,10 @@ impl Core {
                 path
             }
         };
-        let cli = p.cli.clone();
-        let probed = tokio::time::timeout(MODELS_TIMEOUT, self.factory.list_models(&cli, &probe_path)).await;
+        let probed = tokio::time::timeout(MODELS_TIMEOUT, self.factory.list_models(cli, &probe_path)).await;
         let models = match probed {
             Ok(Ok(m)) => m,
-            Ok(Err(e)) => return Err(models_failure(&cli, &e, vec![])),
+            Ok(Err(e)) => return Err(models_failure(cli, &e, vec![])),
             Err(_) => {
                 return Err(RpcFailure::models_unavailable(
                     "timeout",
@@ -482,8 +511,13 @@ impl Core {
                 ))
             }
         };
-        self.models_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(cli, models.clone());
-        Ok(ModelsListResult { models })
+        let now = now_unix();
+        self.models_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cli.to_string(), (models.clone(), now));
+        let _ = self.db.save_models_cache(cli, &models, now);
+        Ok(models)
     }
 
     // ---------- Sessoes ----------

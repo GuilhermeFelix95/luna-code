@@ -1,7 +1,8 @@
 //! Servidor JSON-RPC do daemon sobre o `luna-ipc`. Traduz linhas JSON para chamadas do [`Core`] e
-//! entrega as respostas e as notificacoes. Requisicoes de uma mesma conexao sao atendidas em ordem.
+//! entrega as respostas e as notificacoes. Requisicoes da mesma conexao rodam de forma concorrente.
 
 use crate::{
+    core::MODELS_CACHE_TTL_SECS,
     error::RpcFailure,
     session::{Broadcast, Logged},
     Core,
@@ -19,7 +20,12 @@ use luna_protocol::{
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, io, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 use tokio::{
     io::{BufReader, WriteHalf},
     sync::{broadcast::error::RecvError, oneshot, watch, Mutex},
@@ -59,12 +65,12 @@ pub async fn serve(core: Arc<Core>, mut listener: Listener) -> io::Result<()> {
     Ok(())
 }
 
-/// Estado de uma conexao: onde escrever e quais sessoes ela assina.
-struct Conn {
-    writer: Writer,
-    subscriptions: HashMap<String, JoinHandle<()>>,
-    /// Sinais para liberar os encaminhadores de eventos so depois que a resposta do `subscribe` foi escrita.
-    release_after_reply: Vec<oneshot::Sender<()>>,
+type Subscriptions = Arc<StdMutex<HashMap<String, JoinHandle<()>>>>;
+
+struct CallOutcome {
+    value: Value,
+    shutdown: bool,
+    release: Option<oneshot::Sender<()>>,
 }
 
 async fn send(writer: &Writer, msg: &Value) -> io::Result<()> {
@@ -83,11 +89,13 @@ async fn handle_connection(core: Arc<Core>, conn: Connection, mut stop: watch::R
     let (read, write) = tokio::io::split(conn);
     let mut reader = BufReader::new(read);
     let writer: Writer = Arc::new(Mutex::new(write));
-    let mut conn = Conn { writer: writer.clone(), subscriptions: HashMap::new(), release_after_reply: vec![] };
+    let subscriptions: Subscriptions = Arc::default();
+    let mut tasks: JoinSet<()> = JoinSet::new();
 
     loop {
         let read = tokio::select! {
             r = framing::read_line(&mut reader, framing::MAX_LINE_BYTES) => r,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
             // Daemon encerrando: sai do laco; as assinaturas terminam de entregar `session.closed` abaixo.
             _ = stop.changed() => break,
         };
@@ -105,43 +113,50 @@ async fn handle_connection(core: Arc<Core>, conn: Connection, mut stop: watch::R
         if line.trim().is_empty() {
             continue;
         }
-        let (reply, shutdown) = match classify(&line) {
+        match classify(&line) {
             Incoming::Request { id, method, params } => {
-                let (result, shutdown) = match call(&core, &mut conn, &method, params).await {
-                    Ok((v, s)) => (Ok(v), s),
-                    Err(e) => (Err(e), false),
-                };
-                (Some(response(id, result)), shutdown)
+                let core = core.clone();
+                let writer = writer.clone();
+                let subscriptions = subscriptions.clone();
+                tasks.spawn(async move {
+                    let (reply, shutdown, release) = match call(&core, &writer, &subscriptions, &method, params).await {
+                        Ok(out) => (response(id, Ok(out.value)), out.shutdown, out.release),
+                        Err(e) => (response(id, Err(e)), false, None),
+                    };
+                    let _ = send(&writer, &reply).await;
+                    if let Some(go) = release {
+                        let _ = go.send(());
+                    }
+                    if shutdown {
+                        core.request_shutdown();
+                    }
+                });
             }
             Incoming::Garbage(raw) => {
                 let code = if serde_json::from_str::<Value>(&raw).is_err() { error_code::PARSE_ERROR } else { error_code::INVALID_REQUEST };
-                (Some(response(Value::Null, Err(RpcFailure::new(code, "requisicao JSON-RPC invalida")))), false)
+                if send(&writer, &response(Value::Null, Err(RpcFailure::new(code, "requisicao JSON-RPC invalida"))))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
             // O cliente nao envia notificacoes nem respostas na v1.
-            Incoming::Notification { .. } | Incoming::Response { .. } => (None, false),
-        };
-        if let Some(r) = reply
-            && send(&writer, &r).await.is_err()
-        {
-            break;
-        }
-        for go in conn.release_after_reply.drain(..) {
-            let _ = go.send(());
-        }
-        if shutdown {
-            core.request_shutdown();
+            Incoming::Notification { .. } | Incoming::Response { .. } => {}
         }
     }
+    tasks.abort_all();
+    let drained: Vec<JoinHandle<()>> = subscriptions.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, h)| h).collect();
     if *stop.borrow() {
         // Encerramento do daemon: as sessoes ja foram fechadas e cada encaminhador esta entregando
         // `session.closed`; espera (com limite) antes de soltar a conexao.
-        for (_, handle) in conn.subscriptions.drain() {
+        for handle in drained {
             if tokio::time::timeout(SHUTDOWN_GRACE, handle).await.is_err() {
                 // estourou o limite: o `JoinHandle` consumido pelo timeout ja foi solto
             }
         }
     } else {
-        for (_, handle) in conn.subscriptions.drain() {
+        for handle in drained {
             handle.abort();
         }
     }
@@ -156,11 +171,12 @@ fn json_of<T: Serialize>(v: T) -> Result<Value, RpcFailure> {
     serde_json::to_value(v).map_err(|e| RpcFailure::new(error_code::INVALID_REQUEST, format!("falha ao serializar a resposta: {e}")))
 }
 
-/// Executa um metodo. Devolve o resultado e se o daemon deve encerrar depois de responder.
-async fn call(core: &Arc<Core>, conn: &mut Conn, name: &str, params: Value) -> Result<(Value, bool), RpcFailure> {
+/// Executa um metodo. Devolve o resultado, se o daemon deve encerrar e eventual sinal de `subscribe`.
+async fn call(core: &Arc<Core>, writer: &Writer, subscriptions: &Subscriptions, name: &str, params: Value) -> Result<CallOutcome, RpcFailure> {
+    let mut release = None;
     let value = match name {
         method::HELLO => json_of(core.hello(parse::<HelloParams>(params)?)?)?,
-        method::SHUTDOWN => return Ok((json_of(OkResult::yes())?, true)),
+        method::SHUTDOWN => return Ok(CallOutcome { value: json_of(OkResult::yes())?, shutdown: true, release: None }),
         method::SESSION_CREATE => json_of(core.create_session(parse::<SessionCreateParams>(params)?).await?)?,
         method::SESSION_RESUME => json_of(core.resume_session(parse::<SessionResumeParams>(params)?).await?)?,
         method::SESSION_LIST => json_of(core.list_sessions(parse::<SessionListParams>(params)?))?,
@@ -192,7 +208,19 @@ async fn call(core: &Arc<Core>, conn: &mut Conn, name: &str, params: Value) -> R
             core.respond_permission(parse::<PermissionRespondParams>(params)?).await?;
             json_of(OkResult::yes())?
         }
-        method::MODELS_LIST => json_of(core.list_models(parse::<ModelsListParams>(params)?).await?)?,
+        method::MODELS_LIST => {
+            let p = parse::<ModelsListParams>(params)?;
+            let cli = p.cli.clone();
+            let refresh = p.refresh;
+            let res = core.list_models(p).await?;
+            if !refresh && core.is_models_cache_stale(&cli, MODELS_CACHE_TTL_SECS) {
+                let c = core.clone();
+                tokio::spawn(async move {
+                    c.refresh_models_silent(cli).await;
+                });
+            }
+            json_of(res)?
+        }
         method::WORKSPACE_OPEN => json_of(core.open_workspace(parse::<WorkspaceOpenParams>(params)?)?)?,
         method::WORKSPACE_LIST => json_of(core.list_workspaces(parse::<WorkspaceListParams>(params)?))?,
         method::WORKSPACE_UPDATE => json_of(core.update_workspace(parse::<WorkspaceUpdateParams>(params)?)?)?,
@@ -200,33 +228,43 @@ async fn call(core: &Arc<Core>, conn: &mut Conn, name: &str, params: Value) -> R
             core.close_workspace(parse::<WorkspaceCloseParams>(params)?).await?;
             json_of(OkResult::yes())?
         }
-        method::EVENTS_SUBSCRIBE => json_of(subscribe(core, conn, parse::<SubscribeParams>(params)?)?)?,
+        method::EVENTS_SUBSCRIBE => {
+            let (res, go) = subscribe(core, writer, subscriptions, parse::<SubscribeParams>(params)?)?;
+            release = Some(go);
+            json_of(res)?
+        }
         method::EVENTS_UNSUBSCRIBE => {
-            if let Some(h) = conn.subscriptions.remove(&parse::<SessionIdParams>(params)?.session_id) {
+            let sid = parse::<SessionIdParams>(params)?.session_id;
+            if let Some(h) = subscriptions.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid) {
                 h.abort();
             }
             json_of(OkResult::yes())?
         }
         other => return Err(RpcFailure::new(error_code::METHOD_NOT_FOUND, format!("metodo desconhecido: {other}"))),
     };
-    Ok((value, false))
+    Ok(CallOutcome { value, shutdown: false, release })
 }
 
-fn subscribe(core: &Arc<Core>, conn: &mut Conn, p: SubscribeParams) -> Result<SubscribeResult, RpcFailure> {
+fn subscribe(
+    core: &Arc<Core>,
+    writer: &Writer,
+    subscriptions: &Subscriptions,
+    p: SubscribeParams,
+) -> Result<(SubscribeResult, oneshot::Sender<()>), RpcFailure> {
+    let mut subs = subscriptions.lock().unwrap_or_else(|e| e.into_inner());
     // Uma assinatura que terminou sozinha (lagged ou sessao fechada) nao conta como ativa.
-    if conn.subscriptions.get(&p.session_id).is_some_and(|h| h.is_finished()) {
-        conn.subscriptions.remove(&p.session_id);
+    if subs.get(&p.session_id).is_some_and(|h| h.is_finished()) {
+        subs.remove(&p.session_id);
     }
-    if conn.subscriptions.contains_key(&p.session_id) {
+    if subs.contains_key(&p.session_id) {
         return Err(RpcFailure::new(error_code::ALREADY_SUBSCRIBED, format!("esta conexao ja assina a sessao {}", p.session_id)));
     }
     let snap = core.subscribe(&p)?;
     let result = SubscribeResult { replaying: snap.replay.len() as u64, first_seq: snap.first_seq, last_seq: snap.last_seq, truncated: snap.truncated };
     let (go_tx, go_rx) = oneshot::channel();
-    conn.release_after_reply.push(go_tx);
-    let handle = tokio::spawn(forward(conn.writer.clone(), p.session_id.clone(), snap.replay, snap.pending_delta, snap.live, p.from, go_rx));
-    conn.subscriptions.insert(p.session_id, handle);
-    Ok(result)
+    let handle = tokio::spawn(forward(writer.clone(), p.session_id.clone(), snap.replay, snap.pending_delta, snap.live, p.from, go_rx));
+    subs.insert(p.session_id, handle);
+    Ok((result, go_tx))
 }
 
 async fn notify<T: Serialize>(writer: &Writer, method: &str, params: T) -> io::Result<()> {

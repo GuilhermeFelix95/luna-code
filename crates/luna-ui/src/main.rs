@@ -25,7 +25,11 @@ use luna_protocol::{
 use models::{CliErrorInfo, ModelsState};
 use prefs::{Lang, UserPrefs};
 use state::{AppState, ChatItem, ItemKind, SessionView};
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 use text_input::{SubmitEvent, TextInput};
 use tokens::{Palette, ThemeMode};
 use tokio::sync::mpsc::UnboundedSender;
@@ -59,6 +63,7 @@ struct LunaApp {
     state: Rc<RefCell<AppState>>,
     prefs: UserPrefs,
     models: HashMap<String, ModelsState>,
+    requested_models: HashSet<String>,
     list_state: ListState,
     composer: Entity<TextInput>,
     search_input: Entity<TextInput>,
@@ -80,10 +85,8 @@ impl LunaApp {
         let state = Rc::new(RefCell::new(AppState::default()));
         let list_state = ListState::new(0, ListAlignment::Bottom, px(400.));
 
-        let mut models = HashMap::new();
-        for cli in CLIS {
-            models.insert(cli.to_string(), ModelsState::Loading);
-        }
+        let models = HashMap::new();
+        let requested_models = HashSet::new();
 
         let text_col = if prefs.theme == ThemeMode::Light { 0x0F172A } else { 0xEEF3F8 };
         let composer = cx.new(|cx| {
@@ -125,6 +128,7 @@ impl LunaApp {
             state,
             prefs,
             models,
+            requested_models,
             list_state,
             composer,
             search_input,
@@ -161,6 +165,16 @@ impl LunaApp {
 
     fn models_state(&self, cli: &str) -> &ModelsState {
         self.models.get(cli).unwrap_or(&ModelsState::Loading)
+    }
+
+    fn ensure_models(&mut self, cli: &str) {
+        if self.requested_models.insert(cli.to_string()) {
+            self.models.entry(cli.to_string()).or_insert(ModelsState::Loading);
+            let _ = self.cmd.send(BridgeCmd::LoadModels {
+                cli: cli.to_string(),
+                refresh: false,
+            });
+        }
     }
 
     fn send_prompt(&mut self, raw: String, cx: &mut Context<Self>) {
@@ -293,13 +307,18 @@ impl LunaApp {
                 active_workspace_id,
                 sessions,
             } => {
-                let active_wid = {
+                let (active_wid, clis) = {
                     let mut st = self.state.borrow_mut();
                     st.daemon_version = Some(daemon_version);
                     st.banner_error = None;
+                    let clis: Vec<String> = sessions.iter().map(|s| s.cli.clone()).collect();
                     st.sync_snapshot(workspaces, active_workspace_id, sessions);
-                    st.active_workspace_id.clone()
+                    (st.active_workspace_id.clone(), clis)
                 };
+                for cli in clis {
+                    self.requested_models.insert(cli.clone());
+                    self.models.entry(cli).or_insert(ModelsState::Loading);
+                }
                 if let Some(wid) = active_wid {
                     self.resume_workspace_sessions(&wid);
                 }
@@ -439,6 +458,10 @@ impl LunaApp {
         self.popover = Popover::None;
         self.new_session_error = None;
         self.creating_session = false;
+        // Carrega sob demanda os modelos das CLIs ao abrir o modal '+'
+        for cli in CLIS {
+            self.ensure_models(cli);
+        }
         // Seleciona a primeira CLI instalada caso a atual nao esteja instalada
         if self.models_state(self.new_cli).is_not_installed()
             && let Some(first_ok) = CLIS.iter().copied().find(|c| !self.models_state(c).is_not_installed())
@@ -1656,7 +1679,15 @@ impl LunaApp {
                         .hover(move |st| st.border_color(p.border_hover).text_color(p.text_primary))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.popover = if this.popover == Popover::Model { Popover::None } else { Popover::Model };
+                            if this.popover == Popover::Model {
+                                this.popover = Popover::None;
+                            } else {
+                                let cli = this.state.borrow().selected().map(|s| s.info.cli.clone());
+                                if let Some(cli) = cli {
+                                    this.ensure_models(&cli);
+                                }
+                                this.popover = Popover::Model;
+                            }
                             cx.notify();
                         }))
                 })
