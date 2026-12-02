@@ -1090,6 +1090,37 @@ mod tests {
         );
     }
 
+    /// `commands_available` e persistido como os demais eventos de sessao: entra no log e, portanto, no
+    /// replay de quem assina depois (a GUI reconstroi a lista a partir dele).
+    #[tokio::test]
+    async fn lista_de_comandos_entra_no_log_e_no_replay() {
+        use luna_protocol::{CommandInfo, CommandSource};
+        let commands = vec![CommandInfo { name: "review".into(), description: "Revisa".into(), hint: None, source: CommandSource::Project }];
+        let turno = Turn { steps: vec![Step::Emit(Event::CommandsAvailable { commands: commands.clone() })] };
+        let script = Script { session_ref: "ses_comandos".into(), turns: vec![turno] };
+        let core = Core::with_config(Roteiro(script), CoreConfig::default());
+        let params = SessionCreateParams {
+            cli: "scripted".into(),
+            cwd: std::env::temp_dir().display().to_string(),
+            workspace_id: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+        };
+        let sid = core.create_session(params).await.unwrap().session_id;
+        core.prompt(SessionPromptParams { session_id: sid.clone(), text: "oi".into() }).await.unwrap();
+
+        let mut log = vec![];
+        for _ in 0..1000 {
+            log = core.subscribe(&SubscribeParams { session_id: sid.clone(), from: 0 }).unwrap().replay.into_iter().map(|l| l.event).collect();
+            if log.iter().any(|e| matches!(e, Event::TurnFinished { .. })) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(log.contains(&Event::CommandsAvailable { commands }), "a lista deve estar no replay: {log:?}");
+    }
+
     /// Prompt recusado pela CLI (aqui: nenhum turno roteirizado, o adaptador devolve erro). Fixa o que
     /// specs/api/ipc-methods.md documenta: a mensagem fica no log, sem `working` nem `turn_finished` para ela, e o turno
     /// e desfeito, entao a sessao nao fica presa em `turn_active`.

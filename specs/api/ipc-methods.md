@@ -8,7 +8,7 @@ Contrato entre o daemon (`luna`) e os clientes (`luna-app`, `luna run`). O trans
 - JSON-RPC 2.0, **uma mensagem por linha**, UTF-8. Tamanho máximo de uma linha: **8 MiB**; acima disso o daemon responde `-32600` e fecha a conexão.
 - `params` é sempre um objeto (parâmetros nomeados). Campos desconhecidos são **ignorados** (compatibilidade futura); campo ausente ou de tipo errado gera `-32602` com a mensagem dizendo qual.
 - O `id` da requisição (número ou texto) é devolvido igual na resposta.
-- Versão do contrato: `PROTOCOL_VERSION = 2`. Mudança incompatível incrementa o número. v2: `permission.respond` perde `answers`; novo `question.respond` e `pending_question` em `SessionInfo`; `AskUserQuestion` deixa de ser permissão.
+- Versão do contrato: `PROTOCOL_VERSION = 2`. Mudança incompatível incrementa o número; adicionar um tipo de evento não é incompatível (protocol.md, seção 2). v2: `permission.respond` perde `answers`; novo `question.respond` e `pending_question` em `SessionInfo`; `AskUserQuestion` deixa de ser permissão.
 - Nomes de métodos: `área.ação`, em minúsculas. Nomes de eventos e valores de enumeração: `snake_case`.
 - As requisições de **uma mesma conexão são atendidas em ordem**; conexões diferentes são independentes. Um cliente que precisa de concorrência abre outra conexão.
 - Uma linha que não é JSON recebe `-32700`; JSON que não é uma requisição, `-32601`/`-32600`. Em ambos os casos a conexão continua utilizável (só a linha acima de 8 MiB ou não UTF-8 a encerra).

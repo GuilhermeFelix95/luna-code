@@ -15,6 +15,9 @@ Métodos, notificações, erros e garantias de ordem: [ipc-methods.md](ipc-metho
 ## 2. Contrato de eventos do Luna (o que a GUI enxerga)
 A GUI e o `run` só leem estes eventos. Nenhum formato de CLI atravessa esta fronteira. O contrato é versionado (`PROTOCOL_VERSION`). Os nomes abaixo são os do fio (campo `type`, em `snake_case`); o formato é fixado por testes em `luna-protocol`.
 
+**Compatibilidade:** adicionar um tipo de evento (ou um evento novo) **não** sobe `PROTOCOL_VERSION`: um cliente que não conhece a notificação a ignora (`ServerMessage::Unknown` em `luna-ipc`). Mudar nome ou campo de um evento existente, ou removê-lo, é incompatível e sobe a versão.
+
+
 | Evento (`type`) | Campos |
 |---|---|
 | `session_started` | `cli`, `session_ref` (referência da sessão na CLI, para retomar), `cwd`. **Uma única vez por sessão** (sempre `seq` 1) |
@@ -25,6 +28,7 @@ A GUI e o `run` só leem estes eventos. Nenhum formato de CLI atravessa esta fro
 | `question_requested` / `question_resolved` | `id`, `questions`: `[{ header, question, options: [{ label, description }], multi_select }]` / `id`, `outcome` (`answered`, `dismissed`, `cancelled`). Só `AskUserQuestion` do Claude Code; **nunca** gera `permission_requested`. Respondido por `question.respond` (ipc-methods.md). O `question_resolved` não repete as respostas |
 | `status` | `state` (`working`, `waiting_permission`, `idle`, `error`), `detail` |
 | `turn_finished` | `ok`, `error` |
+| `commands_available` | `commands`: `[CommandInfo]`, lista **completa** de comandos invocáveis da sessão. Cada evento substitui o anterior. Ver "Comandos disponíveis" |
 | `raw` | `cli`, `payload`: dado original da CLI, só para depuração e testes; a GUI ignora |
 
 Regras:
@@ -34,12 +38,33 @@ Regras:
 - Sessão restaurada que não retomou fica `inactive` (estado da sessão em `session.list`, não evento); a UI oferece reiniciar via `session.resume`. Se a **própria CLI** não consegue retomar a conversa, o daemon cria **automaticamente, sem confirmação**, uma sessão nova ligada à anterior (`previous_session_id`), reaplicando título, modelo, effort e permissão (ipc-methods.md, `session.resume`). CLI ausente, não autenticada ou erro transitório não ativam isso.
 
 ### Persistência e `seq`
-- **Persistidos** (têm `seq`): `session_started`, `session_resumed`, `message_final`, `tool_started`, `tool_finished`, `permission_requested`, `permission_resolved`, `question_requested`, `question_resolved`, `status`, `turn_finished`.
+- **Persistidos** (têm `seq`): `session_started`, `session_resumed`, `message_final`, `tool_started`, `tool_finished`, `permission_requested`, `permission_resolved`, `question_requested`, `question_resolved`, `status`, `turn_finished`, `commands_available`, `context_usage`.
 - **Só em memória** (sem `seq`; na notificação `event` o campo `seq` é `null`): `message_delta` e `raw`. São entregues ao vivo, na ordem de chegada, entre os persistidos. Não vão ao banco nem ao replay.
 - **Um único contador:** `seq` é o contador do log persistido e só avança quando o daemon grava um evento. Não existe numeração separada para a memória. `first_seq`, `last_seq`, `from` e `events.lagged` referem-se só a ele; o cliente deduplica por `seq` e ignora a ausência dele nos voláteis.
 - **Mensagem consolidada:** toda mensagem termina em exatamente um `message_final` (o texto completo) persistido. Se o adaptador não o emitir, o daemon o monta a partir dos `message_delta` ao fim da mensagem (ou do turno) e o grava.
 - **Mensagem em andamento ao assinar:** o daemon guarda em memória o texto acumulado da mensagem em curso; `events.subscribe` entrega o replay persistido e, em seguida, um `message_delta` (`seq: null`) com o acumulado, e segue ao vivo. O `message_final` posterior o substitui.
 - Queda do daemon no meio de um turno: o log persistido pode terminar sem `turn_finished`; a sessão volta `inactive` e o texto parcial (só em memória) se perde.
+
+### Comandos disponíveis (`commands_available`)
+Alimenta o menu «/» da GUI (ui/design.md, P9 e P10). Só a lista é do contrato; a GUI não conhece o formato de nenhuma CLI.
+
+- `CommandInfo = { name: string, description: string, hint: string | null, source: "cli" | "global" | "project" | "unknown" }`
+  - `name`: sem a barra (`review`, não `/review`).
+  - `description`: sem o sufixo de origem que a CLI acrescenta à descrição.
+  - `hint`: dica de argumentos (ex.: `<arquivo>`); `null` quando a CLI não informa ou vem vazia.
+  - `source`: `cli` (embutido ou empacotado na CLI), `global` (do usuário), `project` (da pasta do projeto) ou `unknown` (a CLI não diz).
+- Quando é emitido: no início e na retomada da sessão, e de novo quando a CLI avisa que a lista mudou. Persistido: quem assina depois recebe a última lista pelo replay.
+- Falha ao listar comandos **não** falha a sessão: nenhum evento é emitido e a sessão segue normalmente.
+
+| Adaptador | Origem da lista | Origem (`source`) |
+|---|---|---|
+| Claude Code | Resposta ao `control_request` `initialize` (campo `response.response.commands`), enviado no início e na retomada. `argumentHint` vazio vira `hint: null` | Sufixo da descrição: ` (user)` e ` (claude.ai sync)` → `global`; ` (project)` → `project`; sem sufixo → `cli` |
+| OpenCode e Antigravity (ACP) | Notificação `session/update` com `sessionUpdate: "available_commands_update"` (`availableCommands[]`; `input.hint` vira `hint`) | `unknown` |
+| Codex | `skills/list` (params `cwds: [pasta da sessão]`) após iniciar ou retomar e a cada `skills/changed`. Skills com `enabled: false` ou sem `path` ficam de fora. Não há comandos embutidos. Até a primeira listagem terminar, `/nome` vai como texto | `scope` da skill: `user` → `global`, `repo` → `project`, `system` ou `admin` → `cli` |
+
+**Invocação:** a GUI sempre envia o texto `/nome args` por `session.prompt` (ipc-methods.md). Nenhum formato de CLI atravessa o protocolo.
+- Claude Code e ACP: o texto segue como prompt e a própria CLI o interpreta.
+- Codex: o adaptador guarda o mapa `nome → path` das skills listadas. Se o `nome` de `/nome args` estiver no mapa, envia ao `turn/start` o item `{"type":"skill","name":…,"path":…}` seguido de um item `text` com `args` (omitido se vazio). Se não estiver, envia o texto como veio. (Formato dos itens **a confirmar com o `codex app-server` ao vivo**.)
 
 ## 3. Adaptadores (daemon <-> CLI)
 Cada adaptador lança a CLI real, mantém um processo vivo por sessão com entrada em fila, traduz o canal estruturado dela para o contrato e declara suas capacidades.

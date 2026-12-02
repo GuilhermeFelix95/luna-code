@@ -7,12 +7,22 @@
 use crate::{question, Error, Result};
 use luna_protocol::{
     api::{ModelInfo, QuestionAnswer, QuestionRespondOutcome},
-    Decision, Event, Question, QuestionOption, QuestionOutcome, Role, State,
+    CommandInfo, CommandSource, Decision, Event, Question, QuestionOption, QuestionOutcome, Role, State,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
 const CLI: &str = "claude";
+
+/// `request_id` do `initialize` enviado no início da sessão para listar os comandos.
+pub const COMMANDS_INIT_ID: &str = "commands-init";
+
+/// Sufixos que o Claude Code acrescenta à descrição do comando, com a origem que eles indicam.
+const SOURCE_SUFFIXES: [(&str, CommandSource); 3] = [
+    (" (user)", CommandSource::Global),
+    (" (claude.ai sync)", CommandSource::Global),
+    (" (project)", CommandSource::Project),
+];
 
 struct PendingPerm {
     input: Value,
@@ -95,6 +105,23 @@ impl Translator {
         Ok(primary)
     }
 
+    /// Lista de comandos da resposta ao `initialize`. Sem campo `commands`, a lista e vazia.
+    /// Entradas sem `name` sao ignoradas.
+    pub fn commands_from_initialize(v: &Value) -> Vec<CommandInfo> {
+        let Some(items) = v["response"]["response"]["commands"].as_array() else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let name = item["name"].as_str().filter(|n| !n.is_empty())?;
+                let (description, source) = split_source(&s(&item["description"]));
+                let hint = item["argumentHint"].as_str().filter(|h| !h.trim().is_empty()).map(str::to_string);
+                Some(CommandInfo { name: name.to_string(), description, hint, source })
+            })
+            .collect()
+    }
+
     /// O usuario enviou um prompt: comeca um turno.
     pub fn begin_turn(&mut self) -> Vec<Event> {
         vec![Event::Status { state: State::Working, detail: None }]
@@ -125,6 +152,9 @@ impl Translator {
                     vec![]
                 };
                 LineOutcome { events, reply: None }
+            }
+            Some("control_response") if v["response"]["request_id"] == COMMANDS_INIT_ID => {
+                LineOutcome { events: commands_event(v).into_iter().collect(), reply: None }
             }
             _ => LineOutcome { events: self.map_message(v), reply: None },
         }
@@ -373,6 +403,25 @@ fn parse_option(o: &Value) -> Option<QuestionOption> {
 
 fn raw(v: &Value) -> Event {
     Event::Raw { cli: CLI.into(), payload: v.clone() }
+}
+
+/// Resposta `control_response` ao `initialize` -> `commands_available`. `None` se a CLI recusou o initialize
+/// (a sessao segue sem lista de comandos).
+pub fn commands_event(v: &Value) -> Option<Event> {
+    if v["response"]["subtype"] == "error" {
+        return None;
+    }
+    Some(Event::CommandsAvailable { commands: Translator::commands_from_initialize(v) })
+}
+
+/// Descricao sem o sufixo de origem, e a origem que o sufixo indica (sem sufixo: `Cli`).
+fn split_source(description: &str) -> (String, CommandSource) {
+    for (suffix, source) in SOURCE_SUFFIXES {
+        if let Some(rest) = description.strip_suffix(suffix) {
+            return (rest.trim_end().to_string(), source);
+        }
+    }
+    (description.trim_end().to_string(), CommandSource::Cli)
 }
 
 /// Texto de um `content` de tool_result (string ou lista de blocos de texto).
@@ -760,5 +809,64 @@ mod tests {
         let f = t.on_value(&json!({ "type": "assistant", "message": { "id": "m9", "content": [{ "type": "text", "text": "ola" }] } }));
         assert_eq!(d.events[0], Event::MessageDelta { id: "m9:1".into(), role: Role::Assistant, text: "ola".into() });
         assert_eq!(f.events[0], Event::MessageFinal { id: "m9:1".into(), role: Role::Assistant, text: "ola".into() });
+    }
+
+    /// Resposta sintetica ao `initialize` de sessao (formato em `response.response.commands`).
+    fn init_com_comandos(commands: Value) -> Value {
+        json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": COMMANDS_INIT_ID, "response": { "commands": commands } }
+        })
+    }
+
+    #[test]
+    fn comandos_do_initialize_com_e_sem_sufixo_de_origem() {
+        let v = init_com_comandos(json!([
+            { "name": "compact", "description": "Compacta a conversa", "argumentHint": "" },
+            { "name": "review", "description": "Revisa o codigo (project)", "argumentHint": "<arquivo>" },
+            { "name": "meu", "description": "Meu comando (user)", "argumentHint": "" },
+            { "name": "sync", "description": "Sincronizado (claude.ai sync)" },
+            { "description": "sem nome, ignorado" }
+        ]));
+        let mut t = Translator::new();
+        let out = t.on_value(&v);
+        assert_eq!(out.reply, None);
+        let Event::CommandsAvailable { commands } = &out.events[0] else { panic!("{:?}", out.events) };
+        assert_eq!(
+            commands,
+            &vec![
+                CommandInfo { name: "compact".into(), description: "Compacta a conversa".into(), hint: None, source: CommandSource::Cli },
+                CommandInfo {
+                    name: "review".into(),
+                    description: "Revisa o codigo".into(),
+                    hint: Some("<arquivo>".into()),
+                    source: CommandSource::Project,
+                },
+                CommandInfo { name: "meu".into(), description: "Meu comando".into(), hint: None, source: CommandSource::Global },
+                CommandInfo { name: "sync".into(), description: "Sincronizado".into(), hint: None, source: CommandSource::Global },
+            ]
+        );
+        assert_eq!(out.events.len(), 1);
+    }
+
+    /// `initialize` recusado nao emite lista (a sessao segue sem comandos, sem erro).
+    #[test]
+    fn initialize_com_erro_nao_emite_comandos() {
+        let v = json!({ "type": "control_response", "response": { "subtype": "error", "request_id": COMMANDS_INIT_ID, "error": "nao suportado" } });
+        assert!(Translator::new().on_value(&v).events.is_empty());
+    }
+
+    /// Sem o campo `commands` a CLI nao tem comandos: lista vazia (o menu fica sem itens da CLI).
+    #[test]
+    fn initialize_sem_campo_commands_emite_lista_vazia() {
+        let v = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": COMMANDS_INIT_ID, "response": {} } });
+        assert_eq!(Translator::new().on_value(&v).events, vec![Event::CommandsAvailable { commands: vec![] }]);
+    }
+
+    /// Outro `control_response` (ex.: resposta a `set_model`) nao vira lista de comandos.
+    #[test]
+    fn outra_resposta_de_controle_nao_emite_comandos() {
+        let v = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "req-1", "response": {} } });
+        assert!(!Translator::new().on_value(&v).events.iter().any(|e| matches!(e, Event::CommandsAvailable { .. })));
     }
 }

@@ -1,5 +1,5 @@
 {"type":"status","state":"working","detail":null}
-{"type":"raw","cli":"opencode","payload":{"availableCommands":[],"sessionUpdate":"available_commands_update"}}
+{"type":"commands_available","commands":[]}
 {"type":"tool_started","id":"call_d8d0a2ceae2c4726827b5dc6","name":"edit","input":{}}
 {"type":"permission_requested","id":"0","tool":"edit","detail":"/work/project\\fixture-ok.txt","options":["approve","approve_session","deny","cancel"]}
 {"type":"status","state":"waiting_permission","detail":null}

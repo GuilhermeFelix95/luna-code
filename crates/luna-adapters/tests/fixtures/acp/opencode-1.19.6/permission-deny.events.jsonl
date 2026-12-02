@@ -1,5 +1,5 @@
 {"type":"status","state":"working","detail":null}
-{"type":"raw","cli":"opencode","payload":{"availableCommands":[],"sessionUpdate":"available_commands_update"}}
+{"type":"commands_available","commands":[]}
 {"type":"message_delta","id":"t1","role":"reasoning","text":"The"}
 {"type":"message_delta","id":"t1","role":"reasoning","text":" user wants me to create a"}
 {"type":"message_delta","id":"t1","role":"reasoning","text":" file fixture-negado"}

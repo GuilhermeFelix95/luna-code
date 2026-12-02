@@ -1,5 +1,5 @@
 {"type":"status","state":"working","detail":null}
-{"type":"raw","cli":"antigravity","payload":{"availableCommands":[],"sessionUpdate":"available_commands_update"}}
+{"type":"commands_available","commands":[]}
 {"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"usage_update","size":1048576,"used":0}}
 {"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"session_info_update","title":"Execute Echo Command Result"}}
 {"type":"raw","cli":"antigravity","payload":{"sessionUpdate":"usage_update","size":1048576,"used":10548}}

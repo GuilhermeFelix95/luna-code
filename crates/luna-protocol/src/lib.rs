@@ -10,4 +10,4 @@ pub mod jsonrpc;
 /// Versao do contrato de eventos. Mudancas incompativeis incrementam este numero.
 pub const PROTOCOL_VERSION: u32 = 2;
 
-pub use events::{Decision, Event, Question, QuestionOption, QuestionOutcome, Role, State};
+pub use events::{CommandInfo, CommandSource, Decision, Event, Question, QuestionOption, QuestionOutcome, Role, State};

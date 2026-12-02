@@ -3,12 +3,15 @@
 //! Protocolo gerado pelo proprio binario: `codex app-server generate-json-schema`.
 
 use crate::{Error, Result};
-use luna_protocol::{api::ModelInfo, jsonrpc::id_key, Decision, Event, Role, State};
+use luna_protocol::{api::ModelInfo, jsonrpc::id_key, CommandInfo, CommandSource, Decision, Event, Role, State};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
 const CLI: &str = "codex";
 const METHOD_NOT_FOUND: i64 = -32601;
+
+/// Notificacao que avisa que a lista de skills mudou: a lista deve ser pedida de novo (`skills/list`).
+pub const SKILLS_CHANGED: &str = "skills/changed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermKind {
@@ -36,6 +39,8 @@ pub struct PermissionReply {
 pub struct Translator {
     perms: HashMap<String, (Value, PermKind)>,
     current_turn: Option<String>,
+    /// Skills invocaveis (`nome -> path`), da ultima listagem. Usado por `user_input`.
+    skills: HashMap<String, String>,
 }
 
 impl Translator {
@@ -45,6 +50,49 @@ impl Translator {
 
     pub fn current_turn(&self) -> Option<&str> {
         self.current_turn.as_deref()
+    }
+
+    /// Resposta de `skills/list` -> `commands_available`. Substitui o mapa de skills. Skills com
+    /// `enabled: false` ou sem `path` ficam de fora; resposta sem `data` valido vira lista vazia.
+    pub fn skills_loaded(&mut self, result: &Value) -> Event {
+        self.skills.clear();
+        let mut commands = vec![];
+        for entry in result["data"].as_array().into_iter().flatten() {
+            for skill in entry["skills"].as_array().into_iter().flatten() {
+                if skill["enabled"].as_bool() == Some(false) {
+                    continue;
+                }
+                let (Some(name), Some(path)) = (
+                    skill["name"].as_str().filter(|n| !n.is_empty()),
+                    skill["path"].as_str().filter(|p| !p.is_empty()),
+                ) else {
+                    continue;
+                };
+                self.skills.entry(name.to_string()).or_insert_with(|| path.to_string());
+                commands.push(CommandInfo {
+                    name: name.to_string(),
+                    description: s(&skill["description"]),
+                    hint: None,
+                    source: source_of_scope(skill["scope"].as_str()),
+                });
+            }
+        }
+        Event::CommandsAvailable { commands }
+    }
+
+    /// Itens de `input` do `turn/start` para o texto que a GUI enviou. `/nome args` com `nome` em skills
+    /// vira o item `skill` (e `args`, se houver, como item de texto). Qualquer outro texto segue como veio.
+    pub fn user_input(&self, text: &str) -> Vec<Value> {
+        if let Some((name, args)) = parse_slash(text)
+            && let Some(path) = self.skills.get(name)
+        {
+            let mut items = vec![json!({ "type": "skill", "name": name, "path": path })];
+            if !args.is_empty() {
+                items.push(json!({ "type": "text", "text": args, "text_elements": [] }));
+            }
+            return items;
+        }
+        vec![json!({ "type": "text", "text": text, "text_elements": [] })]
     }
 
     /// Extrai modelos da resposta `model/list` do `codex app-server`, descartando modelos `hidden`.
@@ -138,6 +186,23 @@ impl Translator {
                 Event::Status { state: State::Working, detail: None },
             ],
         })
+    }
+}
+
+/// `/nome args` -> (`nome`, `args` aparadas). `None` se o texto nao e barra seguida de um nome.
+fn parse_slash(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix('/')?;
+    let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    (!name.is_empty()).then_some((name, args.trim()))
+}
+
+/// Escopo de skill do Codex -> origem. `user` e global; `repo`, do projeto; `system`/`admin`, da CLI.
+fn source_of_scope(scope: Option<&str>) -> CommandSource {
+    match scope {
+        Some("user") => CommandSource::Global,
+        Some("repo") => CommandSource::Project,
+        Some("system" | "admin") => CommandSource::Cli,
+        _ => CommandSource::Unknown,
     }
 }
 
@@ -367,5 +432,86 @@ mod tests {
         assert_eq!(models[0].id, "gpt-5.3-codex");
         assert!(models[0].default);
         assert_eq!(models[0].efforts, vec!["low", "high"]);
+    }
+
+    /// Resposta sintetica de `skills/list` (formato em `data[].skills[]`).
+    fn skills_list() -> Value {
+        json!({
+            "data": [{
+                "cwd": "C:\\p",
+                "errors": [],
+                "skills": [
+                    { "name": "skill-user", "description": "Da conta", "enabled": true, "path": "C:\\u\\SKILL.md", "scope": "user" },
+                    { "name": "skill-repo", "description": "Do repo", "enabled": true, "path": "C:\\p\\SKILL.md", "scope": "repo" },
+                    { "name": "skill-sistema", "description": "Do sistema", "enabled": true, "path": "/s/SKILL.md", "scope": "system" },
+                    { "name": "skill-admin", "description": "Admin", "enabled": true, "path": "/a/SKILL.md", "scope": "admin" },
+                    { "name": "desligada", "description": "x", "enabled": false, "path": "/d/SKILL.md", "scope": "user" },
+                    { "name": "sem-path", "description": "x", "enabled": true, "scope": "user" },
+                    { "name": "origem-nova", "description": "y", "enabled": true, "path": "/n/SKILL.md", "scope": "plugin" }
+                ]
+            }]
+        })
+    }
+
+    fn texto(t: &str) -> Value {
+        json!({ "type": "text", "text": t, "text_elements": [] })
+    }
+
+    #[test]
+    fn skills_viram_comandos_com_origem_e_descartam_desligadas_e_sem_path() {
+        let mut t = Translator::new();
+        let ev = t.skills_loaded(&skills_list());
+        let Event::CommandsAvailable { commands } = ev else { panic!("{ev:?}") };
+        let nomes: Vec<(&str, CommandSource)> = commands.iter().map(|c| (c.name.as_str(), c.source)).collect();
+        assert_eq!(
+            nomes,
+            vec![
+                ("skill-user", CommandSource::Global),
+                ("skill-repo", CommandSource::Project),
+                ("skill-sistema", CommandSource::Cli),
+                ("skill-admin", CommandSource::Cli),
+                ("origem-nova", CommandSource::Unknown),
+            ]
+        );
+        assert_eq!(commands[1].description, "Do repo");
+        assert_eq!(commands[1].hint, None);
+    }
+
+    /// `/nome args` com skill conhecida vira item `skill` (com o `path` da listagem) e o texto dos argumentos.
+    #[test]
+    fn slash_de_skill_conhecida_vira_item_skill_no_turno() {
+        let mut t = Translator::new();
+        t.skills_loaded(&skills_list());
+        assert_eq!(
+            t.user_input("/skill-repo revisa o PR"),
+            vec![json!({ "type": "skill", "name": "skill-repo", "path": "C:\\p\\SKILL.md" }), texto("revisa o PR")]
+        );
+        // Espaco ou quebra de linha separam o nome; sem argumentos, so o item de skill.
+        assert_eq!(
+            t.user_input("/skill-repo\n  linha"),
+            vec![json!({ "type": "skill", "name": "skill-repo", "path": "C:\\p\\SKILL.md" }), texto("linha")]
+        );
+        assert_eq!(t.user_input("/skill-repo"), vec![json!({ "type": "skill", "name": "skill-repo", "path": "C:\\p\\SKILL.md" })]);
+    }
+
+    /// Texto que nao e skill conhecida segue como texto, sem mudar.
+    #[test]
+    fn texto_que_nao_e_skill_conhecida_segue_como_texto() {
+        let mut t = Translator::new();
+        assert_eq!(t.user_input("/skill-repo antes da listagem"), vec![texto("/skill-repo antes da listagem")]);
+        t.skills_loaded(&skills_list());
+        for caso in ["/desligada x", "/inexistente y", "texto comum", "/", " /skill-repo com espaco antes", "/sem-path"] {
+            assert_eq!(t.user_input(caso), vec![texto(caso)], "{caso}");
+        }
+    }
+
+    /// Nova listagem substitui a anterior: skill que sumiu deixa de ser invocada como skill.
+    #[test]
+    fn nova_listagem_substitui_o_mapa_de_skills() {
+        let mut t = Translator::new();
+        t.skills_loaded(&skills_list());
+        t.skills_loaded(&json!({ "data": [{ "skills": [] }] }));
+        assert_eq!(t.user_input("/skill-repo x"), vec![texto("/skill-repo x")]);
+        assert_eq!(t.skills_loaded(&json!({ "sem": "data" })), Event::CommandsAvailable { commands: vec![] });
     }
 }
