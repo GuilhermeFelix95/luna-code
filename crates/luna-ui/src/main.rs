@@ -15,6 +15,7 @@ mod models;
 mod prefs;
 mod right_sidebar;
 mod state;
+mod syntax;
 mod tab_beam;
 mod terminal;
 mod text_input;
@@ -917,12 +918,22 @@ impl Render for LunaApp {
                     cx.notify();
                 }
             }))
-            .child(sidebar)
-            .child(main);
+            .child(sidebar);
 
         if let Some(ed) = split_editor {
-            root = root.child(ed);
+            root = root.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .child(div().w(gpui::relative(0.38)).min_w(px(260.)).h_full().flex().child(main))
+                    .child(ed),
+            );
+        } else {
+            root = root.child(main);
         }
+
         if let Some(rp) = right_panel {
             root = root.child(rp);
         }
