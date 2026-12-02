@@ -187,11 +187,11 @@ impl Translator {
                         vec![]
                     }
                     "content_block_delta" => {
-                        let id = format!("{}:{}", self.msg_id, e["index"]);
+                        let base = format!("{}:{}", self.msg_id, e["index"]);
                         match e["delta"]["type"].as_str().unwrap_or("") {
-                            "text_delta" => vec![Event::MessageDelta { id, role: Role::Assistant, text: s(&e["delta"]["text"]) }],
+                            "text_delta" => vec![Event::MessageDelta { id: base, role: Role::Assistant, text: s(&e["delta"]["text"]) }],
                             "thinking_delta" => {
-                                vec![Event::MessageDelta { id, role: Role::Reasoning, text: s(&e["delta"]["thinking"]) }]
+                                vec![Event::MessageDelta { id: format!("{base}:thinking"), role: Role::Reasoning, text: s(&e["delta"]["thinking"]) }]
                             }
                             _ => vec![],
                         }
@@ -208,7 +208,7 @@ impl Translator {
                     .filter_map(|(i, b)| match b["type"].as_str().unwrap_or("") {
                         "text" => Some(Event::MessageFinal { id: format!("{mid}:{i}"), role: Role::Assistant, text: s(&b["text"]) }),
                         "thinking" => {
-                            Some(Event::MessageFinal { id: format!("{mid}:{i}"), role: Role::Reasoning, text: s(&b["thinking"]) })
+                            Some(Event::MessageFinal { id: format!("{mid}:{i}:thinking"), role: Role::Reasoning, text: s(&b["thinking"]) })
                         }
                         "tool_use" => Some(Event::ToolStarted { id: s(&b["id"]), name: s(&b["name"]), input: b["input"].clone() }),
                         _ => None,
@@ -300,6 +300,27 @@ mod tests {
         let f = t.on_value(&json!({ "type": "assistant", "message": { "id": "m1", "content": [{ "type": "text", "text": "oi" }] } }));
         assert_eq!(d.events, vec![Event::MessageDelta { id: "m1:0".into(), role: Role::Assistant, text: "oi".into() }]);
         assert_eq!(f.events, vec![Event::MessageFinal { id: "m1:0".into(), role: Role::Assistant, text: "oi".into() }]);
+    }
+
+    #[test]
+    fn thinking_e_text_com_mesmo_indice_nao_colidem_no_id() {
+        let mut t = Translator::new();
+        let th = t.on_value(&json!({
+            "type": "assistant",
+            "message": { "id": "m2", "content": [{ "type": "thinking", "thinking": "pensando" }] }
+        }));
+        let tx = t.on_value(&json!({
+            "type": "assistant",
+            "message": { "id": "m2", "content": [{ "type": "text", "text": "resposta" }] }
+        }));
+        assert_eq!(
+            th.events,
+            vec![Event::MessageFinal { id: "m2:0:thinking".into(), role: Role::Reasoning, text: "pensando".into() }]
+        );
+        assert_eq!(
+            tx.events,
+            vec![Event::MessageFinal { id: "m2:0".into(), role: Role::Assistant, text: "resposta".into() }]
+        );
     }
 
     #[test]
