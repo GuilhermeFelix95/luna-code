@@ -28,6 +28,7 @@ async-channel = "2"
 unicode-segmentation = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 pulldown-cmark = { version = "0.13", default-features = false }
+portable-pty = "0.9"
 
 [workspace.lints.cargo]
 # As dependencias entre crates foram declaradas antes do codigo (para a regra de arquitetura ja

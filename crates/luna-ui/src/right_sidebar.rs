@@ -3,10 +3,11 @@
 use crate::{
     icons::icon,
     prefs::Lang,
+    terminal::TerminalEvent,
     tokens::Palette,
     LunaApp,
 };
-use gpui::{div, prelude::*, px, rgba, Context, SharedString};
+use gpui::{div, prelude::*, px, rgba, AsyncApp, Context, SharedString, WeakEntity};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
@@ -74,10 +75,61 @@ impl LunaApp {
             match tab {
                 RightTab::Files => self.files_state.refresh(),
                 RightTab::Git => self.git_state.refresh(),
-                RightTab::Terminal => {}
+                RightTab::Terminal => self.ensure_terminal(cx),
             }
             self.right_tab = Some(tab);
         }
+        cx.notify();
+    }
+
+    fn terminal_cwd(&self) -> std::path::PathBuf {
+        self.state
+            .borrow()
+            .active_workspace()
+            .map(|w| std::path::PathBuf::from(&w.info.path))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
+    }
+
+    fn spawn_terminal_reader(&self, rx: async_channel::Receiver<TerminalEvent>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| {
+            while let Ok(ev) = rx.recv().await {
+                let ok = this.update(cx, |app, cx| {
+                    match ev {
+                        TerminalEvent::Output(txt) => app.term_state.append_output(&txt),
+                        TerminalEvent::Exited => {
+                            app.term_state.running = false;
+                            app.term_state.append_output("\n[processo encerrado]\n");
+                        }
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn ensure_terminal(&mut self, cx: &mut Context<Self>) {
+        let cwd = self.terminal_cwd();
+        if let Some(rx) = self.term_state.ensure_started(&cwd) {
+            self.spawn_terminal_reader(rx, cx);
+        }
+    }
+
+    pub(crate) fn restart_terminal(&mut self, cx: &mut Context<Self>) {
+        let cwd = self.terminal_cwd();
+        self.term_state.clear();
+        if let Some(rx) = self.term_state.start(&cwd) {
+            self.spawn_terminal_reader(rx, cx);
+        }
+    }
+
+    pub(crate) fn send_terminal_line(&mut self, line: String, cx: &mut Context<Self>) {
+        self.ensure_terminal(cx);
+        self.term_state.send_line(&line);
+        self.term_input.update(cx, |inp, cx| inp.set_text("", cx));
         cx.notify();
     }
 
@@ -147,7 +199,7 @@ impl LunaApp {
                         match tab {
                             RightTab::Files => this.files_state.refresh(),
                             RightTab::Git => this.git_state.refresh(),
-                            RightTab::Terminal => {}
+                            RightTab::Terminal => this.restart_terminal(cx),
                         }
                         cx.notify();
                     }))
@@ -157,12 +209,7 @@ impl LunaApp {
         let body = match tab {
             RightTab::Files => self.render_files_body(p, cx),
             RightTab::Git => self.render_git_body(p, cx),
-            RightTab::Terminal => div()
-                .flex_1()
-                .p_3()
-                .text_xs()
-                .text_color(p.text_subtle)
-                .child("Terminal interativo em breve (PR 5)."),
+            RightTab::Terminal => self.render_terminal_body(p, cx),
         };
 
         Some(
@@ -478,6 +525,117 @@ impl LunaApp {
         );
 
         col.child(footer)
+    }
+
+    fn render_terminal_body(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let out_text = if let Some(err) = &self.term_state.error {
+            err.clone()
+        } else if self.term_state.output.is_empty() {
+            "Iniciando shell...".to_string()
+        } else {
+            self.term_state.output.clone()
+        };
+
+        let toolbar = div()
+            .flex_none()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if self.term_state.running { p.status_idle } else { p.text_subtle })
+                    .child(if self.term_state.running { "● ativo" } else { "○ parado" }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("term-ctrl-c")
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.term_state.send_ctrl_c();
+                                cx.notify();
+                            }))
+                            .child("Ctrl+C"),
+                    )
+                    .child(
+                        div()
+                            .id("term-clear")
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.term_state.clear();
+                                cx.notify();
+                            }))
+                            .child("Limpar"),
+                    ),
+            );
+
+        let output_box = div()
+            .id("right-term-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(p.bg_code_block)
+            .p_2p5()
+            .text_xs()
+            .text_color(p.text_muted)
+            .child(out_text);
+
+        let input_row = div()
+            .flex_none()
+            .p_2()
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(div().flex_none().text_xs().text_color(p.text_bold_accent).child(">"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .bg(p.bg_base)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .child(self.term_input.clone()),
+            );
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(output_box)
+            .child(input_row)
     }
 }
 
