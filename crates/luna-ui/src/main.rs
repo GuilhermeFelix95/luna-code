@@ -60,7 +60,7 @@ use prefs::{Lang, UserPrefs};
 use question_card::{chave_da_pergunta, QuestionItem, QuestionStates};
 use quotas::{age_label, merge_quotas, CliQuota};
 use right_sidebar::RightTab;
-use state::{AberturaPasta, AppState, ChatItem, ItemKind, SessionView};
+use state::{AberturaPasta, AppState, CacheBusca, ChatItem, ItemKind, SessionView};
 use terminal::TerminalState;
 use std::{
     cell::RefCell,
@@ -111,6 +111,8 @@ struct LunaApp {
     seguir_fim: Rc<RefCell<SeguirFim>>,
     composer: Entity<TextInput>,
     search_input: Entity<TextInput>,
+    /// Resultado do Ctrl+K entre frames (ver `CacheBusca`). `RefCell`: o render é `&self`.
+    search_cache: RefCell<CacheBusca>,
     rename_input: Entity<TextInput>,
     git_commit_input: Entity<TextInput>,
     term_input: Entity<TextInput>,
@@ -261,6 +263,7 @@ impl LunaApp {
             seguir_fim,
             composer,
             search_input,
+            search_cache: RefCell::new(CacheBusca::default()),
             rename_input,
             git_commit_input,
             term_input,
@@ -638,6 +641,7 @@ impl LunaApp {
     }
 
     fn on_bridge(&mut self, msg: BridgeMsg, cx: &mut Context<Self>) {
+        self.search_cache.get_mut().invalida();
         self.aplica_mensagem(msg, cx);
         self.sync_question_input(cx);
     }
@@ -885,6 +889,7 @@ impl LunaApp {
     fn open_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<Self>) {
         self.popover = Popover::None;
         self.modal = Modal::Search;
+        self.search_cache.get_mut().invalida();
         let handle = self.search_input.read(cx).focus_handle(cx);
         window.focus(&handle);
         cx.notify();
@@ -4164,12 +4169,13 @@ impl LunaApp {
             Modal::Search => {
                 let query = self.search_input.read(cx).text();
                 let st = self.state.borrow();
-                let hits = st.search_hits(&query, self.prefs.lang);
+                let mut cache = self.search_cache.borrow_mut();
+                let hits = cache.hits(&st, &query, self.prefs.lang);
                 let mut list_box = div().flex().flex_col().gap_0p5().max_h(px(280.)).overflow_y_hidden().p_2();
-                for (hi, (s, label)) in hits.into_iter().take(12).enumerate() {
-                    let sid = s.info.session_id.clone();
-                    let wid = s.info.workspace_id.clone();
-                    let cli_col = cli_brand_color(&s.info.cli, p.text_primary);
+                for (hi, hit) in hits.iter().enumerate() {
+                    let sid = hit.session_id.clone();
+                    let wid = hit.workspace_id.clone();
+                    let cli_col = cli_brand_color(&hit.cli, p.text_primary);
                     list_box = list_box.child(
                         div()
                             .id(("search-hit", hi))
@@ -4202,8 +4208,8 @@ impl LunaApp {
                                 this.sync_question_input(cx);
                                 cx.notify();
                             }))
-                            .child(cli_badge(&s.info.cli, px(13.), cli_col, p))
-                            .child(div().flex_1().min_w_0().truncate().child(label)),
+                            .child(cli_badge(&hit.cli, px(13.), cli_col, p))
+                            .child(div().flex_1().min_w_0().truncate().child(hit.label.clone())),
                     );
                 }
 
