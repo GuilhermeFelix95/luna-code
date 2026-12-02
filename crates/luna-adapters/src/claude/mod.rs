@@ -8,7 +8,12 @@ mod translate;
 pub use translate::{ControlReply, LineOutcome, Translator};
 use translate::{auto_approve_reply, commands_event, COMMANDS_INIT_ID};
 
-use crate::{process::{command, resolve_command}, record::Recorder, Adapter, Error, Result};
+use crate::{
+    process::{command, resolve_command},
+    record::Recorder,
+    rpc::write_error,
+    Adapter, Error, Result,
+};
 use luna_protocol::{
     api::{ModelInfo, QuestionAnswer, QuestionRespondOutcome},
     Decision, Event, State,
@@ -134,8 +139,7 @@ impl ClaudeAdapter {
         let mut stderr = child.stderr.take().ok_or_else(|| Error::Protocol("sem stderr".into()))?;
 
         let req = b"{\"type\":\"control_request\",\"request_id\":\"probe-1\",\"request\":{\"subtype\":\"initialize\"}}\n";
-        stdin.write_all(req).await?;
-        stdin.flush().await?;
+        escreve_linha(&mut stdin, req).await?;
 
         let mut lines = BufReader::new(stdout).lines();
         let res = tokio::time::timeout(Duration::from_secs(8), async {
@@ -261,8 +265,14 @@ async fn send_to<W: tokio::io::AsyncWrite + Unpin>(stdin: &AsyncMutex<Option<W>>
     line.push(b'\n');
     let mut g = stdin.lock().await;
     let stdin = g.as_mut().ok_or_else(|| Error::State("processo do claude nao iniciado".into()))?;
-    stdin.write_all(&line).await?;
-    stdin.flush().await?;
+    escreve_linha(stdin, &line).await
+}
+
+/// Escreve bytes na entrada da CLI. Pipe quebrado (a CLI ja encerrou) vira `Error::Closed`, a mesma
+/// regra do `rpc.rs`; os demais erros de E/S continuam `Error::Io`.
+async fn escreve_linha<W: tokio::io::AsyncWrite + Unpin>(stdin: &mut W, bytes: &[u8]) -> Result<()> {
+    stdin.write_all(bytes).await.map_err(write_error)?;
+    stdin.flush().await.map_err(write_error)?;
     Ok(())
 }
 
@@ -485,6 +495,7 @@ fn looks_like_auth_error(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use tokio::io::DuplexStream;
 
     const BASH_REQUEST: &str = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}"#;
@@ -494,6 +505,48 @@ mod tests {
     async fn falha_ao_enviar_auto_aprovacao_devolve_falso_para_seguir_como_pedido() {
         let stdin: AsyncMutex<Option<DuplexStream>> = AsyncMutex::new(None);
         assert!(!try_auto_approve(&stdin, None, BASH_REQUEST, true).await);
+    }
+
+    /// Escritor que falha como um pipe ja fechado pela CLI: no `write` (`so_no_flush = false`) ou
+    /// so no `flush`.
+    struct EscritorFalho {
+        kind: io::ErrorKind,
+        so_no_flush: bool,
+    }
+
+    impl tokio::io::AsyncWrite for EscritorFalho {
+        fn poll_write(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<io::Result<usize>> {
+            if self.so_no_flush {
+                std::task::Poll::Ready(Ok(buf.len()))
+            } else {
+                std::task::Poll::Ready(Err(io::Error::from(self.kind)))
+            }
+        }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::Error::from(self.kind)))
+        }
+        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Repro: a CLI ja encerrou e o pipe quebrado tem que virar `Closed` (como no `rpc.rs`), tanto
+    /// na escrita quanto no flush. Hoje sai `Error::Io`, e o plano B do resume nao dispara.
+    #[tokio::test]
+    async fn escrita_em_pipe_quebrado_vira_closed() {
+        for so_no_flush in [false, true] {
+            let stdin = AsyncMutex::new(Some(EscritorFalho { kind: io::ErrorKind::BrokenPipe, so_no_flush }));
+            let r = send_to(&stdin, None, &json!({ "type": "control_request" })).await;
+            assert!(matches!(r, Err(Error::Closed(_))), "so_no_flush={so_no_flush}: esperava Closed, veio {r:?}");
+        }
+    }
+
+    /// Contrato: outros erros de E/S continuam `Error::Io`.
+    #[tokio::test]
+    async fn outros_erros_de_escrita_continuam_io() {
+        let stdin = AsyncMutex::new(Some(EscritorFalho { kind: io::ErrorKind::PermissionDenied, so_no_flush: false }));
+        let r = send_to(&stdin, None, &json!({ "type": "control_request" })).await;
+        assert!(matches!(r, Err(Error::Io(_))), "esperava Io, veio {r:?}");
     }
 
     /// Caminho de sucesso com entrada em memoria: a resposta `allow` chega a entrada da CLI.
