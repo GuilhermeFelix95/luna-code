@@ -1,5 +1,6 @@
 //! Editor de arquivo em split view ao lado do chat (leitura, edicao por linha e salvamento).
 
+use crate::text_clip::UmaLinha;
 use crate::{icons::icon, syntax, tokens::Palette, LunaApp};
 use gpui::{div, prelude::*, px, Context, Focusable, Window};
 use std::{fs, path::{Path, PathBuf}};
@@ -163,7 +164,7 @@ impl LunaApp {
                     .when(self.file_editor.dirty, |d| {
                         d.child(div().size(px(6.)).rounded_full().bg(p.status_working))
                     })
-                    .child(div().min_w_0().truncate().text_xs().text_color(p.text_subtle).child(rel)),
+                    .child(div().min_w_0().uma_linha().text_xs().text_color(p.text_subtle).child(rel)),
             )
             .child(
                 div()

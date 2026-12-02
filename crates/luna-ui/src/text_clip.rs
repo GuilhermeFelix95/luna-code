@@ -23,9 +23,18 @@ pub fn uma_linha<E: Styled>(el: E) -> E {
     el.block().whitespace_normal().line_clamp(1).text_ellipsis()
 }
 
+/// Forma encadeável de [`uma_linha`]: `div().min_w_0().uma_linha().child(texto)`.
+pub trait UmaLinha: Styled + Sized {
+    fn uma_linha(self) -> Self {
+        uma_linha(self)
+    }
+}
+
+impl<E: Styled> UmaLinha for E {}
+
 #[cfg(test)]
 mod tests {
-    use super::uma_linha;
+    use super::{uma_linha, UmaLinha};
     use gpui::{div, Display, Overflow, Styled, TextOverflow, WhiteSpace};
 
     /// Regressão: o helper precisa usar `Normal` (não `Nowrap`), limitar a 1 linha, pôr `…`
@@ -49,5 +58,15 @@ mod tests {
 
         assert_eq!(el.style().flex_grow, Some(1.0));
         assert!(el.style().min_size.width.is_some());
+    }
+
+    /// A forma encadeável equivale à função: mesmos estilos.
+    #[test]
+    fn forma_encadeavel_aplica_os_mesmos_estilos() {
+        let mut el = div().uma_linha();
+        assert_eq!(el.style().display, Some(Display::Block));
+        let ts = el.text_style().as_ref().expect("estilo de texto definido");
+        assert_eq!(ts.line_clamp, Some(1));
+        assert_eq!(ts.white_space, Some(WhiteSpace::Normal));
     }
 }

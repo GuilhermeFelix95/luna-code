@@ -1,6 +1,7 @@
 //! Rodapé de commit do painel Git (P11), fixo fora da rolagem: caixa de mensagem, botão dividido
 //! (Commit + menu) e a linha de motivo ou de retorno.
 
+use crate::text_clip::UmaLinha;
 use crate::{
     git_actions::ModoCommit,
     git_panel::MotivoCommit,
@@ -47,7 +48,7 @@ impl LunaApp {
                     .min_h(px(14.))
                     .text_size(px(11.))
                     .text_color(p.text_subtle)
-                    .truncate()
+                    .uma_linha()
                     .child(linha),
             )
     }

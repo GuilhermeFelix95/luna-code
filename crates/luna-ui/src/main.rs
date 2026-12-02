@@ -71,7 +71,7 @@ use quotas::{age_label, merge_quotas, CliQuota};
 use right_sidebar::RightTab;
 use state::{AberturaPasta, AppState, CacheBusca, ChatItem, ItemKind, SessionView};
 use terminal::TerminalState;
-use text_clip::uma_linha;
+use text_clip::{uma_linha, UmaLinha};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -2527,9 +2527,9 @@ impl LunaApp {
                         .flex_1()
                         .min_w_0()
                         .child(div().text_xs().text_color(p.text_muted).child(title))
-                        .child(div().min_w_0().truncate().text_xs().text_color(p.text_subtle).child(subtitle))
+                        .child(div().min_w_0().uma_linha().text_xs().text_color(p.text_subtle).child(subtitle))
                         .when_some(detail, |d, det| {
-                            d.child(div().min_w_0().truncate().text_xs().text_color(p.text_subtle).child(det))
+                            d.child(div().min_w_0().uma_linha().text_xs().text_color(p.text_subtle).child(det))
                         }),
                 );
 
@@ -2634,7 +2634,7 @@ impl LunaApp {
                         .min_w_0()
                         .child(div().text_color(p.text_subtle).child(if expanded { "▾" } else { "▸" }))
                         .child(div().flex_none().text_color(p.text_primary).child(item.name.clone()))
-                        .child(div().min_w_0().truncate().text_color(p.text_subtle).child(item.rel_path.clone())),
+                        .child(div().min_w_0().uma_linha().text_color(p.text_subtle).child(item.rel_path.clone())),
                 )
                 .child(
                     div()
@@ -2712,7 +2712,7 @@ impl LunaApp {
                     .min_w_0()
                     .child(div().text_color(p.text_subtle).child(if expanded { "▾" } else { "▸" }))
                     .child(div().flex_none().text_color(p.text_primary).child(title))
-                    .child(div().min_w_0().truncate().text_color(p.text_subtle).child(summary)),
+                    .child(div().min_w_0().uma_linha().text_color(p.text_subtle).child(summary)),
             )
             .child(if any_running {
                 div().flex_none().size(px(6.)).rounded_full().bg(p.status_working).into_any_element()
@@ -2775,7 +2775,7 @@ impl LunaApp {
                                     .gap_2()
                                     .min_w_0()
                                     .child(div().flex_none().text_color(p.text_muted).child(name.clone()))
-                                    .child(div().min_w_0().truncate().text_color(p.text_subtle).child(brief)),
+                                    .child(div().min_w_0().uma_linha().text_color(p.text_subtle).child(brief)),
                             )
                             .child(div().flex_none().text_color(st_col).child(status.clone())),
                     );
@@ -2836,7 +2836,7 @@ impl LunaApp {
                         .justify_between()
                         .gap_2()
                         .text_xs()
-                        .child(div().flex_1().min_w_0().truncate().text_color(p.text_primary).child(q_text.clone()))
+                        .child(div().flex_1().min_w_0().uma_linha().text_color(p.text_primary).child(q_text.clone()))
                         .child(
                             div()
                                 .flex_none()
@@ -2937,7 +2937,7 @@ impl LunaApp {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_xs().text_color(p.allow_all_text).child(pm.tool.clone()))
-                            .child(div().min_w_0().truncate().text_xs().text_color(p.text_muted).child(pm.detail.clone())),
+                            .child(div().min_w_0().uma_linha().text_xs().text_color(p.text_muted).child(pm.detail.clone())),
                     )
                     .child(
                         div()

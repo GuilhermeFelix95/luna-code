@@ -1,6 +1,7 @@
 //! Card de comando no chat (P10, parte Chat): bolha do usuário com o card e o feixe de luz.
 //! A regra de reconhecimento está em `command_card`; aqui ficam o desenho e a ligação com a sessão.
 
+use crate::text_clip::UmaLinha;
 use crate::{
     command_card::parse_command_message,
     git_view::FONTE_MONO,
@@ -66,7 +67,7 @@ pub fn render_bolha_comando(card: &CardChat, p: Palette) -> Div {
         .child(
             div()
                 .min_w_0()
-                .truncate()
+                .uma_linha()
                 .font_family(FONTE_MONO)
                 .text_color(p.text_primary)
                 .child(card.nome.clone()),
