@@ -26,11 +26,45 @@ fn resolve_in(name: &str, dirs: &[PathBuf], exts: &[&str]) -> Option<PathBuf> {
 /// encontrado no PATH, devolve o proprio nome (o erro de "nao encontrado" vem ao lancar).
 pub fn resolve_command(name: &str) -> PathBuf {
     if Path::new(name).components().count() > 1 {
-        return PathBuf::from(name);
+        return unwrap_npm_cmd_exe(PathBuf::from(name));
     }
     let dirs: Vec<PathBuf> = env::var_os("PATH").map(|p| env::split_paths(&p).collect()).unwrap_or_default();
     let exts: &[&str] = if cfg!(windows) { &["exe", "cmd", "bat"] } else { &[""] };
-    resolve_in(name, &dirs, exts).unwrap_or_else(|| PathBuf::from(name))
+    resolve_in(name, &dirs, exts)
+        .map(unwrap_npm_cmd_exe)
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// No Windows, atalhos `.cmd` gerados pelo npm frequentemente apenas redirecionam para um `.exe`
+/// nativo via `%dp0%\...`. Resolver o `.exe` direto evita o spawn extra de `cmd.exe /c`.
+fn unwrap_npm_cmd_exe(path: PathBuf) -> PathBuf {
+    let is_cmd = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if !is_cmd {
+        return path;
+    }
+    let Some(dir) = path.parent() else { return path };
+    let Ok(meta) = std::fs::metadata(&path) else { return path };
+    if meta.len() > 8192 {
+        return path;
+    }
+    let Ok(body) = std::fs::read_to_string(&path) else { return path };
+    for token in body.split('"') {
+        let trimmed = token.trim();
+        let Some(rest) = trimmed.strip_prefix("%dp0%").or_else(|| trimmed.strip_prefix("%~dp0")) else {
+            continue;
+        };
+        let rel = rest.trim_start_matches(['\\', '/']);
+        if rel.to_ascii_lowercase().ends_with(".exe") {
+            let candidate = dir.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    path
 }
 
 /// Cria `tokio::process::Command` sem abrir janela de console no Windows (quando o daemon roda
@@ -91,5 +125,18 @@ mod tests {
         let com_caminho = if cfg!(windows) { r"C:\bin\tool.exe" } else { "/bin/tool" };
         assert_eq!(resolve_command(com_caminho), PathBuf::from(com_caminho));
         assert_eq!(resolve_command("programa-que-nao-existe-xyz"), PathBuf::from("programa-que-nao-existe-xyz"));
+    }
+
+    #[test]
+    fn desempacota_exe_nativo_de_atalho_cmd_do_npm() {
+        let d = tmp("unwrap");
+        let bin_dir = d.join("node_modules").join("opencode-ai").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("opencode.exe");
+        fs::write(&exe, "").unwrap();
+        let cmd = d.join("opencode.cmd");
+        fs::write(&cmd, "@ECHO off\r\n\"%dp0%\\node_modules\\opencode-ai\\bin\\opencode.exe\" %*\r\n").unwrap();
+        assert_eq!(unwrap_npm_cmd_exe(cmd), exe);
+        let _ = fs::remove_dir_all(d);
     }
 }
