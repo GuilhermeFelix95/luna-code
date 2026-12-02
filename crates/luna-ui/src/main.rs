@@ -4153,6 +4153,14 @@ fn main() {
             KeyBinding::new("escape", CloseModal, Some("LunaApp")),
         ]);
 
+        // Sem isso o processo continua vivo (e o botao X "nao fecha") depois da ultima janela.
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         cx.open_window(
             WindowOptions {
