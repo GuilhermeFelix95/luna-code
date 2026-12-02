@@ -6,6 +6,7 @@
 mod translate;
 
 pub use translate::{LineOutcome, PermissionReply, Translator};
+use translate::auto_approve_reply;
 
 use crate::{process::{command, resolve_command}, record::Recorder, Adapter, Error, Result};
 use luna_protocol::{api::ModelInfo, Decision, Event, State};
@@ -241,7 +242,7 @@ impl ClaudeAdapter {
     }
 }
 
-async fn send_to(stdin: &AsyncMutex<Option<ChildStdin>>, recorder: Option<&Recorder>, v: &Value) -> Result<()> {
+async fn send_to<W: tokio::io::AsyncWrite + Unpin>(stdin: &AsyncMutex<Option<W>>, recorder: Option<&Recorder>, v: &Value) -> Result<()> {
     if let Some(r) = recorder {
         r.record_out(v);
     }
@@ -407,6 +408,20 @@ impl Adapter for ClaudeAdapter {
     }
 }
 
+/// Auto-aprova a linha se aplicavel. `false` = nao auto-aprovada (nao aplicavel ou envio falhou):
+/// o pedido segue para o tradutor e aparece ao usuario em vez de travar o turno em silencio.
+async fn try_auto_approve<W: tokio::io::AsyncWrite + Unpin>(
+    stdin: &AsyncMutex<Option<W>>,
+    recorder: Option<&Recorder>,
+    line: &str,
+    allow_all: bool,
+) -> bool {
+    let Some(reply) = auto_approve_reply(line, allow_all) else {
+        return false;
+    };
+    send_to(stdin, recorder, &reply).await.is_ok()
+}
+
 async fn read_lines_loop(
     mut lines: tokio::io::Lines<BufReader<ChildStdout>>,
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
@@ -422,22 +437,7 @@ async fn read_lines_loop(
         if let Some(r) = &recorder {
             r.record_in(&line);
         }
-        if auto_approve_tools.load(Ordering::Relaxed)
-            && let Ok(val) = serde_json::from_str::<Value>(&line)
-            && val["type"] == "control_request"
-            && val["request"]["subtype"] == "can_use_tool"
-            && val["request"]["tool_name"].as_str() != Some("AskUserQuestion")
-        {
-            let req_id = val["request_id"].as_str().unwrap_or_default();
-            let reply = json!({
-                "type": "control_response",
-                "response": {
-                    "subtype": "success",
-                    "request_id": req_id,
-                    "response": { "behavior": "allow", "updatedInput": val["request"]["input"] }
-                }
-            });
-            let _ = send_to(&stdin, recorder.as_deref(), &reply).await;
+        if try_auto_approve(&stdin, recorder.as_deref(), &line, auto_approve_tools.load(Ordering::Relaxed)).await {
             continue;
         }
         let outcome = lock(&translator).on_line(&line);
@@ -463,4 +463,32 @@ fn looks_like_auth_error(text: &str) -> bool {
         || lower.contains("authentication")
         || lower.contains("unauthorized")
         || lower.contains("auth login")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::DuplexStream;
+
+    const BASH_REQUEST: &str = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}"#;
+
+    /// Sem processo, o envio da auto-aprovacao falha: o pedido NAO pode sumir em silencio.
+    #[tokio::test]
+    async fn falha_ao_enviar_auto_aprovacao_devolve_falso_para_seguir_como_pedido() {
+        let stdin: AsyncMutex<Option<DuplexStream>> = AsyncMutex::new(None);
+        assert!(!try_auto_approve(&stdin, None, BASH_REQUEST, true).await);
+    }
+
+    /// Caminho de sucesso com entrada em memoria: a resposta `allow` chega a entrada da CLI.
+    #[tokio::test]
+    async fn auto_aprovacao_escreve_allow_na_entrada_da_cli() {
+        let (escrita, leitura) = tokio::io::duplex(4096);
+        let stdin = AsyncMutex::new(Some(escrita));
+        assert!(try_auto_approve(&stdin, None, BASH_REQUEST, true).await);
+        let linha = BufReader::new(leitura).lines().next_line().await.unwrap().expect("nenhuma linha enviada");
+        let v: Value = serde_json::from_str(&linha).unwrap();
+        assert_eq!(v["type"], "control_response");
+        assert_eq!(v["response"]["request_id"], "r1");
+        assert_eq!(v["response"]["response"]["behavior"], "allow");
+    }
 }

@@ -23,7 +23,8 @@ pub struct QuestionState {
     pub single_answers: HashMap<usize, String>,
     pub multi_answers: HashMap<usize, HashSet<String>>,
     pub other_texts: HashMap<usize, String>,
-    pub other_active: bool,
+    /// Passos com "Outro..." ativo. Por passo: escolher "Outro" em um passo nao afeta os demais.
+    pub other_active: HashSet<usize>,
     pub dismissed_key: Option<String>,
 }
 
@@ -35,7 +36,7 @@ impl QuestionState {
             self.single_answers.clear();
             self.multi_answers.clear();
             self.other_texts.clear();
-            self.other_active = false;
+            self.other_active.clear();
         }
     }
 
@@ -45,7 +46,29 @@ impl QuestionState {
         self.single_answers.clear();
         self.multi_answers.clear();
         self.other_texts.clear();
-        self.other_active = false;
+        self.other_active.clear();
+    }
+
+    pub fn is_other_active(&self, step: usize) -> bool {
+        self.other_active.contains(&step)
+    }
+
+    /// Avanca um passo guardando o texto de "Outro" do passo atual. Devolve o texto a exibir no novo passo.
+    pub fn next_step(&mut self, current_other: &str) -> String {
+        self.other_texts.insert(self.step, current_other.to_string());
+        self.step += 1;
+        self.restored_other()
+    }
+
+    /// Volta um passo guardando o texto de "Outro" do passo atual. Devolve o texto a exibir no passo anterior.
+    pub fn prev_step(&mut self, current_other: &str) -> String {
+        self.other_texts.insert(self.step, current_other.to_string());
+        self.step = self.step.saturating_sub(1);
+        self.restored_other()
+    }
+
+    fn restored_other(&self) -> String {
+        self.other_texts.get(&self.step).cloned().unwrap_or_default()
     }
 
     pub fn toggle_option(&mut self, step: usize, label: &str, multi: bool) {
@@ -55,17 +78,19 @@ impl QuestionState {
                 set.insert(label.to_string());
             }
         } else {
-            self.other_active = false;
+            self.other_active.remove(&step);
             self.single_answers.insert(step, label.to_string());
         }
     }
 
-    pub fn select_other(&mut self, _step: usize, multi: bool) {
+    pub fn select_other(&mut self, step: usize, multi: bool) {
         if multi {
-            self.other_active = !self.other_active;
+            if !self.other_active.remove(&step) {
+                self.other_active.insert(step);
+            }
         } else {
-            self.other_active = true;
-            self.single_answers.remove(&_step);
+            self.other_active.insert(step);
+            self.single_answers.remove(&step);
         }
     }
 
@@ -73,7 +98,7 @@ impl QuestionState {
         if multi {
             self.multi_answers.get(&step).is_some_and(|s| s.contains(label))
         } else {
-            !self.other_active && self.single_answers.get(&step).is_some_and(|s| s == label)
+            !self.is_other_active(step) && self.single_answers.get(&step).is_some_and(|s| s == label)
         }
     }
 
@@ -86,7 +111,7 @@ impl QuestionState {
                 .filter(|o| self.multi_answers.get(&step).is_some_and(|s| s.contains(&o.label)))
                 .map(|o| o.label.clone())
                 .collect();
-            if self.other_active && !custom.is_empty() {
+            if self.is_other_active(step) && !custom.is_empty() {
                 parts.push(custom.to_string());
             }
             if parts.is_empty() {
@@ -94,7 +119,7 @@ impl QuestionState {
             } else {
                 Some(parts.join(", "))
             }
-        } else if self.other_active {
+        } else if self.is_other_active(step) {
             if custom.is_empty() {
                 None
             } else {
@@ -367,5 +392,67 @@ mod tests {
         let ans = st.build_claude_answers(&qs, "");
         assert_eq!(ans["Q1?"], "A");
         assert_eq!(ans["Q2?"], "X, Y");
+    }
+
+    fn duas_perguntas() -> Vec<QuestionItem> {
+        let item = |q: &str, label: &str| QuestionItem {
+            question: q.into(),
+            header: String::new(),
+            multi_select: false,
+            options: vec![QuestionOption { label: label.into(), description: String::new() }],
+        };
+        vec![item("Q1?", "A"), item("Q2?", "X")]
+    }
+
+    /// Q1 = "A", Proxima, "Outro..." com texto na Q2, Enviar: as duas respostas chegam.
+    #[test]
+    fn outro_no_ultimo_passo_preserva_respostas_anteriores() {
+        let qs = duas_perguntas();
+        let mut st = QuestionState::default();
+        st.toggle_option(0, "A", false);
+        st.next_step("");
+        st.select_other(1, false);
+        let ans = st.build_claude_answers(&qs, "texto");
+        assert_eq!(ans["Q1?"], "A");
+        assert_eq!(ans["Q2?"], "texto");
+    }
+
+    /// "Outro..." com texto na Q1, Proxima, opcao na Q2: a Q1 mantem o texto digitado.
+    #[test]
+    fn outro_no_primeiro_passo_sobrevive_ao_proxima() {
+        let qs = duas_perguntas();
+        let mut st = QuestionState::default();
+        st.select_other(0, false);
+        let restored = st.next_step("minha resposta");
+        assert_eq!(restored, "");
+        st.toggle_option(1, "X", false);
+        let ans = st.build_claude_answers(&qs, "");
+        assert_eq!(ans["Q1?"], "minha resposta");
+        assert_eq!(ans["Q2?"], "X");
+    }
+
+    /// Voltar para um passo com "Outro..." ativo restaura o estado ativo e o texto.
+    #[test]
+    fn voltar_restaura_outro_ativo_do_passo() {
+        let qs = duas_perguntas();
+        let mut st = QuestionState::default();
+        st.select_other(0, false);
+        st.next_step("minha resposta");
+        let restored = st.prev_step("");
+        assert_eq!(restored, "minha resposta");
+        assert!(st.is_other_active(0));
+        assert!(!st.is_option_selected(0, "A", false));
+        assert_eq!(st.answer_for_step(&qs[0], 0, &restored).as_deref(), Some("minha resposta"));
+    }
+
+    /// Escolher uma opcao no passo desativa "Outro..." apenas nesse passo.
+    #[test]
+    fn opcao_desativa_outro_so_no_proprio_passo() {
+        let mut st = QuestionState::default();
+        st.select_other(0, false);
+        st.select_other(1, false);
+        st.toggle_option(1, "X", false);
+        assert!(st.is_other_active(0));
+        assert!(!st.is_other_active(1));
     }
 }

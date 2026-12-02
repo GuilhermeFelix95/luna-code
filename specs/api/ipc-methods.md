@@ -71,7 +71,7 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 
 ### `session.set_permission_mode`
 - Params: `{ session_id: string, mode: string }`, com `mode` ∈ `ask`, `allow_all` · Result: `{ ok: true }`
-- Grava `permission_mode` na sessão antes de responder e o adaptador aplica pelo canal da CLI. **O mecanismo por CLI está a especificar** (a Claude Code recebe o modo por argumento de lançamento; ver protocol.md). Com turno em andamento, `-32005`. Vale também em sessão `inactive` (só grava; vale ao retomar). Erros: `-32001`, `-32602`, `-32005`, `-32003`.
+- Grava `permission_mode` na sessão antes de responder e o adaptador aplica pelo canal da CLI. No Claude Code, a CLI roda sempre em `default` e `allow_all` é local ao adaptador (ver protocol.md). **Mecanismo de ACP/Codex a especificar.** Com turno em andamento, `-32005`. Vale também em sessão `inactive` (só grava; vale ao retomar). Erros: `-32001`, `-32602`, `-32005`, `-32003`.
 
 ### `session.rename`
 - Params: `{ session_id: string, title: string }` · Result: `{ ok: true }`
@@ -82,9 +82,12 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 - Encerra a CLI e **encerra a sessão**: ela sai de `session.list` e não é mais restaurada, mas o histórico gravado permanece (business-rules.md). Os assinantes recebem a notificação `session.closed`.
 
 ### `permission.respond`
-- Params: `{ session_id, id: string, decision }`, com `decision` ∈ `approve`, `approve_session`, `deny`, `cancel`. O `id` é o do evento `permission_requested`.
+- Params: `{ session_id, id: string, decision, answers?: object }`, com `decision` ∈ `approve`, `approve_session`, `deny`, `cancel`. O `id` é o do evento `permission_requested`.
+- `answers` (opcional): mapa `pergunta → resposta` (strings). Só é usado pela ferramenta `AskUserQuestion` do Claude Code: a GUI envia `approve` com uma entrada por pergunta respondida (múltipla escolha: opções unidas por `, `). Ausente, `null` ou `{}` nas demais ferramentas.
+- **Regra de `AskUserQuestion`:** `approve` ou `approve_session` sem `answers` não vazio é recusado com `-32006`, e o pedido continua pendente. `deny` e `cancel` não exigem `answers`. `answers` só entra no `updatedInput` de `AskUserQuestion`; em outras ferramentas é ignorado.
+- **CLI headless (`luna run`):** responde `deny` a todo `AskUserQuestion`, em qualquer `--permission` (`approve`, `deny`, `ask`), e segue o turno. Nunca envia `approve` sem `answers` e não aborta o run por `-32006`. Demais ferramentas seguem a política (`ask` pergunta no terminal).
 - Result: `{ ok: true }`
-- Erros: `-32001`, `-32004` (pedido inexistente ou já respondido), `-32006` (a CLI não ofereceu uma opção compatível com a decisão; o pedido continua pendente).
+- Erros: `-32001`, `-32004` (pedido inexistente ou já respondido), `-32006` (a CLI não ofereceu uma opção compatível com a decisão, ou `AskUserQuestion` aprovado sem respostas; o pedido continua pendente).
 - Responder duas vezes ao mesmo pedido: a segunda recebe `-32004`.
 
 ### `events.subscribe`

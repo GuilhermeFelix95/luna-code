@@ -47,7 +47,7 @@ Capacidades por adaptador (a GUI se ajusta): `interactive_permissions`, `resume`
 
 | Adaptador | Canal | Observações |
 |---|---|---|
-| Claude Code | stream-json do processo `claude` | Em Rust: reimplementar o protocolo ou sidecar Node com o Agent SDK; decidir no spike. Permissões por `--permission-prompt-tool` (MCP) a validar |
+| Claude Code | stream-json do processo `claude` | Em Rust: reimplementar o protocolo ou sidecar Node com o Agent SDK; decidir no spike. Permissões por `--permission-prompt-tool stdio` (`control_request` `can_use_tool` → `control_response`). Com `allow_all`, o adaptador auto-aprova `can_use_tool` sem pedir à GUI, **exceto `AskUserQuestion`**; se o envio da auto-aprovação falhar, o pedido segue à GUI como `permission_requested`. `set_permission_mode` envia `default` à CLI (o modo `allow_all` é local ao adaptador). `AskUserQuestion` aprovado sem `answers` é recusado (ipc-methods.md, `permission.respond`) |
 | Codex | `codex app-server` (JSON-RPC stdio) | Aprovações: `accept`, `acceptForSession`, `decline`, `cancel` (vistas no Orca); protocolo oficial a ler |
 | OpenCode | ACP (`opencode acp`), validado no spike | Usa o adaptador ACP genérico. No Windows, resolver o binário real e não o atalho `.cmd` do npm |
 | Antigravity (`antigravity`) | ACP v1 (`agy acp`) | Substitui o Gemini CLI. Binário `agy`, argumento `acp`; no Windows, resolver o binário real. Login: `agy acp --login`, feito pela própria CLI (o daemon não guarda credenciais). Validado ao vivo com modelo, effort, permissão e retomada; 4 fixtures reais em `acp/antigravity-1.5.21` (`stream`, `permission-approve`, `permission-deny`, `resume`). Falta fixture real para o sinal de não autenticada (`-32012`) |

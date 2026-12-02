@@ -2609,16 +2609,19 @@ impl LunaApp {
                                         });
                                     },
                                 )))
-                                .child(btn_primary("perm-allow", self.tr("Permitir", "Allow"), p).on_click(cx.listener(
-                                    move |this, _, _, _| {
-                                        let _ = this.cmd.send(BridgeCmd::RespondPermission {
-                                            session_id: sid_a.clone(),
-                                            id: pid_a.clone(),
-                                            decision: Decision::Approve,
-                                            answers: None,
-                                        });
-                                    },
-                                ))),
+                                // AskUserQuestion sem perguntas legiveis nao pode ser aprovado sem respostas: so Negar.
+                                .when(pm.tool != "AskUserQuestion", |d| {
+                                    d.child(btn_primary("perm-allow", self.tr("Permitir", "Allow"), p).on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            let _ = this.cmd.send(BridgeCmd::RespondPermission {
+                                                session_id: sid_a.clone(),
+                                                id: pid_a.clone(),
+                                                decision: Decision::Approve,
+                                                answers: None,
+                                            });
+                                        },
+                                    )))
+                                }),
                         ),
                 );
             }
@@ -3097,7 +3100,7 @@ impl LunaApp {
                 .iter()
                 .map(|o| qs.is_option_selected(step, &o.label, q.multi_select))
                 .collect();
-            (step, qs.other_active, can_submit, q.clone(), opts_sel)
+            (step, qs.is_other_active(step), can_submit, q.clone(), opts_sel)
         };
 
         let badge = if q_cur.header.is_empty() {
@@ -3316,13 +3319,7 @@ impl LunaApp {
             footer = footer.child(btn_ghost("q-back", self.tr("Voltar", "Back"), true, p).on_click(cx.listener(
                 move |this, _, _, cx| {
                     let cur_other = this.question_other_input.read(cx).text();
-                    let prev_other = {
-                        let mut qs = this.question_state.borrow_mut();
-                        qs.other_texts.insert(step, cur_other);
-                        qs.step = step.saturating_sub(1);
-                        qs.other_active = false;
-                        qs.other_texts.get(&qs.step).cloned().unwrap_or_default()
-                    };
+                    let prev_other = this.question_state.borrow_mut().prev_step(&cur_other);
                     this.question_other_input.update(cx, |t, cx| t.set_text(&prev_other, cx));
                     cx.notify();
                 },
@@ -3334,7 +3331,7 @@ impl LunaApp {
         let action_label = if is_last {
             self.tr("Enviar resposta", "Submit answer")
         } else {
-            self.tr("Proxima", "Next")
+            self.tr("Próxima", "Next")
         };
 
         footer = footer.child(
@@ -3354,13 +3351,7 @@ impl LunaApp {
                     }
                     let cur_other = this.question_other_input.read(cx).text();
                     if !is_last {
-                        let next_other = {
-                            let mut qs = this.question_state.borrow_mut();
-                            qs.other_texts.insert(step, cur_other);
-                            qs.step = step + 1;
-                            qs.other_active = false;
-                            qs.other_texts.get(&qs.step).cloned().unwrap_or_default()
-                        };
+                        let next_other = this.question_state.borrow_mut().next_step(&cur_other);
                         this.question_other_input.update(cx, |t, cx| t.set_text(&next_other, cx));
                         cx.notify();
                         return;

@@ -151,10 +151,48 @@ Decidido nos dados (a tela depende de aprovação):
 
 ## Dúvidas abertas
 - Plano B: como cada adaptador distingue "CLI não retoma/`session_ref` inválido" de falha transitória (a verificar com fixtures reais; até lá, só o caso de CLI sem capacidade `resume` é seguro).
-- Mecanismo de `session.set_permission_mode` por CLI (Claude Code recebe o modo como argumento de lançamento; ACP/Codex a especificar) e mapeamento dos modos do Antigravity.
+- Mecanismo de `session.set_permission_mode` por CLI: no Claude Code, a CLI roda sempre em `default` e `allow_all` é local ao adaptador (auto-aprova `can_use_tool`, exceto `AskUserQuestion`); ACP/Codex a especificar; mapeamento dos modos do Antigravity em aberto.
 
 ## P7. Seletor de perguntas unificado da Luna
 - O seletor de perguntas pertence à **Luna** (exibido acima do composer no dock) e funciona em **qualquer CLI**:
   - **Claude Code (`AskUserQuestion`):** mesmo quando `Permitir tudo` (`allow_all`) está ativo, ferramentas de sistema/arquivo/shell são auto-aprovadas no adaptador sem pedir permissão, mas `AskUserQuestion` **sempre** chega ao usuário com opções estruturadas (seleção única ou múltipla, paginação entre perguntas e opção `Outro...`) e responde via `permission.respond` com `answers`.
   - **Outras CLIs (Codex, OpenCode, Antigravity ou texto do Claude):** quando o turno termina com uma pergunta acompanhada de opções numeradas ou por letras (`1.`, `2.` / `A.`, `B.`), o card da Luna aparece com as opções clicáveis + `Outro...` e envia a escolha selecionada como prompt da sessão.
 - O usuário pode clicar em **Ignorar** a qualquer momento para dispensar o seletor (ou negar a solicitação estruturada) e responder livremente no chat.
+
+### P7 — detalhamento do card (aprovada pelo usuário em 2026-12-01, aprovar-o-existente)
+Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_question_card` (`main.rs`). Aprovação do que já existe: nenhuma decisão nova de design.
+
+**Componentes** (card no dock, acima do composer; fundo `bg_surface`, borda `perm_border`, raio 10 px, padding 12 px):
+- Cabeçalho: badge (`header` da pergunta; sem `header`, "Pergunta"), contador `n / total` só com mais de uma pergunta, e **Ignorar** à direita.
+- Texto da pergunta (13 px, medium).
+- Lista de opções: marcador (`○`/`●` seleção única; `☐`/`☑` múltipla), rótulo (12,5 px, medium) e descrição opcional (11 px, muted).
+- **Outro...** como última opção, com o mesmo marcador. Ativa, mostra o campo de texto abaixo (placeholder `Escreva sua resposta...`).
+- Rodapé: **Voltar** à esquerda (só a partir do 2º passo); à direita **Próxima** ou, no último passo, **Enviar resposta**.
+
+**Estados:**
+- Botão de avanço desabilitado (fundo `bg_surface_elevated`, texto `text_subtle`, sem cursor de clique) enquanto o passo não tem resposta.
+- Seleção única: escolher uma opção substitui a do passo; escolher **Outro...** remove a opção e ativa o campo.
+- Múltipla escolha: opções e **Outro...** alternam. Resposta = rótulos unidos por `, `, com o texto de Outro no fim.
+- Outro ativo com texto vazio não conta como resposta.
+- Estado por passo: respostas, opções marcadas, **Outro...** ativo e seu texto são mantidos ao avançar e voltar. Escolher uma opção num passo não desativa **Outro...** dos outros passos.
+- O estado zera quando chega outro pedido (chave diferente).
+
+**Fluxo:**
+- **Origem A, `AskUserQuestion` (permissão pendente):** **Ignorar** envia `permission.respond` com `deny`. **Enviar resposta** envia `approve` com `answers` (um item por pergunta respondida; ver ipc-methods.md).
+- **Origem B, pergunta detectada no texto do último turno (qualquer CLI):** **Ignorar** só dispensa este card. **Enviar resposta** envia a resposta como novo prompt do usuário.
+- **`AskUserQuestion` sem perguntas legíveis:** o card não aparece; a linha de permissão mostra só **Negar** (sem **Permitir**). Aprovado pelo usuário em 2026-12-02.
+
+**Textos usados no código:**
+
+| Onde | pt-BR | en |
+|---|---|---|
+| Badge padrão | Pergunta | Question |
+| Cabeçalho | Ignorar | Skip |
+| Opção de texto livre | Outro... | Other... |
+| Placeholder do campo Outro | Escreva sua resposta... | (fixo, não traduzido) |
+| Rodapé, passo anterior | Voltar | Back |
+| Rodapé, passo intermediário | Próxima | Next |
+| Rodapé, último passo | Enviar resposta | Submit answer |
+| Linha de permissão sem perguntas legíveis | Negar | Deny |
+
+**Pendências conhecidas (fora desta revisão):** o card não trunca texto vindo da CLI (regra do `CLAUDE.md` do projeto); o evento próprio `QuestionRequested`/`question.respond` não existe.
