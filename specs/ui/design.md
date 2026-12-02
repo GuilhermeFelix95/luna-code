@@ -528,6 +528,34 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 | Resultado do teste † | Nada a testar: as duas chaves estão desligadas. | Nothing to test: both switches are off. |
 | Legenda da pré-visualização † | Pré-visualização do aviso do sistema. As cores seguem o Windows. | System notification preview. Colors follow Windows. |
 
+### Decisões de implementação das notificações (PR 14)
+
+> Decisões de implementação de P13, registradas em 2026-12-02. Todas *(padrão, revisável)*: o dono do projeto pode mudar qualquer uma.
+
+- **N1. Replay x ao vivo:** ao assinar uma sessão, o daemon reenvia o histórico persistido (`events.subscribe` com `from = 0`). A UI registra o `last_seq` de cada sessão no snapshot em que a conhece (`session.list`, `workspace.open`, criação, retomada e plano B). Só evento com `seq` maior que esse limite avisa. Sessão sem snapshot registrado não avisa. Evento volátil (`seq` nulo) não é evento de aviso.
+  - Limitações: (a) evento que ocorre entre o `session.list` e o fim da assinatura pode avisar; (b) eventos recuperados após `events.lagged` contam como ao vivo e podem avisar (caso raro; a coalescência limita o efeito).
+- **N2. Coalescência:** no máximo um aviso por sessão e evento a cada 1 s. O Testar não passa pela coalescência.
+- **N3. Linha 2:** `{CLI} · {pasta}`; a pasta é o último componente do `cwd`, com no máximo 32 caracteres contando as reticências. No Testar sem sessão selecionada, a linha 2 fica vazia.
+- **N4. Linha 1:** é o nome do evento. "Luna Code" aparece como nome do app no topo do aviso, vindo do AUMID (confirmado no spike, `specs/reports/spike-notificacoes.md`).
+- **N5. Botão Testar:** dispara o evento escolhido (na abertura, "Pergunta pendente", a primeira opção), respeita as chaves e mostra o resultado ao lado, com o botão no estilo fantasma (`btn_ghost`). Trocar de chave ou de evento limpa o resultado anterior.
+- **N6. Ordem das opções:** a da tabela P13 (Pergunta pendente, Permissão pendente, Turno concluído, Erro na sessão). O rótulo de cada opção é o nome do evento.
+- **N7. Chaves:** trilho ligado em `text-primary`, bolinha em `text-primary-fg` à direita; desligado, trilho em `bg-surface-elevated` com borda `border-hover` e bolinha em `text-subtle` à esquerda. O `bg-elev` de P13 não existe em `tokens.md`; foi mapeado para `bg-surface-elevated`. Padding interno de 2 px. Clicar em qualquer parte da linha alterna a chave.
+- **N8. Grupo de evento:** mesmo estilo das opções de Idiomas (borda `border-subtle`; selecionada, fundo `bg-surface-elevated`, borda `text-primary` e ✓). Rótulo "Evento do teste" em `text-muted`.
+- **N9. Menu lateral:** 150 px para o menu inteiro de Configurações (antes 164 px), conforme `tokens.md` §4.2. O item `Notificações` fica sem ícone: não há ícone de sino em `icons/`, e nenhum foi criado (pendência N-P2).
+- **N10. Registro do AUMID:** na inicialização, em thread de fundo: grava `luna.ico` e `luna-48.png` em `%LOCALAPPDATA%\LunaCode\` se faltam ou mudaram; regrava o registro `HKCU\Software\Classes\AppUserModelId\com.lunacode.app` (`DisplayName`, `IconUri`); cria o atalho `Luna Code.lnk` no Menu Iniciar só se ele não existe. Se o atalho for criado na primeira execução, um aviso disparado nos primeiros segundos pode sair antes do registro (não verificado). O atalho aponta para o executável que o criou; se o executável mudar de pasta, o atalho não é reescrito.
+- **N11. Ícones:** `crates/luna-ui/assets/luna-48.png` é a entrada 48×48 de `assets/luna.ico`, copiada sem recodificar. Procedimento: ler o ICONDIR (`idCount` em 4..5); achar a entrada com largura e altura 48 (byte 0 e 1 do ICONDIRENTRY; `0` vale 256); copiar `bytesInRes` bytes a partir de `imageOffset`; conferir a assinatura PNG e o IHDR (48 × 48). Os bytes entram no binário por `include_bytes!`.
+- **N12. Som:** dois tons de 880 Hz (0–0,20 s) e 1320 Hz (0,15–0,35 s), 350 ms, pico 0,3, ataque de 10 ms e queda linear, gerados em código (`spikes/notify`). Toca em thread própria; erro de dispositivo só vai ao log. Com Focus/Não perturbe ligado, o som toca mesmo assim (decisão do usuário, spike).
+- **N13. PowerShell do atalho:** script embutido, valores por variável de ambiente (nada interpolado no código), sem janela de console (`CREATE_NO_WINDOW`).
+- **N14. Clique:** o aviso não ativa a janela (v1, P13).
+
+**Pendências desta entrega (P13):**
+
+1. **N-P1 (resolvida, padrão revisável):** com toast ligado e som desligado, o resultado do Testar é `Aviso enviado · som desligado` (English: `Notification sent · sound off`).
+2. **N-P2 Ícone do item `Notificações`:** falta decidir se o item leva um ícone (e qual).
+3. **N-P3 Legenda da pré-visualização (†):** não implementada, porque a pré-visualização do mockup também não é (instrução do PR).
+4. **N-P4 Verificação na GUI:** a seção de Configurações (chaves, grupo, Testar, 150 px, resultado) não foi vista rodando. Toast, som e ícone do topo foram confirmados no spike, não no app.
+5. **N-P5 Linha 2 sem sessão:** o Testar sem sessão selecionada manda a linha 2 vazia (N3). Falta confirmar.
+
 ## P14. Balão de cotas
 
 > Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção G).

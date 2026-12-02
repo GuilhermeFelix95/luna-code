@@ -17,6 +17,11 @@ fn default_right_width() -> f32 {
     RIGHT_PANEL_DEFAULT_WIDTH
 }
 
+/// Chaves de notificação começam ligadas (P13). Prefs antigas, sem os campos, herdam `true`.
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct UserPrefs {
@@ -25,6 +30,12 @@ pub struct UserPrefs {
     pub sidebar_rail: bool,
     #[serde(default = "default_right_width")]
     pub right_width: f32,
+    /// Configurações > Notificações > "Toast do Windows" (P13).
+    #[serde(default = "default_true")]
+    pub notify_toast: bool,
+    /// Configurações > Notificações > "Som da Luna" (P13).
+    #[serde(default = "default_true")]
+    pub notify_sound: bool,
 }
 
 impl Default for UserPrefs {
@@ -34,6 +45,8 @@ impl Default for UserPrefs {
             lang: Lang::PtBr,
             sidebar_rail: false,
             right_width: RIGHT_PANEL_DEFAULT_WIDTH,
+            notify_toast: true,
+            notify_sound: true,
         }
     }
 }
@@ -80,12 +93,31 @@ mod tests {
         assert_eq!(p.theme, ThemeMode::Dark);
         assert_eq!(p.lang, Lang::PtBr);
         assert!(!p.sidebar_rail);
+        assert!(p.notify_toast && p.notify_sound, "chaves de notificação começam ligadas");
         p.theme = ThemeMode::Light;
         p.lang = Lang::En;
         p.sidebar_rail = true;
+        p.notify_toast = false;
+        p.notify_sound = false;
         let json = serde_json::to_string(&p).unwrap();
         let back: UserPrefs = serde_json::from_str(&json).unwrap();
         assert_eq!(back, p);
+    }
+
+    #[test]
+    fn prefs_antigas_sem_notificacoes_ligam_as_duas_chaves() {
+        let antigo = r#"{"theme":"dark","lang":"pt_br","sidebar_rail":false,"right_width":320.0}"#;
+        let back: UserPrefs = serde_json::from_str(antigo).unwrap();
+        assert!(back.notify_toast);
+        assert!(back.notify_sound);
+    }
+
+    #[test]
+    fn notificacoes_gravadas_desligadas_sao_lidas_como_estao() {
+        let gravado = r#"{"notify_toast":false,"notify_sound":true}"#;
+        let back: UserPrefs = serde_json::from_str(gravado).unwrap();
+        assert!(!back.notify_toast);
+        assert!(back.notify_sound);
     }
 
     #[test]
