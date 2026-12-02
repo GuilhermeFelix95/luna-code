@@ -37,6 +37,7 @@ mod state;
 mod syntax;
 mod tab_beam;
 mod terminal;
+mod text_clip;
 mod text_input;
 mod text_layout;
 mod text_lines;
@@ -70,6 +71,7 @@ use quotas::{age_label, merge_quotas, CliQuota};
 use right_sidebar::RightTab;
 use state::{AberturaPasta, AppState, CacheBusca, ChatItem, ItemKind, SessionView};
 use terminal::TerminalState;
+use text_clip::uma_linha;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -1350,7 +1352,10 @@ fn render_compact_row(
                 .flex_1()
                 .min_w_0()
                 .child(div().flex_none().text_xs().text_color(p.text_primary).child(name.to_string()))
-                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(p.text_subtle).child(preview.to_string())),
+                .child(
+                    uma_linha(div().flex_1().min_w_0().text_xs().text_color(p.text_subtle))
+                        .child(preview.to_string()),
+                ),
         )
         .child(div().flex_none().text_xs().text_color(status_color).child(status.to_string()));
 
@@ -1810,7 +1815,7 @@ impl LunaApp {
                             .text_color(p.text_primary)
                             .child(initial),
                     )
-                    .child(div().flex_1().min_w_0().truncate().text_xs().child(ws.info.name.clone()))
+                    .child(uma_linha(div().flex_1().min_w_0().text_xs()).child(ws.info.name.clone()))
                     .child(
                         div()
                             .id(("space-close", wi))
@@ -2003,7 +2008,7 @@ impl LunaApp {
                             .child(div().flex_none().size(px(6.)).rounded_full().bg(daemon_dot))
                             .child(div().flex_none().child(daemon_text))
                             .when(!active_cwd.is_empty(), |d| {
-                                d.child(div().flex_1().min_w_0().truncate().child(active_cwd))
+                                d.child(uma_linha(div().flex_1().min_w_0()).child(active_cwd))
                             }),
                     ),
             )
@@ -2099,7 +2104,7 @@ impl LunaApp {
                         cx.notify();
                     }))
                     .child(cli_badge(&s.info.cli, px(13.), cli_col, p))
-                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(title_col).child(title))
+                    .child(uma_linha(div().flex_1().min_w_0().text_xs().text_color(title_col)).child(title))
                     .child(div().flex_none().size(px(6.)).rounded_full().bg(dot_col))
                     .child(
                         div()
@@ -2990,6 +2995,8 @@ impl LunaApp {
         let mut model_wrap = div().relative().child(
             div()
                 .id("btn-model")
+                .flex()
+                .items_center()
                 .max_w(px(190.))
                 .px_2()
                 .py_0p5()
@@ -3016,7 +3023,8 @@ impl LunaApp {
                             cx.notify();
                         }))
                 })
-                .child(div().min_w_0().truncate().child(format!("{model_label} ▾"))),
+                .child(uma_linha(div().min_w_0()).child(model_label))
+                .child(div().flex_none().child(" ▾")),
         );
 
         if self.popover == Popover::Model && !disabled && !turn_active {
@@ -3132,7 +3140,7 @@ impl LunaApp {
                                     this.popover = Popover::None;
                                     cx.notify();
                                 }))
-                                .child(div().flex_1().min_w_0().truncate().child(m.name.clone()))
+                                .child(uma_linha(div().flex_1().min_w_0()).child(m.name.clone()))
                                 .when(is_default, |d| {
                                     d.child(
                                         div()
@@ -3467,18 +3475,19 @@ impl LunaApp {
                     .flex_1()
                     .min_w_0()
                     .child(
-                        div()
-                            .max_w(px(180.))
-                            .min_w_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(5.))
-                            .bg(p.allow_all_bg)
-                            .text_size(px(11.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.allow_all_text)
-                            .truncate()
-                            .child(badge),
+                        uma_linha(
+                            div()
+                                .max_w(px(180.))
+                                .min_w_0()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(5.))
+                                .bg(p.allow_all_bg)
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.allow_all_text),
+                        )
+                        .child(badge),
                     )
                     .when(total > 1, |d| {
                         d.child(
@@ -4315,7 +4324,7 @@ impl LunaApp {
                                 cx.notify();
                             }))
                             .child(cli_badge(&hit.cli, px(13.), cli_col, p))
-                            .child(div().flex_1().min_w_0().truncate().child(hit.label.clone())),
+                            .child(uma_linha(div().flex_1().min_w_0()).child(hit.label.clone())),
                     );
                 }
 
