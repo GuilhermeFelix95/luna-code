@@ -2,9 +2,62 @@
 //! Separa o parsing (`parse_blocks`, testavel sem GPUI) da renderizacao GPUI.
 
 use crate::tokens::Palette;
-use gpui::{div, prelude::*, px, FontStyle, FontWeight, HighlightStyle, StyledText};
+use gpui::{div, prelude::*, px, FontStyle, FontWeight, HighlightStyle, SharedString, StyledText};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
+
+/// Numero maximo de textos parseados mantidos em cache (por thread de UI).
+/// Ao exceder, o cache e esvaziado: simples e suficiente para o chat.
+const PARSE_CACHE_MAX: usize = 256;
+
+/// Chave: o proprio texto (sem risco de colisao). Valor: blocos ja parseados.
+type ParseCache = RefCell<HashMap<String, Rc<Vec<MdBlock>>>>;
+
+thread_local! {
+    static PARSE_CACHE: ParseCache = RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Devolve os blocos de `text`, reaproveitando o parse anterior quando o texto nao mudou.
+fn parse_cached(text: &str) -> Rc<Vec<MdBlock>> {
+    if let Some(hit) = PARSE_CACHE.with(|c| c.borrow().get(text).cloned()) {
+        return hit;
+    }
+    #[cfg(test)]
+    PARSE_COUNT.with(|c| c.set(c.get() + 1));
+    let blocks = Rc::new(parse_blocks(text));
+    PARSE_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= PARSE_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(text.to_owned(), Rc::clone(&blocks));
+    });
+    blocks
+}
+
+#[cfg(test)]
+fn parse_count() -> usize {
+    PARSE_COUNT.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn cache_len() -> usize {
+    PARSE_CACHE.with(|c| c.borrow().len())
+}
+
+#[cfg(test)]
+fn reset_cache() {
+    PARSE_CACHE.with(|c| c.borrow_mut().clear());
+    PARSE_COUNT.with(|c| c.set(0));
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpanStyle {
@@ -17,7 +70,7 @@ pub struct SpanStyle {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StyledTextData {
-    pub text: String,
+    pub text: SharedString,
     pub spans: Vec<(Range<usize>, SpanStyle)>,
 }
 
@@ -25,7 +78,7 @@ pub struct StyledTextData {
 pub enum MdBlock {
     Heading { level: u8, content: StyledTextData },
     Paragraph(StyledTextData),
-    CodeBlock { lang: String, code: String },
+    CodeBlock { lang: SharedString, code: SharedString },
     ListItem { ordered_index: Option<u64>, depth: usize, content: StyledTextData },
     BlockQuote(Vec<MdBlock>),
     Rule,
@@ -52,7 +105,7 @@ impl InlineBuf {
 
     fn take(&mut self) -> StyledTextData {
         StyledTextData {
-            text: std::mem::take(&mut self.text),
+            text: SharedString::from(std::mem::take(&mut self.text)),
             spans: std::mem::take(&mut self.spans),
         }
     }
@@ -176,8 +229,8 @@ pub fn parse_blocks(input: &str) -> Vec<MdBlock> {
                     if let Some((lang, code)) = in_code_block.take() {
                         push_block(
                             MdBlock::CodeBlock {
-                                lang,
-                                code: code.trim_end_matches('\n').to_string(),
+                                lang: SharedString::from(lang),
+                                code: SharedString::from(code.trim_end_matches('\n').to_string()),
                             },
                             &mut root,
                             &mut quote_stack,
@@ -251,7 +304,14 @@ pub fn parse_blocks(input: &str) -> Vec<MdBlock> {
         push_block(MdBlock::Paragraph(inline.take()), &mut root, &mut quote_stack);
     }
     if let Some((lang, code)) = in_code_block.take() {
-        push_block(MdBlock::CodeBlock { lang, code }, &mut root, &mut quote_stack);
+        push_block(
+            MdBlock::CodeBlock {
+                lang: SharedString::from(lang),
+                code: SharedString::from(code),
+            },
+            &mut root,
+            &mut quote_stack,
+        );
     }
     root
 }
@@ -358,12 +418,12 @@ fn render_block(block: &MdBlock, p: Palette) -> gpui::Div {
 }
 
 pub fn render_markdown(text: &str, p: Palette) -> gpui::Div {
-    let blocks = parse_blocks(text);
+    let blocks = parse_cached(text);
     if blocks.is_empty() {
         return div().text_sm().text_color(p.text_primary).child(text.to_string());
     }
     let mut col = div().w_full().flex().flex_col().gap_2();
-    for b in &blocks {
+    for b in blocks.iter() {
         col = col.child(render_block(b, p));
     }
     col
@@ -397,5 +457,50 @@ mod tests {
         assert!(matches!(blocks[1], MdBlock::ListItem { ordered_index: None, .. }));
         assert!(matches!(blocks[2], MdBlock::ListItem { ordered_index: None, .. }));
         assert!(matches!(&blocks[3], MdBlock::CodeBlock { lang, code } if lang == "rust" && code == "fn main() {}"));
+    }
+
+    const EXEMPLOS: [&str; 4] = [
+        "Texto **em negrito** e *italico*.",
+        "# Titulo\n\n- **item 1**\n- item 2\n\n```rust\nfn main() {}\n```",
+        "> citacao\n>\n> - item\n\n---\n\n1. primeiro\n2. segundo",
+        "",
+    ];
+
+    #[test]
+    fn cache_devolve_o_mesmo_resultado_que_parse_blocks() {
+        reset_cache();
+        for md in EXEMPLOS {
+            assert_eq!(*parse_cached(md), parse_blocks(md), "texto: {md:?}");
+        }
+    }
+
+    #[test]
+    fn cache_hit_nao_reparseia() {
+        reset_cache();
+        let md = "Texto **cacheado**";
+        let primeira = parse_cached(md);
+        let segunda = parse_cached(md);
+        assert_eq!(parse_count(), 1, "a segunda chamada deve vir do cache");
+        assert!(Rc::ptr_eq(&primeira, &segunda));
+    }
+
+    #[test]
+    fn texto_diferente_gera_resultado_diferente() {
+        reset_cache();
+        let a = parse_cached("primeiro texto");
+        let b = parse_cached("segundo texto");
+        assert_eq!(parse_count(), 2);
+        assert_ne!(*a, *b);
+        assert_eq!(*b, parse_blocks("segundo texto"));
+    }
+
+    #[test]
+    fn cache_respeita_o_limite_de_entradas() {
+        reset_cache();
+        for i in 0..=PARSE_CACHE_MAX {
+            parse_cached(&format!("mensagem {i}"));
+        }
+        assert!(cache_len() <= PARSE_CACHE_MAX, "cache com {} entradas", cache_len());
+        assert_eq!(*parse_cached("mensagem 0"), parse_blocks("mensagem 0"));
     }
 }
