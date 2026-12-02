@@ -29,6 +29,13 @@ impl SlideAnim {
         }
     }
 
+    pub fn snap_to(&mut self, value: f32) {
+        self.from = value;
+        self.to = value;
+        self.current = value;
+        self.started = None;
+    }
+
     pub fn step(&mut self) -> (f32, bool) {
         let Some(started) = self.started else {
             return (self.current, false);

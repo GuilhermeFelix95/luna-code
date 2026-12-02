@@ -26,7 +26,8 @@ Fundações aprovadas no Mockup v9 (Dark AMOLED e Light), seguindo `DESIGN.md`. 
 
 - **Sans-serif:** fonte padrão do sistema (`13 px` corpo, `13.5 px` assistente, `12 px` itens compactos, `11 px` metadados).
 - **Monoespaçada:** fonte mono do sistema (`11.5–12 px`) para `cwd`, modelos, comandos e saída de ferramentas.
-- **Largura da sidebar:** `244 px` expandida / `44 px` em modo rail.
+- **Largura da sidebar esquerda:** `204 px` expandida / `44 px` em modo rail.
+- **Largura da sidebar direita:** `44 px` rail + `240–560 px` painel redimensionável (padrão `320 px`).
 - **Largura máxima da coluna do chat e dock:** `680 px`, centralizada.
 - **Ícones oficiais das CLIs (embutidos em `icons.rs`):**
   - Claude Code: starburst oficial (`#D97757`, `@lobehub/icons`).
