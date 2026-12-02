@@ -6,6 +6,12 @@ use luna_adapters::{AcpAdapter, AcpOptions, Adapter, Error};
 use luna_protocol::{Event, State};
 use std::time::{Duration, Instant};
 
+/// Serializa "spawn + start" entre os testes deste arquivo (o guard fica ate o fim de cada teste).
+/// Motivo: um `fork` concorrente de outro teste herda por instantes as pontas do pipe de stdin, e
+/// o CLOEXEC so as fecha no `exec`. Enquanto essa copia existir, a escrita nao recebe EPIPE e o
+/// `start` espera uma resposta que nunca vem (o teste de EPIPE estourava o timeout de 20 s no CI).
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn options_que_sai_na_hora() -> AcpOptions {
     let (command, args): (&str, &[&str]) = if cfg!(windows) { ("cmd", &["/c", "exit", "3"]) } else { ("sh", &["-c", "exit 3"]) };
     AcpOptions {
@@ -22,6 +28,7 @@ fn options_que_sai_na_hora() -> AcpOptions {
 
 #[tokio::test]
 async fn cli_que_sai_na_hora_falha_o_start_rapido_e_com_closed() {
+    let _serial = SERIAL.lock().await;
     let (mut adapter, _events) = AcpAdapter::spawn(options_que_sai_na_hora()).expect("o processo deve iniciar");
     let t0 = Instant::now();
     let r = tokio::time::timeout(Duration::from_secs(20), adapter.start()).await.expect("start nao pode esperar o timeout de 60s");
@@ -32,6 +39,7 @@ async fn cli_que_sai_na_hora_falha_o_start_rapido_e_com_closed() {
 
 #[tokio::test]
 async fn executavel_inexistente_e_erro_de_spawn_com_o_nome() {
+    let _serial = SERIAL.lock().await;
     let opts = AcpOptions { command: "programa-que-nao-existe-xyz".into(), ..options_que_sai_na_hora() };
     match AcpAdapter::spawn(opts) {
         Err(Error::Spawn { command, source }) => {
@@ -65,6 +73,7 @@ async fn espera_status_de_erro(events: &mut tokio::sync::mpsc::Receiver<Event>) 
 /// sai logo antes da escrita. Deve virar `Closed`, nao `Io`.
 #[tokio::test]
 async fn escrita_recusada_pela_cli_falha_o_start_com_closed() {
+    let _serial = SERIAL.lock().await;
     let opts = AcpOptions { command: "sh".into(), args: vec!["-c".into(), "exec 0<&-; echo pronto; exec sleep 30".into()], ..options_que_sai_na_hora() };
     let (mut adapter, mut events) = AcpAdapter::spawn(opts).expect("o processo deve iniciar");
     // "pronto" so sai depois que o stdin foi fechado; sem isso a escrita poderia ser aceita.
@@ -91,6 +100,7 @@ async fn escrita_recusada_pela_cli_falha_o_start_com_closed() {
 /// e so falharia no timeout de 60 s. Deve falhar na hora com `Closed`.
 #[tokio::test]
 async fn request_depois_do_fim_da_cli_falha_na_hora_com_closed() {
+    let _serial = SERIAL.lock().await;
     let opts = AcpOptions { command: "sh".into(), args: vec!["-c".into(), "exec >&-; exec sleep 30".into()], ..options_que_sai_na_hora() };
     let (mut adapter, mut events) = AcpAdapter::spawn(opts).expect("o processo deve iniciar");
     espera_status_de_erro(&mut events).await;

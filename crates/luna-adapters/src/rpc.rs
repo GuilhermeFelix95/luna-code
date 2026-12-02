@@ -33,7 +33,7 @@ pub(crate) struct Rpc {
 
 /// Escrita recusada pelo pipe (`BrokenPipe`; no Windows, `ERROR_NO_DATA` vira o mesmo kind) quer dizer
 /// que a CLI ja encerrou. E o mesmo caso de "encerrou antes de responder", nao um erro de E/S.
-fn write_error(e: io::Error) -> Error {
+pub(crate) fn write_error(e: io::Error) -> Error {
     match e.kind() {
         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Error::Closed(format!("a CLI encerrou (escrita recusada: {e})")),
         _ => Error::Io(e),
