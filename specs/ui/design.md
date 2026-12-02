@@ -532,6 +532,13 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 | CLI sem cota | Indisponível na CLI | Unavailable in the CLI |
 | Status do daemon † | daemon conectado | daemon connected |
 
+**Desvios da implementação (2026-12-02, pendentes de decisão do usuário):**
+- A idade do dado aparece só no rodapé (pedido na implementação), não também no cabeçalho.
+- Largura de 260 px no balão: o máximo "largura da sidebar menos 16 px" não foi aplicado (a sidebar larga tem 204 px); o balão fica sobre o conteúdo.
+- Esc devolvendo o foco ao botão do medidor não foi implementado (os demais popovers também não devolvem o foco).
+- Ponto de atualização fixo, sem pulso (o código não tem animação equivalente ainda).
+- Codex com arquivo de sessão sem `rate_limits`: nota `O Codex não informou cota para esta conta`. "Sem sessão recente" também é tratada como "sem cota por desenho" (não conta como falha).
+
 ## Decisões (2026-12-02)
 
 > Resolvem os itens 1–27 da lista de pendências, com a numeração mantida. *(padrão, revisável)* = escolha do assistente que o usuário ainda não confirmou. Textos com † valem como redigidos (padrão, revisável).
