@@ -1,0 +1,15 @@
+[package]
+name = "luna-spike-notify"
+version = "0.0.1"
+edition = "2021"
+description = "Spike descartavel: notificacoes (toast, AUMID, som). Nao e o produto."
+publish = false
+
+# Workspace proprio: nao faz parte do workspace do produto.
+[workspace]
+
+[dependencies]
+notify-rust = "4.19.0"
+tauri-winrt-notification = "0.8.1"
+winreg = "0.56.0"
+rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
