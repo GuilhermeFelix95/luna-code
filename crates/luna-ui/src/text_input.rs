@@ -45,6 +45,7 @@ actions!(
         Submit,
         InsertNewline,
         SubmitShortcut,
+        Tab,
     ]
 );
 
@@ -56,8 +57,24 @@ pub struct SubmitEvent(pub String);
 /// So dispara nas transicoes, para que quem observa nao re-renderize a cada tecla.
 pub struct BlankChanged;
 
+/// Enviado a cada edição do texto (inserir, apagar, colar, recortar, `set_text`).
+pub struct TextChanged;
+
+/// Tecla de navegação que o dono do campo pediu para tratar (menu «/» aberto; P9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavKey {
+    Up,
+    Down,
+    /// Enter ou Tab: escolhe o item ativo.
+    Confirm,
+}
+
+pub struct NavEvent(pub NavKey);
+
 impl EventEmitter<SubmitEvent> for TextInput {}
 impl EventEmitter<BlankChanged> for TextInput {}
+impl EventEmitter<TextChanged> for TextInput {}
+impl EventEmitter<NavEvent> for TextInput {}
 
 /// Registra os atalhos do campo (Windows e Linux usam Ctrl).
 pub fn bind_keys(cx: &mut App) {
@@ -81,6 +98,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Submit, Some("TextInput")),
         KeyBinding::new("shift-enter", InsertNewline, Some("TextInput")),
         KeyBinding::new("ctrl-enter", SubmitShortcut, Some("TextInput")),
+        KeyBinding::new("tab", Tab, Some("TextInput")),
     ]);
 }
 
@@ -106,6 +124,10 @@ pub struct TextInput {
     scroll_x: f32,
     /// Pede que o proximo layout leve o cursor para dentro da janela visivel.
     follow_cursor: bool,
+    /// Menu «/» aberto (P9), ligado pelo dono: Up, Down, Enter e Tab viram `NavEvent` em vez de agir.
+    menu_aberto: bool,
+    /// Card de comando (P10), ligado pelo dono: Enter envia mesmo sem texto.
+    envia_vazio: bool,
 }
 
 impl TextInput {
@@ -143,7 +165,19 @@ impl TextInput {
             scroll_x: 0.0,
             follow_cursor: false,
             enter_newline: false,
+            menu_aberto: false,
+            envia_vazio: false,
         }
+    }
+
+    /// Liga ou desliga o modo do menu «/»: enquanto ligado, as teclas de navegação saem como `NavEvent`.
+    pub fn set_menu_aberto(&mut self, aberto: bool) {
+        self.menu_aberto = aberto;
+    }
+
+    /// Liga ou desliga o envio sem texto (card de comando, P10).
+    pub fn set_envia_vazio(&mut self, on: bool) {
+        self.envia_vazio = on;
     }
 
     pub fn set_text_color(&mut self, color: u32, cx: &mut Context<Self>) {
@@ -174,6 +208,7 @@ impl TextInput {
 
     /// Notifica a mudanca; emite `BlankChanged` so se o campo mudou de vazio para cheio ou vice-versa.
     fn finish_edit(&mut self, was_blank: bool, cx: &mut Context<Self>) {
+        cx.emit(TextChanged);
         if self.is_blank() != was_blank {
             cx.emit(BlankChanged);
         }
@@ -187,7 +222,13 @@ impl TextInput {
         }
         let multiline = self.max_lines.is_some();
         let composing = self.marked_range.is_some();
-        if enter_action(false, composing, multiline) != EnterAction::Submit || self.is_blank() {
+        if self.menu_aberto && !composing {
+            cx.emit(NavEvent(NavKey::Confirm));
+            return;
+        }
+        if enter_action(false, composing, multiline) != EnterAction::Submit
+            || (self.is_blank() && !self.envia_vazio)
+        {
             return;
         }
         let was_blank = self.is_blank();
@@ -230,11 +271,28 @@ impl TextInput {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_aberto {
+            cx.emit(NavEvent(NavKey::Up));
+            return;
+        }
         self.move_vertical(false, false, cx);
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_aberto {
+            cx.emit(NavEvent(NavKey::Down));
+            return;
+        }
         self.move_vertical(true, false, cx);
+    }
+
+    /// Tab escolhe o item do menu aberto; fora do menu, segue o caminho normal da tecla.
+    fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_aberto {
+            cx.emit(NavEvent(NavKey::Confirm));
+        } else {
+            cx.propagate();
+        }
     }
 
     fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -941,6 +999,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::tab))
             .on_action(cx.listener(Self::insert_newline))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))

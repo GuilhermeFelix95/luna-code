@@ -42,8 +42,10 @@ pub struct SessionView {
     pub context_limit: u64,
     pub queued_prompts: Vec<String>,
     pub send_now_pending: Option<String>,
-    /// Último `commands_available` da sessão (lista completa). Guardado já; o menu «/» (P9) o lê no próximo PR.
+    /// Último `commands_available` da sessão (lista completa), usado pelo menu «/» (P9).
     pub commands: Vec<CommandInfo>,
+    /// Já chegou pelo menos um `commands_available` nesta sessão (distingue "Carregando" de "Vazio").
+    pub commands_recebidos: bool,
 }
 
 impl SessionView {
@@ -61,6 +63,7 @@ impl SessionView {
             queued_prompts: Vec::new(),
             send_now_pending: None,
             commands: Vec::new(),
+            commands_recebidos: false,
         }
     }
 
@@ -139,6 +142,7 @@ impl SessionView {
         }
         if let Event::CommandsAvailable { commands } = ev {
             self.commands = commands;
+            self.commands_recebidos = true;
             return;
         }
         let seq_tag = seq.unwrap_or(0);
@@ -1065,5 +1069,15 @@ mod tests {
         s.apply_event(Some(2), Event::CommandsAvailable { commands: vec![cmd("c")] });
         assert_eq!(s.commands, vec![cmd("c")]);
         assert!(s.items.is_empty());
+    }
+
+    /// Lista vazia ainda é uma lista: o menu «/» mostra "Nenhum comando", não "Carregando".
+    #[test]
+    fn lista_vazia_conta_como_recebida() {
+        let mut s = SessionView::from_info(sample_info("s1"));
+        assert!(!s.commands_recebidos);
+        s.apply_event(Some(1), Event::CommandsAvailable { commands: vec![] });
+        assert!(s.commands_recebidos);
+        assert!(s.commands.is_empty());
     }
 }
