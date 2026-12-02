@@ -71,11 +71,43 @@ pub fn perimeter_point(w: f32, h: f32, r: f32, t: f32) -> (f32, f32) {
     (0.0, 0.0)
 }
 
+/// Parâmetros do feixe: espessura do traço e segundos por volta, parado e trabalhando.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeamStyle {
+    pub thickness: f32,
+    pub period_idle: f32,
+    pub period_working: f32,
+}
+
+/// Feixe da aba focada (P2): valores de antes da PR 12, sem mudança de comportamento.
+pub const TAB_BEAM: BeamStyle = BeamStyle { thickness: 1.75, period_idle: 3.6, period_working: 1.5 };
+
+/// Feixe do card de comando no chat (P10, `tokens.md` §4.2): 1,5 px; 6 s parado, 1,6 s trabalhando.
+pub const CARD_BEAM: BeamStyle = BeamStyle { thickness: 1.5, period_idle: 6.0, period_working: 1.6 };
+
+/// Segundos por volta para o estado da CLI.
+pub fn beam_period(style: BeamStyle, working: bool) -> f32 {
+    if working { style.period_working } else { style.period_idle }
+}
+
 /// Overlay absoluto que desenha o feixe luminoso circulando a borda da aba focada.
 pub fn render_tab_beam(epoch: Instant, cli: &str, working: bool, radius: Pixels) -> gpui::AnyElement {
-    let base_color: Rgba = beam_color(cli).into();
-    let period_secs = if working { 1.5_f32 } else { 3.6_f32 };
+    render_beam(epoch, beam_color(cli), working, radius, TAB_BEAM)
+}
+
+/// Overlay absoluto do feixe sobre um retângulo arredondado de raio `radius`. Não ocupa
+/// tamanho nem captura clique: quem chama decide a posição e o tamanho do retângulo.
+pub fn render_beam(
+    epoch: Instant,
+    color: Hsla,
+    working: bool,
+    radius: Pixels,
+    style: BeamStyle,
+) -> gpui::AnyElement {
+    let base_color: Rgba = color.into();
+    let period_secs = beam_period(style, working);
     let head = (epoch.elapsed().as_secs_f32() / period_secs).rem_euclid(1.0);
+    let thickness = style.thickness;
 
     canvas(
         |_, _, _| {},
@@ -99,7 +131,7 @@ pub fn render_tab_beam(epoch: Instant, cli: &str, working: bool, radius: Pixels)
                 let (x0, y0) = perimeter_point(w, h, r, t0);
                 let (x1, y1) = perimeter_point(w, h, r, t1);
 
-                let mut builder = PathBuilder::stroke(px(1.75));
+                let mut builder = PathBuilder::stroke(px(thickness));
                 builder.move_to(Point::new(px(ox + x0), px(oy + y0)));
                 builder.line_to(Point::new(px(ox + x1), px(oy + y1)));
                 if let Ok(path) = builder.build() {
@@ -138,5 +170,33 @@ mod tests {
             assert!((0.0..=w + 0.01).contains(&x), "x fora dos limites: {x}");
             assert!((0.0..=h + 0.01).contains(&y), "y fora dos limites: {y}");
         }
+    }
+
+    #[test]
+    fn perimetro_do_cartao_com_raio_10_fica_nos_limites() {
+        // Tamanhos típicos de card (largura até ~560 px, altura de 1 a 3 linhas).
+        for (w, h) in [(240.0, 34.0), (120.0, 56.0), (40.0, 18.0)] {
+            let r = 10.0;
+            for step in 0..200 {
+                let t = step as f32 / 200.0;
+                let (x, y) = perimeter_point(w, h, r, t);
+                assert!((0.0..=w + 0.01).contains(&x), "w={w} x fora: {x}");
+                assert!((0.0..=h + 0.01).contains(&y), "h={h} y fora: {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn aba_mantem_os_valores_atuais() {
+        assert_eq!(TAB_BEAM.thickness, 1.75);
+        assert_eq!(beam_period(TAB_BEAM, false), 3.6, "aba parada");
+        assert_eq!(beam_period(TAB_BEAM, true), 1.5, "aba trabalhando");
+    }
+
+    #[test]
+    fn cartao_usa_6_e_1_6_segundos_e_1_5_px() {
+        assert_eq!(CARD_BEAM.thickness, 1.5);
+        assert_eq!(beam_period(CARD_BEAM, false), 6.0, "card parado");
+        assert_eq!(beam_period(CARD_BEAM, true), 1.6, "card trabalhando");
     }
 }

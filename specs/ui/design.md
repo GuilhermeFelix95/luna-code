@@ -328,8 +328,19 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 - Estilos sem valor na spec: cabeçalho de grupo 11 px `text-subtle`; ajuda de teclado 11 px `text-subtle`; etiqueta de origem com raio 4 px; card no composer com fundo `bg-elev` e raio 6 px; contorno inativo do item transparente.
 - Spinner de "Carregando comandos...": anel estático de 10 px (o app não tem animação de spinner).
 - O aria do X ("Remover comando {nome}") não existe no gpui 0.2.2: vira tooltip com o mesmo texto. `hint` do comando não é exibido.
-- Nesta etapa o texto enviado é `/nome argumentos` e a bolha no chat ainda é texto simples (card no chat e feixe: PR seguinte).
+- Nesta etapa o texto enviado é `/nome argumentos`. A bolha no chat virou card na PR 12 (ver abaixo).
 - Não validado na GUI: posição e rolagem do menu, truncamento, foco após clique, Tab, estados Carregando e Vazio.
+
+**Decisões de implementação do card no chat (PR 12; padrão, revisável):**
+- **Reconhecimento:** a mensagem do usuário vira card quando, sem espaços à esquerda, começa com `/nome` e `nome` (sem a barra, comparação exata) está em `commands_available` da sessão. Argumentos: o resto do texto sem espaços nas pontas; quebras internas são preservadas. Texto que não casa (ex.: `/rev`, ou nome fora da lista) segue como bolha de texto comum. Regra em `command_card.rs`, testada.
+- **Histórico (conversa anterior):** card estático, sem feixe. Reconhece os comandos da lista da sessão atual.
+- **Feixe do card:** mesmo traçado da aba (`tab_beam.rs`), com espessura de 1,5 px e 6 s por volta parado / 1,6 s trabalhando (`tokens.md` §4.2). A aba mantém 1,75 px, 3,6 s e 1,5 s, sem mudança. Cor pela CLI da sessão (`beam_color`). Muda com `turn_active` da sessão, inclusive nos cards já no chat.
+- **Medidas sem valor na spec:** bolha com o mesmo padding do texto do usuário (12 × 8 px); card com 10 × 8 px; 2 px entre a linha do nome e a dos argumentos. Bolha até 82% da coluna só para comandos; mensagens de texto continuam com 560 px.
+- **Texto longo:** o nome é truncado com reticências; os argumentos quebram por palavra e, sem ponto de quebra, por caractere. Nenhum dos dois estoura a bolha.
+- **Cor do OpenCode:** usa a cor de fallback atual de `beam_color` (`#CBD5E1`), não `brand-opencode`. Pendência (ver Pendências).
+- **Movimento reduzido:** não implementado; o feixe gira sempre, como a aba. Pendência.
+- **Custo:** cada card visível no chat pede quadro de animação continuamente, como a aba. Não medido com vários cards.
+- **Não validado na GUI:** aparência real do feixe, quebra dos argumentos, truncamento do nome e atualização ao vivo ao mudar `turn_active`.
 
 ## P11. Painel Git
 
