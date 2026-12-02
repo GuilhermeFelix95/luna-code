@@ -1,0 +1,47 @@
+# Compila (incremental) e abre o Luna Code.
+# Uso: luna            compila se preciso e abre o app
+#      luna -NoBuild   so abre (usa o ultimo build)
+#      luna -Force     encerra app/daemon em execucao antes (necessario para recompilar)
+#      luna -Release   usa o perfil release
+param(
+    [switch]$NoBuild,
+    [switch]$Force,
+    [switch]$Release
+)
+
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$profileDir = if ($Release) { 'release' } else { 'debug' }
+$app = Join-Path $repo "target\$profileDir\luna-app.exe"
+
+$running = Get-Process -Name 'luna-app', 'luna' -ErrorAction SilentlyContinue
+if ($running) {
+    if (-not $Force) {
+        Write-Host 'Luna ja esta em execucao (luna-app/luna). Feche o app ou rode: luna -Force' -ForegroundColor Yellow
+        exit 1
+    }
+    # O Windows trava o executavel em uso, e um daemon antigo pode ter outra versao de protocolo.
+    $running | Stop-Process -Force
+    Start-Sleep -Milliseconds 500
+}
+
+if (-not $NoBuild) {
+    $buildArgs = @('build', '-p', 'luna-cli', '-p', 'luna-ui')
+    if ($Release) { $buildArgs += '--release' }
+    Push-Location $repo
+    try {
+        & cargo @buildArgs
+        if ($LASTEXITCODE -ne 0) { Write-Host 'Falha na compilacao.' -ForegroundColor Red; exit $LASTEXITCODE }
+    } finally {
+        Pop-Location
+    }
+}
+
+if (-not (Test-Path $app)) {
+    Write-Host "Nao encontrei $app. Rode sem -NoBuild." -ForegroundColor Red
+    exit 1
+}
+
+# O app inicia o daemon (luna.exe) sozinho, procurando-o ao lado do proprio executavel.
+Start-Process -FilePath $app -WorkingDirectory $repo
+Write-Host 'Luna Code aberto.'
