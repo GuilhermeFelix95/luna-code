@@ -13,7 +13,7 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 - **Topo:** ícone oficial da Lua Crescente (visível também no topo do rail quando recolhida) + `Luna Code`, botão de busca (`Ctrl+K`) e botão de recolher para rail de `44 px` (`Ctrl+B`).
 - **Seção `Spaces`:** lista dos workspaces/pastas abertos com botão `+` (abre o seletor nativo de pastas; a pasta escolhida abre o modal **Nova sessão** para escolher a CLI — fluxo aprovado em 2026-12-02, ver P1).
 - **Seção `Agents`:** lista das sessões com ícone oficial da CLI, nome do workspace + título automático (gerado pelo 1º prompt; `"Nova conversa"` antes disso), ponto de estado e ações de **Renomear** e **Excluir** no hover.
-- **Rodapé:** item **Configurações** (ícone de engrenagem), botão compacto apenas com ícone de medidor (`icons/gauge.svg`) que abre o balão de cotas (5h e semanal + tempo para resetar por CLI) e, logo abaixo, status do `daemon` + caminho completo (`cwd`) da pasta atual.
+- **Rodapé:** item **Configurações** (ícone de engrenagem), botão compacto apenas com ícone de medidor (`icons/gauge.svg`) que abre o balão de cotas (5h e semanal + tempo para resetar por CLI; ver P14) e, logo abaixo, status do `daemon` + caminho completo (`cwd`) da pasta atual.
 
 ### 2. Área Principal do Chat
 - **Cabeçalho (`44 px`, estilo Herdr):** sem título de conversa nem caminho; exibe as **abas/cards das CLIs** com seus ícones oficiais (com feixe de luz contínuo circulando a borda da aba focada na cor da marca da CLI, acelerando enquanto `Working`) e um botão **`+`** (somente ícone) à direita para abrir um agente na pasta atual.
@@ -24,17 +24,17 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 - **Dock inferior (`max-width: 680 px`):**
   - **Fila de mensagens** acima do composer quando houver instruções enfileiradas durante um turno ativo (com **Enviar agora** interrompendo o turno atual e **✕** para remover).
   - **Card de permissão** fixo acima do composer quando houver pedido pendente.
-  - **Composer** com balões ancorados para **Modelo** (lista vinda de `models.list` do daemon, não descoberta pela UI; com scroll e sem opção "Padrão"), **Effort** (`low`, `medium`, `high`), indicador circular da **janela de contexto** (`%`) e o botão **Pedir aprovação / Permitir tudo**.
+  - **Composer** (P8 a P10) com balões ancorados para **Modelo** (lista vinda de `models.list` do daemon, não descoberta pela UI; com scroll e sem opção "Padrão"), **Effort** (`low`, `medium`, `high`), indicador circular da **janela de contexto** (`%`) e o botão **Pedir aprovação / Permitir tudo**.
 
-### 3. Sidebar Direita (`44 px` rail + `240–560 px` painel redimensionável, transição slide `200 ms` ease-out)
+### 3. Sidebar Direita (`44 px` rail + `220–560 px` painel redimensionável (P12), transição slide `200 ms` ease-out)
 - **Rail direito (`44 px`, sempre visível):** ícones para **Arquivos**, **Git** (com badge quando há alterações) e **Terminal**. Clicar em um ícone abre ou alterna o painel direito diretamente naquela seção; clicar novamente no ícone ativo recolhe o painel.
 - **Arquivos:** árvore de arquivos da pasta do workspace ativo (ignorando `.git`, `target`, `node_modules`) e expandir/recolher pastas. Clicar em um arquivo abre-o na área central em **split view** ao lado do chat, com edição por linha e salvamento (`Salvar` / `Ctrl+S`).
-- **Git / Alterações:** quando o workspace é repositório Git, exibe branch, lista de alterações, diff colorido, stage/unstage e commit rápido; quando não há Git, calcula o diff via snapshot local da sessão.
+- **Git / Alterações:** quando o workspace é repositório Git, exibe branch, lista de alterações, diff colorido, stage/unstage e commit rápido (P11); quando não há Git, calcula o diff via snapshot local da sessão.
 - **Card resumo de alterações (estilo Orca):** exibido no final do chat **somente quando houver alterações** no workspace e o turno estiver concluído (`N arquivos alterados +X -Y`), com linhas expansíveis por arquivo.
 - **Terminal:** terminal interativo real (PTY) no `cwd` do workspace ativo.
 
 ### 4. Modais do MVP
-- **Configurações (por seções, 2 colunas):** menu lateral à esquerda (`Temas`, `Idiomas`) e painel à direita exibindo apenas as opções da seção ativa (Dark AMOLED / Light; PT-BR / English).
+- **Configurações (por seções, 2 colunas):** menu lateral à esquerda (`Temas`, `Idiomas`, `Notificações`; P13) e painel à direita exibindo apenas as opções da seção ativa (Dark AMOLED / Light; PT-BR / English).
 - **Nova sessão (`+` no cabeçalho):** escolha de CLI no workspace ativo (sem seletor de pasta). CLIs não instaladas ficam desabilitadas com a etiqueta "Não instalada".
 - **Fechar workspace:** modal de confirmação exibido somente se houver turno ativo (`turn_active`) ou permissão pendente (`pending_permission`).
 - **Busca no histórico (`Ctrl+K`)** e **Renomear sessão**.
@@ -44,7 +44,7 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 
 # Regras Aprovadas (P1–P6)
 
-> Aprovado pelo usuário em 2026-12-01 (Mockup v10). **Cores: somente os tokens de `tokens.md`; nenhum token novo.** Textos: só os listados em "Textos aprovados".
+> Aprovado pelo usuário em 2026-12-01 (Mockup v10). **Cores: somente os tokens de `tokens.md`; nenhum token novo.** Vale para P1–P6; os tokens novos de P8–P14 entram em `tokens.md` §4 (Decisões 3). Textos: só os listados em "Textos aprovados".
 
 ## P1. Sidebar: somente `Spaces`
 - Remove a seção `Agents`. A sidebar lista apenas os **workspaces abertos** (`workspace.list`), na ordem gravada (`position`).
@@ -106,14 +106,13 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 - Sessão `inactive` (falha ao retomar, ou workspace reaberto): aba com ícone e título em `text-muted`, ponto de estado em `text-subtle` (sem cor de estado), e, no corpo, o histórico gravado (somente leitura) acima de um aviso com a ação **Reiniciar** (`session.resume`). O composer fica desabilitado.
 - Falha de retomada mostra a mensagem do daemon truncada, em `text-subtle`.
 - **Retomada nativa:** mesma aba, mesmo histórico, sem divisória; o log ganha `session_resumed` (a UI não precisa exibi-lo).
-- **Plano B (a CLI não retomou a conversa):** o daemon devolve uma sessão nova (`previous_session_id`) **na mesma aba**. O plano B é **automático, sem pedir confirmação**, e a nova sessão reaplica título, modelo, effort e permissão da sessão substituída; se a CLI recusar o modelo ou effort anterior, a sessão nasce no padrão da CLI e o aviso discreto informa isso. A UI mostra um aviso **discreto** (o texto "Aviso do plano B") e o histórico antigo (leitura via `events.subscribe` da sessão anterior) **acima** da conversa nova, em um bloco **recolhido** por padrão, com a divisória "Conversa anterior" e expansível por clique. O aviso "Sessão inativa" não aparece, pois a aba voltou a estar ativa. Cadeias de mais de uma troca: um único bloco, em ordem cronológica. **Pendente de aprovação**, como toda esta proposta.
+- **Plano B (a CLI não retomou a conversa):** o daemon devolve uma sessão nova (`previous_session_id`) **na mesma aba**. O plano B é **automático, sem pedir confirmação**, e a nova sessão reaplica título, modelo, effort e permissão da sessão substituída; se a CLI recusar o modelo ou effort anterior, a sessão nasce no padrão da CLI e o aviso discreto informa isso. A UI mostra um aviso **discreto** (o texto "Aviso do plano B") e o histórico antigo (leitura via `events.subscribe` da sessão anterior) **acima** da conversa nova, em um bloco **recolhido** por padrão, com a divisória "Conversa anterior" e expansível por clique. O aviso "Sessão inativa" não aparece, pois a aba voltou a estar ativa. Cadeias de mais de uma troca: um único bloco, em ordem cronológica.
 
 ## P6. Estado "CLI não autenticada" (`-32012`)
 - **Modal "Nova sessão":** a CLI instalada mas sem login continua selecionável (só se descobre ao falhar); o erro de `session.create` mostra, no próprio modal, o aviso de não autenticada com o comando de login em fonte mono (`data.hint`, truncado, selecionável para copiar). Sem botão que execute o login: a Luna só orienta; o usuário loga na própria CLI.
 - **Aba cuja CLI perdeu o login** (restauração): aba inativa (P5) com o aviso "CLI não autenticada" no corpo e o comando de login; a ação **Reiniciar** continua disponível (nova tentativa manual depois do login).
 - **Seletor de modelo:** se `models.list` der `-32012`, o balão mostra o mesmo aviso em vez de "Modelos indisponíveis".
 - Cor: `text-subtle`/`text-muted`; **não** usa `status-error` (não é falha da sessão), como em P4.
-- **Pendente de aprovação**, como toda esta proposta.
 
 ## Textos aprovados
 | Onde | pt-BR | English |
@@ -148,13 +147,13 @@ Decidido nos dados (a tela depende de aprovação):
 - **`prefs.json`** (só do usuário, por máquina): tema, idioma, rail da sidebar e preferências visuais. Nada de títulos, modelo, effort, modo de permissão, última pasta nem modelo preferido por CLI: sessão nova usa o padrão da CLI.
 - **Última pasta:** não é persistida; o seletor de pasta abre na pasta pai do workspace ativo (P1).
 
-## Decisões registradas (eram dúvidas; valem junto com a PROPOSTA)
+## Decisões registradas (eram dúvidas; valem junto com P1–P6)
 - **Modo de permissão:** por sessão, no daemon (`permission_mode` em `session` e `SessionInfo`; `session.create` já aceita); `allow_all` ("Permitir tudo") passa a ser o padrão de toda sessão nova (`session.create` sem `permission_mode`; decisão do usuário, 2026-12-01, que reverte a regra "nunca ligado por padrão" de business-rules.md, com o risco registrado lá). No plano B, a sessão nova reaplica o modo da sessão substituída. `prefs.json` não o guarda mais.
 - **Plano B:** automático, sem confirmação (decisão do usuário, 2026-12-01; "sessão anterior" = a sessão substituída); reaplica título, modelo, effort e permissão da sessão substituída. Se a CLI recusar o `model`/`effort` anterior, a nova sessão nasce no padrão da CLI com aviso discreto (sem falhar o plano B). Referência: o Orca faz fallback automático sem confirmação e reaproveita os argumentos de lançamento originais (https://orca.dev/docs/agents/hibernation). CLI ausente, não autenticada ou erro transitório não ativam o plano B.
 - **Trocar para modelo sem o effort atual:** volta ao padrão do modelo novo.
 - **Fechar workspace:** confirma só com turno ativo ou permissão pendente.
 - **Modelo `default`:** ganha a marca "padrão" no seletor.
-- Os itens de UI acima continuam parte da PROPOSTA e dependem de aprovação.
+- Itens aprovados junto com P1–P6 em 2026-12-01.
 
 ## Dúvidas abertas
 - Plano B: como cada adaptador distingue "CLI não retoma/`session_ref` inválido" de falha transitória (a verificar com fixtures reais; até lá, só o caso de CLI sem capacidade `resume` é seguro).
@@ -226,3 +225,355 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 **Resolvido:**
 - P7.3: o estado do card (respostas por passo) é preservado quando o envio falha. Resolvido: envio marcado até `question_resolved`/`turn_finished`; erro de `question.respond` destrava e mantém as respostas (ver "Envio" acima). Sem novo texto de UI.
 - Detecção de pergunta por texto (antiga "Origem B"): removida por decisão do usuário. Só `pending_question` abre o card.
+
+## P8. Composer
+
+> Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção A). Cores e medidas em `tokens.md` §4. Balões Modelo, Effort e modo de permissão seguem P3.
+
+**Componentes** (caixa do composer no dock, até 680 px de largura):
+- Caixa: fundo `bg-surface`, borda `border-subtle` de 1 px, raio 10 px, padding 10 px vertical e 12 px horizontal. Com foco: borda `text-primary` e anel de 1 px `border-hover`.
+- Campo multilinha: sans 13 px, linha de 20 px, placeholder em `text-subtle`, sem borda.
+- Linha de controles, sempre abaixo do campo: Modelo e Effort (P3), indicador de contexto (anel circular de P3; Decisões 6), modo de permissão (P3) e **Enviar** (círculo de 28 px com seta).
+- Cards de comando (P10) acima do campo, dentro da caixa.
+
+**Comportamento:**
+- Enter envia. Shift+Enter quebra linha. Enter durante composição de IME não envia.
+- Altura: de 1 linha (20 px) até 8 linhas (160 px). Acima disso, o campo rola por dentro. A altura acompanha o conteúdo.
+- **Enviar** fica desabilitado (fundo `bg-elev`, ícone `text-subtle`) sem texto e sem card. Com card e sem texto, envia. Enter com o botão desabilitado não faz nada.
+- Enviar limpa o texto e envia texto e card (P10). Após o envio, o card sai do composer e aparece no chat (Decisões 11).
+- O botão Enviar fica na linha de controles e nunca se sobrepõe ao texto.
+
+**Estados:** vazio (placeholder), digitando, 1 linha, 8 linhas (limite), mais de 8 linhas (rolagem interna), com card, enviar desabilitado.
+
+**Textos:**
+
+| Onde | pt-BR | English (proposta) |
+|---|---|---|
+| Placeholder (existente) | Enviar instrucao... (Enter envia) | Send instruction... (Enter sends) |
+| Botão Enviar (ícone, tooltip, aria) | Enviar | Send |
+| Ajuda de teclado † | Enter envia · Shift+Enter quebra linha | Enter sends · Shift+Enter adds a line |
+| Tooltip do indicador de contexto † | Janela de contexto | Context window |
+| Aria do campo † | Instrução para a CLI | Instruction for the CLI |
+
+## P9. Menu «/»
+
+> Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção B). A escolha de um item cria card (P10), não insere texto.
+
+**Abertura e filtro:**
+- Abre quando o texto do campo começa com `/` e ainda não tem espaço. Filtra por nome e por descrição, sem diferenciar maiúsculas.
+- Abre acima do composer, com a largura do composer, altura máxima de 260 px e rolagem interna. Raio 10 px, fundo `bg-elev`, borda `border-hover`, sombra.
+- Fecha com Esc (volta a abrir quando o texto mudar), ao escolher um item ou quando o texto ganha espaço.
+
+**Grupos** (nesta ordem; grupo sem itens não aparece): `Comandos da CLI`, `Skills globais`, `Skills do projeto`. Skills aparecem com `/` e são invocadas por `/nome`, como os comandos da CLI (Decisões 12).
+
+**Item:** nome (mono 12 px, até 42% da largura), descrição (12 px, `text-muted`, uma linha, com reticências) e etiqueta de origem (`CLI`, `Global`, `Projeto`; 10,5 px, `text-subtle`, borda `border-subtle`).
+
+**Teclado e mouse:** ↑ e ↓ navegam sem dar a volta. Enter ou Tab escolhem o item ativo. Esc fecha. Clique escolhe. Item ativo: fundo `bg-surface` com contorno de 1 px `border-hover`.
+
+**Estados:**
+- Carregando: spinner (10 px) e texto.
+- Vazio: sem itens, ou nenhum resultado para o filtro.
+- Normal: grupos com itens.
+- Muitos itens: a lista rola dentro do limite de altura. Não há limite de quantidade definido (ver Pendências).
+
+**Textos:**
+
+| Onde | pt-BR | English (proposta) |
+|---|---|---|
+| Grupo | Comandos da CLI | CLI commands |
+| Grupo | Skills globais | Global skills |
+| Grupo | Skills do projeto | Project skills |
+| Etiqueta de origem | CLI · Global · Projeto | CLI · Global · Project |
+| Carregando | Carregando comandos... | Loading commands... |
+| Vazio | Nenhum comando encontrado | No commands found |
+| Ajuda de teclado | ↑ ↓ navegar · Enter escolher · Esc fechar | ↑ ↓ navigate · Enter choose · Esc close |
+| Aria da lista † | Comandos disponíveis | Available commands |
+
+## P10. Card de comando
+
+> Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção C).
+
+**Composer:**
+- Escolher um item no menu (P9) cria um card acima do campo: nome do comando (mono, truncado) e botão X de 20 px. O texto `/...` digitado para abrir o menu é substituído pelo card (Decisões 10).
+- Um card por composer. Escolher outro substitui o atual (comportamento do mockup).
+- O usuário digita os argumentos no campo, depois do card.
+- Com card e sem texto, Enviar fica habilitado (P8).
+
+**Chat:**
+- O card vai para o chat dentro de uma bolha do usuário (`bg-elev`, raio 10 px, até 82% da coluna, alinhada à direita).
+- Card: fundo `bg-surface`, raio 10 px, padding 8 px × 10 px, texto de 12,5 px. Linha 1: nome do comando (mono, `text-primary`). Linha 2: argumentos (`text-muted`, quebra em qualquer ponto). Sem argumentos, não há linha 2.
+
+**Feixe de luz** (mesma animação da aba focada, P2):
+- Contorno de 1,5 px na cor da marca da CLI, dando a volta na borda. Cauda em gradiente de 190° a 330° e cabeça sólida de 330° a 360°.
+- Cores: Claude Code `brand-claude` (`#D97757`); Codex `brand-codex` (`#10A37F`); OpenCode indefinida (ver Pendências).
+- Velocidade (proposta do mockup, sem número aprovado): 6 s por volta com a CLI parada; 1,6 s com a CLI trabalhando.
+- Muda ao vivo quando o estado da CLI muda, inclusive nos cards que já estão no chat.
+- Movimento reduzido: o mockup desliga o feixe (`prefers-reduced-motion`). No app, não definido (ver Pendências).
+
+**Estados:** CLI parada, CLI trabalhando, com argumentos, sem argumentos, card no composer, card no chat.
+
+**Textos:**
+
+| Onde | pt-BR | English (proposta) |
+|---|---|---|
+| Aria do X do card | Remover comando {nome} | Remove command {name} |
+
+## P11. Painel Git
+
+> Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção D). Referência de comportamento e estrutura: Orca (licença MIT). Nenhum texto, ícone ou código do Orca foi copiado. Largura: 320 px padrão, 220 px mínimo (P12).
+
+**Estrutura:**
+- Cabeçalho (mínimo 42 px): nome da branch (mono 12 px, truncado) · contador de arquivos (pílula de 11 px, `text-muted`; mostra `…` durante o carregamento) · botão **Atualizar** (ícone, 24 px).
+- Barra de lote: aparece só com seleção (fundo `bg-elev`, 11,5 px), logo abaixo do cabeçalho.
+- Corpo com rolagem: seções recolhíveis.
+- Rodapé de commit fixo, fora da rolagem.
+
+**Seções** (cabeçalho de 30 px: seta ▸/▾ de 10 px, título 12 px semibold, contador em peso normal e `text-muted`, ações à direita). Clique, Enter ou Espaço recolhe ou expande. Ordem: Preparadas, Alterações, Conflitos (só aparece se houver conflito).
+- **Preparadas:** ação `Despreparar todos`.
+- **Alterações:** ações `Preparar todos` e `Descartar tudo` (ícone de lixeira; vira `Confirmar descarte` antes de executar). Afeta só os arquivos desta seção (Decisões 16).
+- **Conflitos:** sem ações por arquivo.
+
+**Linha de arquivo** (28 px; hover em `bg-surface`, `tokens.md` §3):
+- Seleção: checkbox de 13 px que aparece no hover, e fica sempre visível enquanto há seleção. Ctrl (⌘ no macOS) + clique alterna a seleção da linha.
+- Ícone de tipo: badge de 20 × 15 px com a extensão (2 caracteres em maiúsculas; `··` sem extensão), mono 8,5 px (tamanho em aberto, ver Pendências).
+- Nome (12 px, medium, `text-primary`) e pasta (11 px, `text-subtle`). O nome tem prioridade; a pasta trunca primeiro. Tooltip com o caminho completo.
+- Letra de status (mono 11 px, semibold), na cor do status: M `status-working`, A `status-idle`, D `status-error`, R `text-muted`, U `text-subtle`, C `status-permission`. Tooltips em Textos.
+- Ações por arquivo: camada sobreposta à direita (recuo de 22 px da borda, gradiente de transparente a `bg-elev`), que aparece no hover ou foco e não ocupa largura. Botões de 11 px, fundo `bg-surface`, borda `border-hover`, raio 6 px.
+  - Preparado: `Despreparar`.
+  - Não preparado: `Preparar` e `Descartar`.
+  - Conflito: nenhuma ação.
+- **Descartar** (por arquivo) e **Descartar tudo** pedem segundo clique: o primeiro troca o botão por `Confirmar descarte` (cor `status-error`). Só um alvo (arquivo ou Descartar tudo) fica em confirmação por vez. `Preparar` cancela a confirmação.
+- Arquivo não rastreado (`U`) só é apagado se a confirmação mostrar `Apaga {N} arquivo(s) não rastreado(s).` (Decisões 16).
+
+**Seleção múltipla e barra de lote:**
+- Linha selecionada: fundo `bg-selection` (token novo, `tokens.md` §4).
+- Barra: `N selecionados` · `Preparar (N)` (só arquivos não preparados e sem conflito) · `Despreparar (N)` (só preparados) · `Limpar`.
+- Botão com contagem zero fica desabilitado. Após executar, a seleção é limpa.
+
+**Rodapé de commit (fixo):**
+- Caixa de mensagem: fundo `bg-code-block`, 12 px / 18 px, altura mínima de 30 px, máxima de 102 px (5 linhas), depois rola. Enter quebra linha. Ctrl+Enter (⌘+Enter) executa **Commit**.
+- Botão dividido: **Commit** (ação principal, 30 px de altura) e uma seta de 30 px que abre o menu `Commit`, `Commit e Push`, `Commit e Sync`. O texto do botão não muda de largura.
+- Motivo do botão desabilitado, pelo primeiro que se aplica:
+  1. `Resolva os conflitos antes de commitar` (há conflitos).
+  2. `Prepare ao menos um arquivo` (nenhum arquivo preparado).
+  3. `Escreva a mensagem do commit`.
+- O motivo aparece numa linha de 11 px (`text-subtle`), com reticências, e também como tooltip do botão. Com o botão habilitado, a linha mostra o retorno da última ação (ex.: `Commit criado.`).
+- O menu abre acima da linha de commit, com a largura do rodapé menos 20 px, fundo `bg-elev`, borda `border-hover` e raio 8 px.
+- Nenhum botão da lista se sobrepõe à caixa de mensagem.
+
+**Estados:**
+- Carregando: três barras de esqueleto (`bg-elev`) e `Carregando alterações...`; contador `…`; Commit desabilitado sem motivo.
+- Sem alterações: `Nenhuma alteração`; Commit desabilitado com o motivo de arquivo preparado.
+- Pasta sem Git: `Esta pasta não é um repositório Git.` sem ação; Commit desabilitado com o mesmo texto.
+- Erro: `Não foi possível ler o Git desta pasta.` e `Tentar de novo`; Commit desabilitado sem motivo.
+- Muitos arquivos: lista virtualizada (`ListState`, como o chat), sem limite de quantidade; contador no cabeçalho (Decisões 17).
+
+**Fluxo:** abrir o painel carrega o estado do Git. Preparar, despreparar ou descartar atualiza a lista e o contador. **Commit** remove os arquivos preparados da lista, limpa a mensagem e mostra o retorno. **Commit e Push** faz o commit e depois `git push`, sem `--force`. **Commit e Sync** faz o commit e depois `git pull --ff-only` e `git push`. Sem upstream, nada cria upstream: o erro orienta o usuário. Falha em qualquer etapa vai ao banner de erro existente e mantém o commit local (a mensagem é limpa). Se o commit falhar, nada é enviado. Durante a execução, o botão fica desabilitado (Decisões 18).
+
+**Textos:**
+
+| Onde | pt-BR | English (proposta) |
+|---|---|---|
+| Atualizar (ícone, tooltip) | Atualizar | Refresh |
+| Seção | Preparadas | Staged |
+| Seção | Alterações | Changes |
+| Seção | Conflitos | Conflicts |
+| Ação da seção | Preparar todos | Stage all |
+| Ação da seção | Despreparar todos | Unstage all |
+| Ação da seção (ícone, tooltip) | Descartar tudo | Discard all |
+| Confirmação de descarte | Confirmar descarte | Confirm discard |
+| Ação de arquivo | Preparar | Stage |
+| Ação de arquivo | Despreparar | Unstage |
+| Ação de arquivo | Descartar | Discard |
+| Barra de lote | {N} selecionados | {N} selected |
+| Barra de lote | Preparar ({N}) | Stage ({N}) |
+| Barra de lote | Despreparar ({N}) | Unstage ({N}) |
+| Barra de lote | Limpar | Clear |
+| Placeholder do commit | Mensagem do commit | Commit message |
+| Botão de commit | Commit | Commit |
+| Menu do commit | Commit e Push | Commit and Push |
+| Menu do commit | Commit e Sync | Commit and Sync |
+| Motivo (conflitos) | Resolva os conflitos antes de commitar | Resolve conflicts before committing |
+| Motivo (sem preparados) | Prepare ao menos um arquivo † | Stage at least one file |
+| Motivo (sem mensagem) | Escreva a mensagem do commit | Write the commit message |
+| Retorno da ação (existente) | Commit criado. | Commit created. |
+| Retorno (Commit e Push, padrão) | Commit criado e enviado. | Commit created and pushed. |
+| Retorno (Commit e Sync, padrão) | Commit criado e sincronizado. | Commit created and synced. |
+| Erro (sem upstream, padrão) | Esta branch não tem upstream. Rode `git push -u origin {branch}` no terminal. | This branch has no upstream. Run `git push -u origin {branch}` in the terminal. |
+| Erro (falha de push, padrão) | Falha no push: {mensagem} | Push failed: {message} |
+| Erro (falha de sync, padrão) | Falha na sincronização: {mensagem} | Sync failed: {message} |
+| Confirmação com não rastreados (padrão) | Apaga {N} arquivo(s) não rastreado(s). | Deletes {N} untracked file(s). |
+| Carregando | Carregando alterações... | Loading changes... |
+| Vazio | Nenhuma alteração | No changes |
+| Pasta sem Git | Esta pasta não é um repositório Git. | This folder is not a Git repository. |
+| Erro | Não foi possível ler o Git desta pasta. | Could not read Git for this folder. |
+| Erro (ação) | Tentar de novo | Try again |
+| Tooltip M | Modificado | Modified |
+| Tooltip A | Adicionado | Added |
+| Tooltip D | Excluído | Deleted |
+| Tooltip R | Renomeado | Renamed |
+| Tooltip U | Não rastreado | Untracked |
+| Tooltip C | Conflito | Conflict |
+| Aria do checkbox † | Selecionar {nome} | Select {name} |
+| Aria do menu do commit † | Mais opções de commit | More commit options |
+
+## P12. Janela estreita e painel direito
+
+> Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção E). O mockup usa 900 px como corte; a decisão é 928 px (Decisões 2).
+
+**Medidas:**
+- Breakpoint: largura da janela **≤ 927 px** = estreita; **≥ 928 px** = larga.
+- Sidebar esquerda: 204 px (larga) ou rail de 44 px (estreita). Rail direito de 44 px sempre visível.
+- Painel direito: 220 a 560 px, padrão 320 px (mínimo 220 px, Decisões 1).
+- Largura mínima da janela: 640 px (Decisões 20).
+- Chat: nunca abaixo de ~360 px. O corte de 928 px é 204 + 44 + 320 + 360: a largura em que o painel padrão ainda deixa 360 px de chat. Derivação confirmada (Decisões 2 e 20).
+
+**Janela larga (≥ 928 px):** o painel empurra o chat. Fica entre o chat e o rail direito. Largura máxima: janela − 608 px (Decisões 20).
+
+**Janela estreita (≤ 927 px):**
+- A sidebar vira rail de 44 px: sem rótulos; cada workspace vira a inicial de 2 letras (30 × 30 px, raio 8 px); Configurações e Cotas ficam só com ícone. O ponto de estado de P1 fica no rail (Decisões 7).
+- O painel abre por cima do chat, à esquerda do rail direito. Um fundo escurecido (`backdrop`) cobre a janela, exceto o rail. O painel tem sombra à esquerda (`shadow-card`, `tokens.md` §4.1). Largura máxima: min(560 px, 90% da janela) (Decisões 20).
+- Fecha com: clique no fundo escurecido, Esc, ou novo clique no ícone ativo do rail. Clicar em outro ícone do rail troca a seção.
+
+**Painel (larga e estreita):** cabeçalho de 44 px com o nome da seção (`Arquivos`, `Git`, `Terminal`). O conteúdo rola abaixo do cabeçalho. Ícone Git do rail mostra badge com a contagem de alterações (`99+` acima de 99; Decisões 22). Abre e fecha com slide de 200 ms ease-out (Decisões 21).
+
+**Estados:** painel fechado; aberto na janela larga; aberto na janela estreita; janela estreita com painel fechado.
+
+**Textos:**
+
+| Onde | pt-BR | English (proposta) |
+|---|---|---|
+| Aria do fundo escurecido † | Fechar painel | Close panel |
+| Aria do rail direito † | Painel direito | Right panel |
+
+## P13. Notificações
+
+> Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção F).
+
+**Configurações:** terceiro item do menu lateral, depois de `Temas` e `Idiomas`: `Notificações`. O layout é o de duas colunas já definido (menu à esquerda, conteúdo à direita). Abaixo de 560 px de largura, o mockup troca o menu por uma faixa horizontal; regra do app não definida (ver Pendências).
+
+**Chaves** (ambas começam **ligadas**; tamanho 36 × 20 px):
+- `Toast do Windows`: avisa também com a janela da Luna em foco.
+- `Som da Luna`: toca um som curto junto do aviso. O som é embutido no app, não é o som do sistema.
+- Ligada: trilho `text-primary`, bolinha `text-primary-fg` à direita. Desligada: trilho `bg-elev` com borda `border-hover`, bolinha `text-subtle` à esquerda.
+
+**Eventos que notificam:** pergunta pendente (`question_requested`), permissão pendente, turno concluído, erro na sessão.
+
+**Regras:**
+- Notifica mesmo com a janela da Luna em foco.
+- O toast só informa. Clicar no aviso não ativa a janela (v1).
+- Conteúdo do aviso: linha de título com o nome do evento; linha 2 com `{CLI} · {pasta}`, a pasta truncada com reticências; nome do app `Luna Code`.
+- Som sem aviso: com `Toast do Windows` desligada e `Som da Luna` ligada, o evento real toca só o som, como o botão Testar (Decisões 23).
+- Com as duas chaves desligadas, nenhum evento dispara.
+- Na 1ª execução, o app cria um atalho no Menu Iniciar com o AppUserModelID da Luna (decisão do usuário).
+
+**Botão Testar:** dispara o evento escolhido no grupo de opções, respeitando as chaves atuais, e mostra o resultado ao lado do botão. A pré-visualização do mockup é só ilustrativa: o aviso real é do Windows, com cores nativas (não são tokens da Luna).
+
+**Estados:** chaves ligadas; chaves desligadas; teste com aviso; teste só com som; teste sem nada ligado.
+
+**Textos:**
+
+| Onde | pt-BR | English (proposta) |
+|---|---|---|
+| Item do menu | Notificações | Notifications |
+| Chave | Toast do Windows | Windows toast |
+| Descrição da chave | Avisa também com a janela em foco. | Also notifies when the window is focused. |
+| Chave | Som da Luna | Luna sound |
+| Descrição da chave † | Toca um som curto junto do aviso. | Plays a short sound with the notification. |
+| Botão | Testar | Test |
+| Grupo de eventos † | Evento do teste | Test event |
+| Evento | Pergunta pendente | Pending question |
+| Evento | Permissão pendente | Pending permission |
+| Evento | Turno concluído | Turn finished |
+| Evento | Erro na sessão | Session error |
+| Título do aviso | Luna Code | Luna Code |
+| Linha 2 do aviso | {CLI} · {pasta} | {CLI} · {folder} |
+| Resultado do teste † | Aviso enviado · som tocado | Notification sent · sound played |
+| Resultado do teste † | Aviso desligado · som tocado | Notification off · sound played |
+| Resultado do teste † | Nada a testar: as duas chaves estão desligadas. | Nothing to test: both switches are off. |
+| Legenda da pré-visualização † | Pré-visualização do aviso do sistema. As cores seguem o Windows. | System notification preview. Colors follow Windows. |
+
+## P14. Balão de cotas
+
+> Aprovado pelo usuário em 2026-12-02 (mockup interativo, seção G).
+
+**Entrada:** botão medidor (ícone de 24 px) no rodapé da sidebar (P1), só com ícone também na sidebar larga (Decisões 8). Clique abre e fecha o balão; clique fora e Esc fecham; Esc devolve o foco ao botão (Decisões 19).
+
+**Dados:**
+- Pré-carga ao abrir o app e atualização a cada ~5 min, com cache.
+- O balão abre na hora com o último valor. A atualização é silenciosa: sem tela de carregamento. Durante a atualização, só o ponto do rodapé pulsa (ciclo de 1 s, cor `status-idle`).
+- Rodapé: `atualizado há {N} min` (`atualizado agora` abaixo de 1 min) e botão `Atualizar`.
+
+**Balão:** largura de 260 px (máximo: largura da sidebar menos 16 px), fundo `bg-elev`, borda `border-hover`, raio 10 px, padding 12 px, sombra. Fica 52 px acima do fundo da janela, alinhado 8 px à esquerda.
+- Cabeçalho: `Cotas` (13 px, semibold) e a idade do dado (11,5 px, `text-muted`).
+- Uma seção por CLI, nesta ordem: Claude Code, Codex, OpenCode, Antigravity. Nome em 12 px, semibold.
+- Claude Code: duas barras, `Janela de 5 h` e `Semanal`. Percentual à direita (11,5 px, `text-muted`), barra de 6 px (preenchimento `text-primary`, trilho `bg-base` com borda `border-subtle`) e `Reseta em {tempo}` (11 px, `text-subtle`).
+- Codex sem janela de cota: `O Codex não informou cota para esta conta`.
+- OpenCode e Antigravity: `Indisponível na CLI`.
+
+**Estados:** com dados; Codex sem cota; CLI indisponível; atualizando (ponto pulsando); sem dados ainda (valores em `—`, `text-subtle`); falha de atualização (mantém o último valor e mostra `falha ao atualizar`, discreto).
+
+**Textos:**
+
+| Onde | pt-BR | English (proposta) |
+|---|---|---|
+| Título e tooltip do medidor | Cotas | Usage |
+| Janela | Janela de 5 h | 5 h window |
+| Janela | Semanal | Weekly |
+| Tempo para resetar | Reseta em {tempo} | Resets in {time} |
+| Idade do dado | atualizado há {N} min | updated {N} min ago |
+| Idade do dado (menos de 1 min) † | atualizado agora | updated just now |
+| Ação | Atualizar | Refresh |
+| Sem dado ainda | — | — |
+| Falha de atualização | falha ao atualizar | update failed |
+| Codex sem cota | O Codex não informou cota para esta conta | Codex did not report a quota for this account |
+| CLI sem cota | Indisponível na CLI | Unavailable in the CLI |
+| Status do daemon † | daemon conectado | daemon connected |
+
+## Decisões (2026-12-02)
+
+> Resolvem os itens 1–27 da lista de pendências, com a numeração mantida. *(padrão, revisável)* = escolha do assistente que o usuário ainda não confirmou. Textos com † valem como redigidos (padrão, revisável).
+
+- **1. Largura mínima do painel direito:** 220 px. `tokens.rs` muda na entrega do painel Git. *(padrão, revisável)*
+- **2. Corte de largura:** 928 px (estreita ≤ 927; larga ≥ 928). O 900 px do mockup não vale. *(padrão, revisável)*
+- **3. Tokens novos de cor:** entram em `tokens.md` §4. "Nenhum token novo" vale só para P1–P6. *(padrão, revisável)*
+- **4. Tema:** o app é só Dark por ora; sem valores Light. *(padrão, revisável)*
+- **5. Hover e ativo:** hover de linha usa `bg-surface` (`tokens.md` §3); item ativo do menu «/» usa `bg-surface` com contorno `border-hover`. *(padrão, revisável)*
+- **6. Indicador de contexto:** anel circular de P3; o mockup mostra só o `%`. *(padrão, revisável)*
+- **7. Rail estreito:** mantém o ponto de estado de P1. *(padrão, revisável)*
+- **8. Cotas:** só ícone na sidebar, larga e estreita (P1, P14). *(padrão, revisável)*
+- **9. Menu «/»:** escolher um item cria card (P10); o mockup B não vale. *(padrão, revisável)*
+- **10. Texto digitado ao escolher:** o `/...` digitado é substituído pelo card; os argumentos são digitados depois. *(padrão, revisável)*
+- **11. Após enviar:** o card sai do composer e aparece no chat. *(padrão, revisável)*
+- **12. Skills:** aparecem com `/` e são invocadas por `/nome`, como os comandos da CLI. *(padrão, revisável)*
+- **13. Commit:** desabilitado em carregando e em erro, sem motivo. *(padrão, revisável)*
+- **14. Motivo de conflito:** "Resolva os conflitos antes de commitar". *(padrão, revisável)*
+- **15. Acentos:** textos com acento, como nas specs. *(padrão, revisável)*
+- **16. Descartar:** "Descartar tudo" afeta só a seção Alterações. Todo descarte (por arquivo e em lote) pede "Confirmar descarte" em segundo clique. Arquivo não rastreado só é apagado se a confirmação mostrar "Apaga {N} arquivo(s) não rastreado(s)." *(decisão do usuário)*
+- **17. Muitos arquivos:** lista virtualizada (`ListState`, como o chat), sem limite de quantidade, contador no cabeçalho. *(padrão, revisável)*
+- **18. Push e Sync:** "Commit e Push" = commit + `git push`, sem `--force`. "Commit e Sync" = commit + `git pull --ff-only` + `git push`. Sem upstream, o erro orienta o usuário e nada cria upstream. Falha em qualquer etapa: banner de erro existente, commit local mantido, nunca force. Textos de retorno e erro na tabela de P11. *(decisão do usuário; textos, padrão revisável)*
+- **19. Cotas:** sem dado, `—` em `text-subtle`; falha de atualização mantém o último valor e mostra "falha ao atualizar"; menos de 1 min: "atualizado agora"; o balão fecha com clique fora e Esc. *(padrão, revisável)*
+- **20. Limites do painel:** empurrando, máximo = janela − 608 px; sobreposto (janela estreita), máximo = min(560 px, 90% da janela); largura mínima da janela 640 px. *(padrão, revisável)*
+- **21. Animação:** slide de 200 ms ease-out também na gaveta da janela estreita. *(padrão, revisável)*
+- **22. Badge do Git:** contagem de alterações; `99+` acima de 99. *(padrão, revisável)*
+- **23. Som sem aviso:** só com "Toast do Windows" desligada e "Som da Luna" ligada; vale para eventos reais, como o Testar. *(padrão, revisável)*
+- **24. Sombras:** 2 níveis, `shadow-popover` (menus) e `shadow-card` (balão de cotas e painel na janela estreita); valores em `tokens.md` §4.1. *(padrão, revisável)*
+- **25. Borda destrutiva:** `0,50` em todos os casos. *(padrão, revisável)*
+- **26. Coluna English:** segue como proposta, não aprovada; marcada "(proposta)" nas tabelas de P8–P14.
+- **27. `specs/README.md`:** "Estado geral" corrigido: P1–P6 aprovados em 2026-12-01.
+- **Extra (fora dos itens 1–27):** removidos os trechos "pendente de aprovação" de P5, P6 e "Decisões registradas", que contradiziam a aprovação de P1–P6 em 2026-12-01. *(padrão, revisável)*
+- **Notas do mockup, sem decisão nova:** o painel Git ocupa a altura disponível da janela *(padrão, revisável)*; toast e cores do aviso são do Windows (P13); controles do protótipo e dados de exemplo não são textos do app.
+
+## Pendências (mockup de 2026-12-02)
+
+> Itens em aberto. O restante foi resolvido em **Decisões (2026-12-02)**.
+
+1. **Feixe de luz no GPUI:** técnica a definir. O mockup usa CSS (`conic-gradient`, máscara, `@property` e animação), que o GPUI não tem. As velocidades de 6 s e 1,6 s são propostas, sem aprovação. Movimento reduzido no app não definido (P10).
+2. **Ícones das CLIs:** o mockup usa letras (C, X, O) em quadrados coloridos; os ícones oficiais estão em `tokens.md` §2 (`icons.rs`). Confirmar a aplicação na UI.
+3. **Cor do OpenCode:** indefinida. O mockup usa `#EEF3F8` como provisório; `tokens.md` §4.1 (`brand-opencode`) depende disto.
+4. **Ícone de arquivo no Git:** o badge de extensão de 8,5 px fica abaixo do mínimo de 11 px (`tokens.md` §2). Proposta: 11 px ou mais. Confirmar.
+
+Fora dos itens 1–27, mas referenciados no texto:
+
+5. **Configurações abaixo de 560 px (P13):** o mockup troca o menu lateral por uma faixa horizontal; regra do app não definida.
+6. **Menu «/» com muitos itens (P9):** não há limite de quantidade definido.
