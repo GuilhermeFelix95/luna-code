@@ -5,6 +5,7 @@ use crate::{
     git_view::{dica, FONTE_MONO},
     icons::icon,
     slash_menu::{self, filtro, Grupo, Secao},
+    text_clip::uma_linha,
     text_input::NavKey,
     tokens::{sombra_popover, Palette},
     LunaApp,
@@ -256,22 +257,18 @@ impl LunaApp {
                 this.escolhe_slash_no_indice(flat, window, cx)
             }))
             .child(
-                div()
-                    .flex_none()
-                    .max_w(relative(0.42))
-                    .truncate()
-                    .font_family(FONTE_MONO)
-                    .text_size(px(12.))
-                    .text_color(p.text_primary)
-                    .child(format!("/{}", cmd.name)),
+                uma_linha(
+                    div()
+                        .flex_none()
+                        .max_w(relative(0.42))
+                        .font_family(FONTE_MONO)
+                        .text_size(px(12.))
+                        .text_color(p.text_primary),
+                )
+                .child(format!("/{}", cmd.name)),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(p.text_muted)
+                uma_linha(div().flex_1().min_w_0().text_size(px(12.)).text_color(p.text_muted))
                     .child(cmd.description.clone()),
             )
             .child(
@@ -327,12 +324,7 @@ impl LunaApp {
                 .rounded(px(6.))
                 .bg(p.bg_surface_elevated)
                 .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(FONTE_MONO)
-                        .text_size(px(12.))
-                        .text_color(p.text_primary)
+                    uma_linha(div().min_w_0().font_family(FONTE_MONO).text_size(px(12.)).text_color(p.text_primary))
                         .child(format!("/{nome}")),
                 )
                 .child(
