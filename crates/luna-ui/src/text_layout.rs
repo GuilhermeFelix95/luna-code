@@ -83,7 +83,7 @@ pub fn paste_text(raw: &str, multiline: bool) -> String {
     if multiline {
         raw.replace("\r\n", "\n").replace('\r', "\n")
     } else {
-        raw.replace('\n', " ")
+        raw.replace("\r\n", " ").replace(['\n', '\r'], " ")
     }
 }
 
@@ -258,8 +258,6 @@ mod tests {
 
     #[test]
     fn colar_crlf_em_uma_linha_vira_um_espaco() {
-        assert_eq!(paste_text("a
-bc
-d", false), "a b c d");
+        assert_eq!(paste_text("a\r\nb\rc\nd", false), "a b c d");
     }
 }
