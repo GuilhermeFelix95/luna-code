@@ -257,16 +257,46 @@ impl LunaApp {
         if text.is_empty() {
             return;
         }
-        let sid = {
+        let queued_or_sid = {
             let mut st = self.state.borrow_mut();
             let Some(s) = st.selected_mut() else { return };
             if s.is_inactive() || s.resuming {
                 return;
             }
-            s.push_user(text.clone());
-            s.info.session_id.clone()
+            if s.info.turn_active {
+                s.enqueue_prompt(text.clone());
+                None
+            } else {
+                s.push_user(text.clone());
+                Some(s.info.session_id.clone())
+            }
         };
-        let _ = self.cmd.send(BridgeCmd::Prompt { session_id: sid, text });
+        if let Some(sid) = queued_or_sid {
+            let _ = self.cmd.send(BridgeCmd::Prompt { session_id: sid, text });
+            self.sync_list_len(true);
+        }
+        cx.notify();
+    }
+
+    fn dispatch_next_queued(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let next_text = {
+            let mut st = self.state.borrow_mut();
+            let Some(s) = st.sessions.get_mut(session_id) else {
+                return;
+            };
+            if s.info.turn_active || s.is_inactive() {
+                return;
+            }
+            let Some(txt) = s.take_next_queued() else {
+                return;
+            };
+            s.push_user(txt.clone());
+            txt
+        };
+        let _ = self.cmd.send(BridgeCmd::Prompt {
+            session_id: session_id.to_string(),
+            text: next_text,
+        });
         self.sync_list_len(true);
         cx.notify();
     }
@@ -502,6 +532,7 @@ impl LunaApp {
                         if turn_done {
                             self.sync_right_workspace();
                             self.git_state.refresh();
+                            self.dispatch_next_queued(&session_id, cx);
                         }
                         if new_len > prev_len {
                             self.list_state.splice(prev_len..prev_len, new_len - prev_len);
@@ -521,6 +552,7 @@ impl LunaApp {
                 if turn_done {
                     self.sync_right_workspace();
                     self.git_state.refresh();
+                    self.dispatch_next_queued(&session_id, cx);
                 }
                 cx.notify();
             }
@@ -2221,6 +2253,103 @@ impl LunaApp {
 
     fn render_dock(&self, selected: Option<&SessionView>, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
         let mut dock_inner = div().w_full().max_w(tokens::CHAT_MAX_WIDTH).flex().flex_col().gap_2();
+
+        if let Some(s) = selected
+            && !s.queued_prompts.is_empty()
+        {
+            let q_len = s.queued_prompts.len();
+            let q_sid = s.info.session_id.clone();
+            let q_active = s.info.turn_active;
+            let mut q_box = div()
+                .rounded(px(8.))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.text_subtle)
+                        .child(format!("{} ({q_len})", self.tr("Na fila", "Queued"))),
+                );
+            for (qi, q_text) in s.queued_prompts.iter().enumerate() {
+                let sid_now = q_sid.clone();
+                let sid_rm = q_sid.clone();
+                q_box = q_box.child(
+                    div()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(p.bg_surface_elevated)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .child(div().flex_1().min_w_0().truncate().text_color(p.text_primary).child(q_text.clone()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(("q-send-now", qi))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(p.border_hover)
+                                        .text_size(px(11.))
+                                        .text_color(p.text_bold_accent)
+                                        .cursor_pointer()
+                                        .hover(move |st| st.bg(p.bg_surface))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            {
+                                                let mut st = this.state.borrow_mut();
+                                                if let Some(sv) = st.sessions.get_mut(&sid_now)
+                                                    && let Some(msg) = sv.remove_queued(qi)
+                                                {
+                                                    sv.send_now_pending = Some(msg);
+                                                }
+                                            }
+                                            if q_active {
+                                                let _ = this.cmd.send(BridgeCmd::Interrupt { session_id: sid_now.clone() });
+                                            } else {
+                                                this.dispatch_next_queued(&sid_now, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(self.tr("Enviar agora", "Send now")),
+                                )
+                                .child(
+                                    div()
+                                        .id(("q-rm", qi))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(5.))
+                                        .text_size(px(11.))
+                                        .text_color(p.text_subtle)
+                                        .cursor_pointer()
+                                        .hover(move |st| st.text_color(p.status_error))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(sv) = this.state.borrow_mut().sessions.get_mut(&sid_rm) {
+                                                sv.remove_queued(qi);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("✕"),
+                                ),
+                        ),
+                );
+            }
+            dock_inner = dock_inner.child(q_box);
+        }
 
         if let Some(s) = selected
             && let Some(pm) = &s.info.pending_permission
