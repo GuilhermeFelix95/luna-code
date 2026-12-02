@@ -46,7 +46,7 @@ use luna_protocol::{
 use models::{CliErrorInfo, ModelsState};
 use prefs::{Lang, UserPrefs};
 use question_card::{chave_da_pergunta, QuestionItem, QuestionStates};
-use quotas::CliQuota;
+use quotas::{age_label, merge_quotas, CliQuota};
 use right_sidebar::RightTab;
 use state::{AberturaPasta, AppState, ChatItem, ItemKind, SessionView};
 use terminal::TerminalState;
@@ -54,6 +54,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
+    time::{Duration, Instant},
 };
 use text_input::{BlankChanged, SubmitEvent, TextInput};
 use tokens::{Palette, ThemeMode};
@@ -84,6 +85,9 @@ enum Popover {
     Effort,
     Quotas,
 }
+
+/// Intervalo da atualização silenciosa das cotas (`ui/design.md` P14).
+const QUOTAS_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 struct LunaApp {
     state: Rc<RefCell<AppState>>,
@@ -120,6 +124,10 @@ struct LunaApp {
     expanded_tool_groups: HashSet<String>,
     quotas: Vec<CliQuota>,
     quotas_loading: bool,
+    /// Último momento em que todas as CLIs foram consultadas sem falha (base de "atualizado há").
+    quotas_updated_at: Option<Instant>,
+    /// Última atualização teve falha em alguma CLI (o valor antigo foi mantido).
+    quotas_failed: bool,
     new_cli: &'static str,
     new_session_error: Option<CliErrorInfo>,
     creating_session: bool,
@@ -214,6 +222,15 @@ impl LunaApp {
         })
         .detach();
 
+        // Pré-carga das cotas ao abrir o app e atualização silenciosa a cada QUOTAS_INTERVAL.
+        cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| loop {
+            if this.update(cx, |app, cx| app.refresh_quotas(cx)).is_err() {
+                break;
+            }
+            cx.background_executor().timer(QUOTAS_INTERVAL).await;
+        })
+        .detach();
+
         let left_init = if prefs.sidebar_rail { 44.0 } else { 204.0 };
         Self {
             state,
@@ -248,6 +265,8 @@ impl LunaApp {
             expanded_tool_groups: HashSet::new(),
             quotas: Vec::new(),
             quotas_loading: false,
+            quotas_updated_at: None,
+            quotas_failed: false,
             new_cli: "claude",
             new_session_error: None,
             creating_session: false,
@@ -294,20 +313,13 @@ impl LunaApp {
         }
     }
 
+    /// Abre o balão com o último valor (a pré-carga mantém os dados atuais).
     fn toggle_quotas_popover(&mut self, cx: &mut Context<Self>) {
-        if self.popover == Popover::Quotas {
-            self.popover = Popover::None;
-            cx.notify();
-            return;
-        }
-        self.popover = Popover::Quotas;
-        if self.quotas.is_empty() {
-            self.refresh_quotas(cx);
-        } else {
-            cx.notify();
-        }
+        self.popover = if self.popover == Popover::Quotas { Popover::None } else { Popover::Quotas };
+        cx.notify();
     }
 
+    /// Atualização silenciosa: nunca limpa o último valor (ver `merge_quotas`).
     fn refresh_quotas(&mut self, cx: &mut Context<Self>) {
         if self.quotas_loading {
             return;
@@ -315,18 +327,32 @@ impl LunaApp {
         self.quotas_loading = true;
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(quotas::fetch_all_quotas());
+            // Pânico na consulta vira `None` (falha), nunca deixa o balão preso em "carregando".
+            let resultado = std::panic::catch_unwind(quotas::fetch_all_quotas).ok();
+            let _ = tx.send_blocking(resultado);
         });
         cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| {
-            if let Ok(list) = rx.recv().await {
-                let _ = this.update(cx, |app, cx| {
-                    app.quotas = list;
-                    app.quotas_loading = false;
-                    cx.notify();
-                });
-            }
+            // `None` também quando a thread encerra sem enviar (erro do recv).
+            let resultado = rx.recv().await.ok().flatten();
+            let _ = this.update(cx, |app, cx| app.aplica_cotas(resultado, cx));
         })
         .detach();
+        cx.notify();
+    }
+
+    fn aplica_cotas(&mut self, resultado: Option<Vec<CliQuota>>, cx: &mut Context<Self>) {
+        self.quotas_loading = false;
+        match resultado {
+            Some(novo) => {
+                let (merged, falha) = merge_quotas(&self.quotas, novo);
+                self.quotas = merged;
+                self.quotas_failed = falha;
+                if !falha {
+                    self.quotas_updated_at = Some(Instant::now());
+                }
+            }
+            None => self.quotas_failed = true,
+        }
         cx.notify();
     }
 
@@ -898,32 +924,77 @@ fn render_context_ring(used: u64, limit: u64, p: Palette) -> gpui::Div {
         .child(format!("{pct}%"))
 }
 
-fn render_quota_bar(label: &str, pct: f32, resets_in: &str, fill_col: gpui::Hsla, p: Palette) -> gpui::Div {
-    let pct_round = pct.round() as u64;
-    let frac = (pct / 100.0).clamp(0.0, 1.0);
+/// Sombra `shadow-card` do balão de cotas (`tokens.md` §4.1).
+fn sombra_card() -> gpui::BoxShadow {
+    gpui::BoxShadow {
+        color: gpui::hsla(0., 0., 0., 0.6),
+        offset: gpui::point(px(0.), px(16.)),
+        blur_radius: px(40.),
+        spread_radius: px(0.),
+    }
+}
+
+/// Uma barra de janela (5 h ou semanal). Sem dado (`None`) mostra `—` em `text-subtle`.
+fn render_quota_bar(label: &str, janela: Option<&quotas::QuotaWindow>, p: Palette) -> gpui::Div {
+    let pct_txt = janela.map_or_else(|| "—".to_string(), |w| format!("{}%", w.pct.round() as u64));
+    let frac = janela.map_or(0.0, |w| (w.pct / 100.0).clamp(0.0, 1.0));
+    let reseta = janela.map_or_else(|| "Reseta em —".to_string(), |w| format!("Reseta em {}", w.resets_in));
+    let pct_cor = if janela.is_some() { p.text_muted } else { p.text_subtle };
     div()
         .flex()
         .flex_col()
-        .gap_0p5()
+        .gap_1()
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(px(10.5))
-                .text_color(p.text_muted)
-                .child(format!("{label} · {pct_round}%"))
-                .child(div().text_color(p.text_subtle).child(format!("reseta em {resets_in}"))),
+                .child(div().text_size(px(11.)).text_color(p.text_muted).child(label.to_string()))
+                .child(div().text_size(px(11.5)).text_color(pct_cor).child(pct_txt)),
         )
         .child(
             div()
                 .w_full()
-                .h(px(4.))
-                .rounded(px(2.))
+                .h(px(6.))
+                .rounded(px(3.))
                 .bg(p.bg_base)
+                .border_1()
+                .border_color(p.border_subtle)
                 .overflow_hidden()
-                .child(div().h_full().w(gpui::relative(frac)).bg(fill_col)),
+                .child(div().h_full().w(gpui::relative(frac)).bg(p.text_primary)),
         )
+        .child(div().text_size(px(11.)).text_color(p.text_subtle).child(reseta))
+}
+
+/// Bloco de uma CLI no balão: nome e nota de indisponibilidade, ou as duas barras.
+fn render_quota_cli(q: &CliQuota, p: Palette) -> gpui::Div {
+    let brand = cli_brand_color(q.cli, p.text_primary);
+    let cabeca = div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(cli_badge(q.cli, px(12.), brand, p))
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.text_primary)
+                .child(cli_display_name(q.cli)),
+        );
+    let bloco = div()
+        .pt_2()
+        .border_t_1()
+        .border_color(p.border_subtle)
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(cabeca);
+    match &q.note {
+        Some(nota) => bloco.child(div().text_size(px(10.5)).text_color(p.text_subtle).child(nota.clone())),
+        None => bloco
+            .child(render_quota_bar("Janela de 5 h", q.five_hour.as_ref(), p))
+            .child(render_quota_bar("Semanal", q.weekly.as_ref(), p)),
+    }
 }
 
 fn btn_primary(id: &'static str, label: &str, p: Palette) -> gpui::Stateful<gpui::Div> {
@@ -1281,82 +1352,85 @@ impl LunaApp {
         let mut pop = div()
             .id("pop-quotas")
             .absolute()
-            .bottom(px(58.))
-            .left(px(12.))
-            .w(px(292.))
+            .bottom(px(52.))
+            .left(px(8.))
+            .w(px(260.))
             .p_3()
             .rounded(px(10.))
             .bg(p.bg_surface_elevated)
             .border_1()
             .border_color(p.border_hover)
+            .shadow(vec![sombra_card()])
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_2()
             .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_xs().text_color(p.text_primary).child("Uso das CLIs (5h / semanal)"))
-                    .child(
-                        div()
-                            .id("quotas-refresh")
-                            .size(px(22.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.bg_surface))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_quotas(cx);
-                            }))
-                            .child(icon("icons/refresh.svg", px(12.), p.text_muted)),
-                    ),
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child("Cotas"),
             );
-
-        if self.quotas_loading && self.quotas.is_empty() {
-            return pop.child(div().text_xs().text_color(p.text_subtle).child("Consultando..."));
+        for q in self.quotas_exibidas() {
+            pop = pop.child(render_quota_cli(&q, p));
         }
+        pop.child(self.render_quotas_rodape(p, cx))
+    }
 
-        for q in &self.quotas {
-            let brand = cli_brand_color(q.cli, p.text_primary);
-            let mut block = div()
-                .pt_2()
-                .border_t_1()
-                .border_color(p.border_subtle)
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(cli_badge(q.cli, px(12.), brand, p))
-                                .child(div().text_xs().text_color(p.text_primary).child(cli_display_name(q.cli))),
-                        )
-                        .when_some(q.note.clone(), |d, note| {
-                            d.child(div().text_size(px(10.5)).text_color(p.text_subtle).child(note))
-                        }),
-                );
-
-            if let Some(fh) = &q.five_hour {
-                block = block.child(render_quota_bar("Janela 5h", fh.pct, &fh.resets_in, brand, p));
-            }
-            if let Some(wk) = &q.weekly {
-                block = block.child(render_quota_bar("Semanal", wk.pct, &wk.resets_in, brand, p));
-            }
-            pop = pop.child(block);
+    /// Sem dado ainda, mostra as quatro CLIs sem valores (`—`).
+    fn quotas_exibidas(&self) -> Vec<CliQuota> {
+        if !self.quotas.is_empty() {
+            return self.quotas.clone();
         }
+        CLIS.iter()
+            .map(|&cli| CliQuota {
+                cli,
+                five_hour: None,
+                weekly: None,
+                note: None,
+            })
+            .collect()
+    }
 
-        pop
+    /// Rodapé: idade do dado, `falha ao atualizar` (discreto) e o botão Atualizar.
+    fn render_quotas_rodape(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let mut info = div().flex().items_center().gap_1p5().min_w_0();
+        if self.quotas_loading {
+            // Ponto fixo: o código ainda não tem animação de pulso.
+            info = info.child(div().size(px(6.)).rounded_full().bg(p.status_idle));
+        }
+        if let Some(t) = self.quotas_updated_at {
+            info = info.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.text_muted)
+                    .child(age_label(t.elapsed().as_secs())),
+            );
+        }
+        if self.quotas_failed {
+            info = info.child(div().text_size(px(11.)).text_color(p.text_subtle).child("falha ao atualizar"));
+        }
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(info)
+            .child(
+                div()
+                    .id("quotas-refresh")
+                    .flex_none()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(6.))
+                    .text_size(px(11.5))
+                    .text_color(p.text_primary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.bg_surface))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_quotas(cx)))
+                    .child("Atualizar"),
+            )
     }
 
     fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
