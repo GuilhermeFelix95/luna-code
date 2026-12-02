@@ -5,6 +5,7 @@
 
 mod bridge;
 mod icons;
+mod markdown;
 mod models;
 mod prefs;
 mod state;
@@ -565,7 +566,7 @@ fn render_chat_item(
                 .text_sm()
                 .child(item.text.clone()),
         ),
-        ItemKind::Assistant => div().text_color(p.text_primary).text_sm().child(item.text.clone()),
+        ItemKind::Assistant => markdown::render_markdown(&item.text, p),
         ItemKind::System => div()
             .px_3()
             .py_2()

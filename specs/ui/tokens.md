@@ -13,6 +13,7 @@ Fundações aprovadas no Mockup v9 (Dark AMOLED e Light), seguindo `DESIGN.md`. 
 | `border-subtle` | `rgba(255, 255, 255, 0.08)` | `rgba(15, 23, 42, 0.10)` | Divisórias estruturais (1 px) |
 | `border-hover` | `rgba(255, 255, 255, 0.18)` | `rgba(15, 23, 42, 0.22)` | Hover em controles com borda, modais |
 | `text-primary` | `#EEF3F8` | `#0F172A` | Títulos, texto do assistente, item selecionado, ação primária |
+| `text-bold-accent` | `#7DD3FC` | `#0F172A` | Palavras em negrito no Markdown do chat |
 | `text-primary-fg` | `#050608` | `#F8FAFC` | Texto/ícone sobre botão primário |
 | `text-muted` | `#848E9F` | `#475569` | Rótulos secundários, itens não selecionados |
 | `text-subtle` | `#505866` | `#64748B` | Placeholders, `cwd`, tags discretas |
