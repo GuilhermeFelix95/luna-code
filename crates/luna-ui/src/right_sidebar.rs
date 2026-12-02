@@ -233,6 +233,7 @@ impl LunaApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .scrollbar_width(px(5.))
             .p_1p5()
             .flex()
             .flex_col()
@@ -244,7 +245,7 @@ impl LunaApp {
             tree = tree.child(div().p_2().text_xs().text_color(p.text_subtle).child("Pasta vazia."));
         } else {
             for (idx, entry) in self.files_state.entries.iter().enumerate() {
-                let is_sel = self.files_state.selected.as_ref() == Some(&entry.path);
+                let is_sel = self.file_editor.path.as_ref() == Some(&entry.path);
                 let path = entry.path.clone();
                 let is_dir = entry.is_dir;
                 let prefix = if is_dir {
@@ -271,59 +272,18 @@ impl LunaApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if is_dir {
                                 this.files_state.toggle_dir(&path);
+                                cx.notify();
                             } else {
                                 this.files_state.select_file(&path);
+                                this.open_file_split(&path, cx);
                             }
-                            cx.notify();
                         }))
                         .child(div().min_w_0().truncate().child(label)),
                 );
             }
         }
 
-        let mut col = div().flex_1().min_h_0().flex().flex_col().child(tree);
-        if let Some(preview) = &self.files_state.preview {
-            let fname = self
-                .files_state
-                .selected
-                .as_ref()
-                .and_then(|s| s.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            col = col.child(
-                div()
-                    .flex_none()
-                    .h(px(210.))
-                    .border_t_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.bg_code_block)
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex_none()
-                            .px_2p5()
-                            .py_1()
-                            .border_b_1()
-                            .border_color(p.border_subtle)
-                            .text_xs()
-                            .text_color(p.text_subtle)
-                            .child(fname),
-                    )
-                    .child(
-                        div()
-                            .id("file-preview-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .p_2p5()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(preview.clone()),
-                    ),
-            );
-        }
-        col
+        div().flex_1().min_h_0().flex().flex_col().child(tree)
     }
 
     fn render_git_body(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
@@ -341,6 +301,7 @@ impl LunaApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .scrollbar_width(px(5.))
             .p_1p5()
             .flex()
             .flex_col()
@@ -433,6 +394,7 @@ impl LunaApp {
                 .flex_none()
                 .h(px(170.))
                 .overflow_y_scroll()
+                .scrollbar_width(px(5.))
                 .border_t_1()
                 .border_color(p.border_subtle)
                 .bg(p.bg_code_block)
@@ -603,6 +565,7 @@ impl LunaApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .scrollbar_width(px(5.))
             .bg(p.bg_code_block)
             .p_2p5()
             .text_xs()
