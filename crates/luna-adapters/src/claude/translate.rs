@@ -239,11 +239,34 @@ impl Translator {
                         .map(str::to_string)
                         .unwrap_or_else(|| s(&v["subtype"]))
                 });
-                vec![Event::TurnFinished { ok: !is_error, error }, Event::Status { state: State::Idle, detail: None }]
+                let mut out = vec![Event::TurnFinished { ok: !is_error, error }];
+                if let Some(usage_ev) = extract_claude_context_usage(v) {
+                    out.push(usage_ev);
+                }
+                out.push(Event::Status { state: State::Idle, detail: None });
+                out
             }
             _ => vec![raw(v)],
         }
     }
+}
+
+fn extract_claude_context_usage(v: &Value) -> Option<Event> {
+    let u = v.get("usage")?;
+    let input = u["input_tokens"].as_u64().unwrap_or(0);
+    let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let cache_create = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let output = u["output_tokens"].as_u64().unwrap_or(0);
+    let used = input + cache_read + cache_create + output;
+    if used == 0 {
+        return None;
+    }
+    let limit = v["modelUsage"]
+        .as_object()
+        .and_then(|m| m.values().find_map(|entry| entry["contextWindow"].as_u64()))
+        .filter(|&w| w > 0)
+        .unwrap_or(200_000);
+    Some(Event::ContextUsage { used, limit })
 }
 
 fn s(v: &Value) -> String {
