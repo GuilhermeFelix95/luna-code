@@ -6,7 +6,7 @@
 
 use crate::text_layout::{
     self, EnterAction, LINE_HEIGHT, clamp_scroll, enter_action, follow_cursor, paste_text,
-    row_end, row_of, vertical_target,
+    row_end, row_of, scroll_x_for_cursor, vertical_target,
 };
 use crate::text_lines::Layout;
 use crate::tokens;
@@ -98,6 +98,8 @@ pub struct TextInput {
     max_lines: Option<usize>,
     /// Rolagem vertical do conteudo, em px (so passa de zero no multilinha).
     scroll: f32,
+    /// Rolagem horizontal do conteudo, em px (so passa de zero no campo de uma linha).
+    scroll_x: f32,
     /// Pede que o proximo layout leve o cursor para dentro da janela visivel.
     follow_cursor: bool,
 }
@@ -127,6 +129,7 @@ impl TextInput {
             text_color: tokens::TEXT_PRIMARY,
             max_lines,
             scroll: 0.0,
+            scroll_x: 0.0,
             follow_cursor: false,
         }
     }
@@ -414,7 +417,7 @@ impl TextInput {
             }
         }
         let local = point(
-            position.x - bounds.left(),
+            position.x - bounds.left() + px(self.scroll_x),
             position.y - bounds.top() + px(self.scroll),
         );
         layout.index_for_point(local)
@@ -496,6 +499,7 @@ impl TextInput {
         self.last_bounds = None;
         self.is_selecting = false;
         self.scroll = 0.0;
+        self.scroll_x = 0.0;
         self.follow_cursor = false;
     }
 
@@ -660,9 +664,10 @@ impl EntityInputHandler for TextInput {
         let start = layout.point_for_index(range.start);
         let end = layout.point_for_index(range.end);
         let top = bounds.top() + start.y - px(self.scroll);
+        let left = bounds.left() + start.x - px(self.scroll_x);
         let width = if end.y == start.y { end.x - start.x } else { px(0.) };
         Some(Bounds::new(
-            point(bounds.left() + start.x, top),
+            point(left, top),
             size(width, px(LINE_HEIGHT)),
         ))
     }
@@ -675,8 +680,10 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&position)?;
         let layout = self.current_layout()?;
-        let utf8_index =
-            layout.index_for_point(point(line_point.x, line_point.y + px(self.scroll)));
+        let utf8_index = layout.index_for_point(point(
+            line_point.x + px(self.scroll_x),
+            line_point.y + px(self.scroll),
+        ));
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -691,6 +698,7 @@ struct PrepaintState {
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
     scroll: f32,
+    scroll_x: f32,
 }
 
 impl IntoElement for TextElement {
@@ -764,6 +772,17 @@ impl Element for TextElement {
             clamp_scroll(input.scroll, content_h, viewport_h)
         };
 
+        // Uma linha: rola na horizontal para o cursor caber. Multilinha quebra o texto, sem rolagem horizontal.
+        let scroll_x = if self.max_lines.is_some() {
+            0.0
+        } else {
+            let cursor_x = f32::from(layout.point_for_index(input.cursor_offset()).x);
+            let content_w = f32::from(layout.point_for_index(input.content.len()).x);
+            let viewport_w = f32::from(bounds.size.width);
+            scroll_x_for_cursor(cursor_x, input.scroll_x, viewport_w, content_w)
+        };
+
+        let origin_x = bounds.left() - px(scroll_x);
         let origin_y = bounds.top() - px(scroll);
         let selection = input.selected_range.clone();
         let mut selections = Vec::new();
@@ -771,8 +790,8 @@ impl Element for TextElement {
             let p = layout.point_for_index(input.cursor_offset());
             let cursor = fill(
                 Bounds::new(
-                    point(bounds.left() + p.x, origin_y + p.y),
-                    size(px(2.), px(LINE_HEIGHT)),
+                    point(origin_x + p.x, origin_y + p.y),
+                    size(px(text_layout::CARET_WIDTH), px(LINE_HEIGHT)),
                 ),
                 rgb(tokens::TEXT_PRIMARY),
             );
@@ -781,6 +800,7 @@ impl Element for TextElement {
                 cursor: Some(cursor),
                 selections,
                 scroll,
+                scroll_x,
             };
         }
 
@@ -796,8 +816,8 @@ impl Element for TextElement {
                 let top = origin_y + px(row as f32 * LINE_HEIGHT);
                 selections.push(fill(
                     Bounds::from_corners(
-                        point(bounds.left() + xa, top),
-                        point(bounds.left() + xb, top + px(LINE_HEIGHT)),
+                        point(origin_x + xa, top),
+                        point(origin_x + xb, top + px(LINE_HEIGHT)),
                     ),
                     rgba(tokens::SELECTION_BG),
                 ));
@@ -808,6 +828,7 @@ impl Element for TextElement {
             cursor: None,
             selections,
             scroll,
+            scroll_x,
         }
     }
 
@@ -833,7 +854,10 @@ impl Element for TextElement {
         let Some(layout) = prepaint.layout.take() else {
             return;
         };
-        let origin = point(bounds.left(), bounds.top() - px(prepaint.scroll));
+        let origin = point(
+            bounds.left() - px(prepaint.scroll_x),
+            bounds.top() - px(prepaint.scroll),
+        );
         layout.paint(origin, window, cx);
 
         if focus_handle.is_focused(window)
@@ -843,10 +867,12 @@ impl Element for TextElement {
         }
 
         let scroll = prepaint.scroll;
+        let scroll_x = prepaint.scroll_x;
         self.input.update(cx, |input, _cx| {
             input.layout = Some(layout);
             input.last_bounds = Some(bounds);
             input.scroll = scroll;
+            input.scroll_x = scroll_x;
             input.follow_cursor = false;
         });
     }
@@ -858,10 +884,15 @@ impl Render for TextInput {
             input: cx.entity(),
             max_lines: self.max_lines,
         };
-        // Uma linha: altura fixa de 24 px com 2 px de respiro. Multilinha: altura medida, cortada na janela.
+        // Uma linha: altura fixa de 24 px com 2 px de respiro. Multilinha: altura medida. Ambas cortadas na janela.
         let field = match self.max_lines {
             Some(_) => div().w_full().overflow_hidden().child(element),
-            None => div().h(px(24.)).w_full().py(px(2.)).child(element),
+            None => div()
+                .h(px(24.))
+                .w_full()
+                .py(px(2.))
+                .overflow_hidden()
+                .child(element),
         };
         div()
             .flex()

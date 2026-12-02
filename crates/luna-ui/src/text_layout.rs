@@ -114,6 +114,26 @@ pub fn follow_cursor(
     clamp_scroll(o, content_h, viewport_h)
 }
 
+/// Largura do caret (cursor piscante) em px. Entra na conta da rolagem para o cursor no fim do texto caber.
+pub const CARET_WIDTH: f32 = 2.0;
+
+/// Rolagem horizontal do campo de uma linha que deixa o cursor visivel na janela de `viewport_w`.
+/// `cursor_x` e `content_w` sao a posicao do cursor e a largura do texto, sem rolagem.
+/// Fica em 0..=(conteudo - janela + caret): nunca negativa nem alem do fim do texto.
+pub fn scroll_x_for_cursor(cursor_x: f32, current: f32, viewport_w: f32, content_w: f32) -> f32 {
+    if viewport_w <= 0.0 {
+        return 0.0;
+    }
+    let max = (content_w + CARET_WIDTH - viewport_w).max(0.0);
+    let mut x = current.clamp(0.0, max);
+    if cursor_x < x {
+        x = cursor_x;
+    } else if cursor_x + CARET_WIDTH > x + viewport_w {
+        x = cursor_x + CARET_WIDTH - viewport_w;
+    }
+    x.clamp(0.0, max)
+}
+
 /// Converte um intervalo em unidades UTF-16 (IME) para bytes de `text`, sempre em limite de caractere.
 pub fn utf16_range_to_bytes(text: &str, start: usize, end: usize) -> std::ops::Range<usize> {
     let to_bytes = |target: usize| {
@@ -259,5 +279,42 @@ mod tests {
     #[test]
     fn colar_crlf_em_uma_linha_vira_um_espaco() {
         assert_eq!(paste_text("a\r\nb\rc\nd", false), "a b c d");
+    }
+
+    #[test]
+    fn rolagem_horizontal_acompanha_cursor_a_direita() {
+        // cursor em x=300, janela de 100 px a partir de 0, texto de 400 px
+        let esperado = 300.0 + CARET_WIDTH - 100.0;
+        assert_eq!(scroll_x_for_cursor(300.0, 0.0, 100.0, 400.0), esperado);
+    }
+
+    #[test]
+    fn rolagem_horizontal_volta_com_cursor_a_esquerda() {
+        assert_eq!(scroll_x_for_cursor(50.0, 200.0, 100.0, 400.0), 50.0);
+    }
+
+    #[test]
+    fn rolagem_horizontal_nao_muda_com_cursor_visivel() {
+        assert_eq!(scroll_x_for_cursor(50.0, 10.0, 100.0, 400.0), 10.0);
+    }
+
+    #[test]
+    fn rolagem_horizontal_zera_quando_o_texto_cabe() {
+        assert_eq!(scroll_x_for_cursor(30.0, 0.0, 100.0, 50.0), 0.0);
+        assert_eq!(scroll_x_for_cursor(30.0, 20.0, 100.0, 50.0), 0.0);
+    }
+
+    #[test]
+    fn rolagem_horizontal_nunca_negativa_nem_alem_do_fim() {
+        assert_eq!(scroll_x_for_cursor(0.0, 0.0, 100.0, 400.0), 0.0);
+        // cursor no fim do texto (x = 400): rola so o necessario para o caret caber
+        let esperado = 400.0 + CARET_WIDTH - 100.0;
+        assert_eq!(scroll_x_for_cursor(400.0, 0.0, 100.0, 400.0), esperado);
+        assert_eq!(scroll_x_for_cursor(400.0, 900.0, 100.0, 400.0), esperado);
+    }
+
+    #[test]
+    fn rolagem_horizontal_com_janela_invalida_fica_zero() {
+        assert_eq!(scroll_x_for_cursor(300.0, 0.0, 0.0, 400.0), 0.0);
     }
 }
