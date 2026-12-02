@@ -379,3 +379,30 @@ async fn persistencia_sqlite_reinicio_retomada_nativa_e_plano_b() {
     let _ = tokio::time::timeout(Duration::from_secs(5), d3.task).await;
     let _ = (std::fs::remove_dir_all(dir), std::fs::remove_dir_all(db_dir));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn models_cache_persiste_no_sqlite_entre_reinicios() {
+    let db_dir = temp_dir_named("models-cache-db");
+    let db_file = db_dir.join("luna.db");
+
+    // 1. Primeiro daemon: sonda uma vez e persiste no SQLite.
+    let f1 = CustomFactory::new();
+    let d1 = start_with_factory(f1.clone(), Some(db_file.clone()));
+    let (c1, _) = connect(&d1).await;
+    let r1 = c1.models_list("scripted", None, false).await.unwrap();
+    assert_eq!(r1.len(), 2);
+    assert_eq!(f1.probe_calls.load(Ordering::SeqCst), 1);
+    c1.shutdown().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), d1.task).await;
+
+    // 2. Segundo daemon com mesmo banco: responde do cache sem sondar novamente.
+    let f2 = CustomFactory::new();
+    let d2 = start_with_factory(f2.clone(), Some(db_file));
+    let (c2, _) = connect(&d2).await;
+    let r2 = c2.models_list("scripted", None, false).await.unwrap();
+    assert_eq!(r2.len(), 2);
+    assert_eq!(f2.probe_calls.load(Ordering::SeqCst), 0);
+    c2.shutdown().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), d2.task).await;
+    let _ = std::fs::remove_dir_all(db_dir);
+}

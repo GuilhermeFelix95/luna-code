@@ -169,6 +169,10 @@ async fn run_bridge(mut cmds: mpsc::UnboundedReceiver<BridgeCmd>, ui: async_chan
         let _ = client.events_subscribe(&s.session_id, 0).await;
     }
 
+    let mut startup_clis: Vec<String> = sessions.iter().map(|s| s.cli.clone()).collect();
+    startup_clis.sort();
+    startup_clis.dedup();
+
     let _ = ui
         .send(BridgeMsg::Connected {
             daemon_version: hello.daemon_version,
@@ -178,8 +182,8 @@ async fn run_bridge(mut cmds: mpsc::UnboundedReceiver<BridgeCmd>, ui: async_chan
         })
         .await;
 
-    for cli in CLIS {
-        spawn_models_query(client.clone(), cli.to_string(), false, ui.clone());
+    for cli in startup_clis {
+        spawn_models_query(client.clone(), cli, false, ui.clone());
     }
 
     loop {
@@ -205,7 +209,7 @@ async fn run_bridge(mut cmds: mpsc::UnboundedReceiver<BridgeCmd>, ui: async_chan
             }
             cmd = cmds.recv() => {
                 let Some(cmd) = cmd else { break };
-                handle_cmd(client.clone(), cmd, ui.clone()).await;
+                tokio::spawn(handle_cmd(client.clone(), cmd, ui.clone()));
             }
         }
     }

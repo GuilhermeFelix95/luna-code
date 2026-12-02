@@ -3,7 +3,7 @@
 
 use crate::mask::mask_json;
 use luna_protocol::{
-    api::{WorkspaceInfo, WorkspaceState},
+    api::{ModelInfo, WorkspaceInfo, WorkspaceState},
     Event,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -148,6 +148,11 @@ impl Db {
             CREATE TABLE IF NOT EXISTS setting (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS models_cache (
+                cli TEXT PRIMARY KEY,
+                models_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             );
             ",
         )
@@ -457,5 +462,43 @@ impl Db {
             .filter_map(|(seq, payload)| serde_json::from_str::<Event>(&payload).ok().map(|event| StoredEvent { seq, event }))
             .collect();
         Ok((events, first_seq, last_seq))
+    }
+
+    pub fn load_models_cache(&self) -> Result<std::collections::HashMap<String, (Vec<ModelInfo>, i64)>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT cli, models_json, updated_at FROM models_cache")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let cli: String = r.get(0)?;
+                let json: String = r.get(1)?;
+                let updated_at: i64 = r.get(2)?;
+                Ok((cli, json, updated_at))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let mut out = std::collections::HashMap::new();
+        for (cli, json, updated_at) in rows {
+            if let Ok(models) = serde_json::from_str::<Vec<ModelInfo>>(&json)
+                && !models.is_empty()
+            {
+                out.insert(cli, (models, updated_at));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_models_cache(&self, cli: &str, models: &[ModelInfo], updated_at: i64) -> Result<(), String> {
+        let json = serde_json::to_string(models).map_err(|e| e.to_string())?;
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO models_cache (cli, models_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(cli) DO UPDATE SET models_json = excluded.models_json, updated_at = excluded.updated_at",
+            params![cli, json, updated_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
