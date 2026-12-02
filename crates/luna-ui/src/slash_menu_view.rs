@@ -324,7 +324,7 @@ impl LunaApp {
                 .rounded(px(6.))
                 .bg(p.bg_surface_elevated)
                 .child(
-                    uma_linha(div().min_w_0().font_family(FONTE_MONO).text_size(px(12.)).text_color(p.text_primary))
+                    uma_linha(div().flex_none().max_w(px(260.)).font_family(FONTE_MONO).text_size(px(12.)).text_color(p.text_primary))
                         .child(format!("/{nome}")),
                 )
                 .child(
