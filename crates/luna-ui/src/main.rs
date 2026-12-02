@@ -13,6 +13,7 @@ mod prefs;
 mod right_sidebar;
 mod state;
 mod tab_beam;
+mod terminal;
 mod text_input;
 mod tokens;
 
@@ -33,6 +34,7 @@ use models::{CliErrorInfo, ModelsState};
 use prefs::{Lang, UserPrefs};
 use right_sidebar::RightTab;
 use state::{AppState, ChatItem, ItemKind, SessionView};
+use terminal::TerminalState;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -77,6 +79,7 @@ struct LunaApp {
     search_input: Entity<TextInput>,
     rename_input: Entity<TextInput>,
     git_commit_input: Entity<TextInput>,
+    term_input: Entity<TextInput>,
     rename_target: Option<String>,
     modal: Modal,
     settings_section: SettingsSection,
@@ -84,6 +87,7 @@ struct LunaApp {
     right_tab: Option<RightTab>,
     files_state: FilesState,
     git_state: GitState,
+    term_state: TerminalState,
     new_cli: &'static str,
     new_session_error: Option<CliErrorInfo>,
     creating_session: bool,
@@ -122,6 +126,11 @@ impl LunaApp {
             t.set_text_color(text_col, cx);
             t
         });
+        let term_input = cx.new(|cx| {
+            let mut t = TextInput::new(cx, "Comando no terminal... (Enter envia)");
+            t.set_text_color(text_col, cx);
+            t
+        });
 
         cx.subscribe(&composer, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
             this.send_prompt(ev.0.clone(), cx);
@@ -130,6 +139,11 @@ impl LunaApp {
 
         cx.subscribe(&rename_input, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
             this.commit_rename(ev.0.clone(), cx);
+        })
+        .detach();
+
+        cx.subscribe(&term_input, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
+            this.send_terminal_line(ev.0.clone(), cx);
         })
         .detach();
 
@@ -152,6 +166,7 @@ impl LunaApp {
             search_input,
             rename_input,
             git_commit_input,
+            term_input,
             rename_target: None,
             modal: Modal::None,
             settings_section: SettingsSection::Themes,
@@ -159,6 +174,7 @@ impl LunaApp {
             right_tab: None,
             files_state: FilesState::default(),
             git_state: GitState::default(),
+            term_state: TerminalState::default(),
             new_cli: "claude",
             new_session_error: None,
             creating_session: false,
@@ -185,6 +201,7 @@ impl LunaApp {
         self.search_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.rename_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.git_commit_input.update(cx, |t, cx| t.set_text_color(col, cx));
+        self.term_input.update(cx, |t, cx| t.set_text_color(col, cx));
     }
 
     fn models_state(&self, cli: &str) -> &ModelsState {
