@@ -11,7 +11,7 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 
 ### 1. Sidebar (`204 px` expandida / `44 px` rail, transição slide `200 ms` ease-out)
 - **Topo:** ícone oficial da Lua Crescente (visível também no topo do rail quando recolhida) + `Luna Code`, botão de busca (`Ctrl+K`) e botão de recolher para rail de `44 px` (`Ctrl+B`).
-- **Seção `Spaces`:** lista dos workspaces/pastas abertos com botão `+` (abre o modal **Nova sessão** com seletor nativo de pastas).
+- **Seção `Spaces`:** lista dos workspaces/pastas abertos com botão `+` (abre o seletor nativo de pastas; a pasta escolhida abre o modal **Nova sessão** para escolher a CLI — fluxo aprovado em 2026-12-02, ver P1).
 - **Seção `Agents`:** lista das sessões com ícone oficial da CLI, nome do workspace + título automático (gerado pelo 1º prompt; `"Nova conversa"` antes disso), ponto de estado e ações de **Renomear** e **Excluir** no hover.
 - **Rodapé:** item **Configurações** (ícone de engrenagem), botão compacto apenas com ícone de medidor (`icons/gauge.svg`) que abre o balão de cotas (5h e semanal + tempo para resetar por CLI) e, logo abaixo, status do `daemon` + caminho completo (`cwd`) da pasta atual.
 
@@ -20,6 +20,7 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 - **Stream de mensagens (`max-width: 680 px`, virtualizado com `ListState`):**
   - **Empty state:** ícone da Lua Crescente, CLI + workspace atual e atalhos quando não há mensagens.
   - **Usuário / Assistente / Raciocínio / Ferramentas:** usuário em bloco discreto à direita; assistente sem caixa com renderização Markdown completa (títulos, listas, blocos de código, código inline, itálico e negrito destacado em `text-bold-accent` no modo Dark, nunca exibindo asteriscos crus); raciocínio em bloco minimalista recolhido por padrão (`▸ Pensando...` com indicador ativo durante o turno e `▸ Raciocínio` após finalizar, sem preview no cabeçalho, expandindo em texto com borda lateral sutil à esquerda; oculto se vazio); ferramentas consecutivas agrupadas em bloco colapsável único (`N ações concluídas ▸`) com resumo legível por ação ao expandir.
+  - **Auto scroll (aprovado pelo usuário em 2026-12-02):** o chat segue o fim enquanto o usuário está no fim, inclusive durante o streaming (deltas que crescem o último item). Se o usuário rolar para cima, a rolagem pausa e nenhum item nem delta novo a puxa; ao voltar ao fim, retoma. Troca de sessão e abertura da conversa vão ao fim. Envio do próprio usuário (composer e **Enviar agora**) vai ao fim, mesmo pausado. A fila disparada pelo sistema, ao fim de um turno, não força a rolagem quando pausado; acompanha o fim quando o chat está seguindo. Sem botão novo.
 - **Dock inferior (`max-width: 680 px`):**
   - **Fila de mensagens** acima do composer quando houver instruções enfileiradas durante um turno ativo (com **Enviar agora** interrompendo o turno atual e **✕** para remover).
   - **Card de permissão** fixo acima do composer quando houver pedido pendente.
@@ -48,7 +49,13 @@ Especificação aprovada a partir do **Mockup v10** (`PROPOSTA P1–P6` aprovada
 ## P1. Sidebar: somente `Spaces`
 - Remove a seção `Agents`. A sidebar lista apenas os **workspaces abertos** (`workspace.list`), na ordem gravada (`position`).
 - Item de workspace: nome da pasta (`name`, truncado com reticências) e, abaixo ou ao lado, nada de caminho (o `cwd` do ativo continua no rodapé). À direita, ponto de estado com o estado mais urgente entre as sessões dele (`waiting_permission` > `error` > `working` > `idle`; sem sessões ativas: sem ponto). Selecionado usa `bg-surface-elevated`; hover, `bg-surface` (regras de `tokens.md`).
-- Botão `+` do cabeçalho de `Spaces`: **abrir pasta** (seletor nativo) = `workspace.open`. Deixa de abrir o modal "Nova sessão".
+- Botão `+` do cabeçalho de `Spaces`: **abrir pasta** (seletor nativo) = `workspace.open`. Deixa de abrir o modal "Nova sessão" **com seletor de pasta** (texto antigo, substituído).
+- **Fluxo "pasta escolhida → Nova sessão" (aprovado pelo usuário em 2026-12-02):**
+  - Pasta escolhida no seletor (botão `+` de `Spaces`, `+` do rail, ou "Abrir pasta" do estado sem workspace): após `workspace.open`, o modal **Nova sessão** abre sozinho, só com a escolha de CLI, para o workspace recém-aberto. Só se ele não tiver sessões; pasta já aberta com sessões apenas fica ativa.
+  - Clique num projeto já aberto em `Spaces` (ou no rail): se o projeto não tiver sessões, abre o modal **Nova sessão**; se tiver, apenas o seleciona, como hoje.
+  - Um seletor por vez: o `+` fica inativo enquanto há seletor aberto ou abertura pendente. Falha de `workspace.open` (ou de listar as sessões dele) libera o `+` e mostra o erro no banner.
+  - Cancelar o seletor não abre nada. Restaurar workspaces na inicialização ou retomá-los nunca abre o modal.
+  - Clicar numa CLI no modal inicia a sessão (sem mudança).
 - Fechar workspace: ação no hover do item, rótulo "Fechar", **sempre explícita**. Pede confirmação **somente** se alguma sessão do workspace tem turno ativo (`turn_active`) ou permissão pendente (`pending_permission`); caso contrário fecha direto. Não existe fechamento automático.
 - Rail de `44 px`: um ícone por workspace (inicial do nome) com o mesmo ponto de estado.
 - Rodapé inalterado (Configurações, status do `daemon`, `cwd` do workspace ativo).
@@ -214,6 +221,7 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 - P7.5: cliques em opções e em "Outro..." ainda alteram as seleções durante `submitted`. Só o botão de envio é bloqueado.
 - P7.6: `submitted` não tem sinal visual, e **Ignorar** também fica bloqueado durante o envio. Risco baixo: só trava se `question_resolved` nunca chegar (libera no `turn_finished`).
 - P7.7: ordem de `QuestionRespondFailed`/`banner_error`, `sync_question_input` e descarte no `SessionClosed` só são verificáveis na GUI.
+- Auto scroll (A1): `sincroniza_itens` só acrescenta linhas. A lista encolhe apenas com reset (troca de sessão); hoje nenhum fluxo remove itens sem reset.
 
 **Resolvido:**
 - P7.3: o estado do card (respostas por passo) é preservado quando o envio falha. Resolvido: envio marcado até `question_resolved`/`turn_finished`; erro de `question.respond` destrava e mantém as respostas (ver "Envio" acima). Sem novo texto de UI.
