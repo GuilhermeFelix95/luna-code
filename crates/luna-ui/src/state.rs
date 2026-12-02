@@ -156,7 +156,7 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
                 Role::System => ItemKind::System,
                 _ => ItemKind::Assistant,
             };
-            if let Some(existing) = items.iter_mut().find(|m| m.id == id && m.kind == kind) {
+            if let Some(existing) = items.iter_mut().rev().find(|m| m.id == id && m.kind == kind) {
                 existing.text.push_str(&text);
             } else {
                 items.push(ChatItem { id, kind, text, detail: String::new(), expanded: false });
@@ -192,7 +192,7 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
                 Role::System => ItemKind::System,
                 _ => ItemKind::Assistant,
             };
-            if let Some(existing) = items.iter_mut().find(|m| m.id == id && m.kind == kind) {
+            if let Some(existing) = items.iter_mut().rev().find(|m| m.id == id && m.kind == kind) {
                 existing.text = text;
             } else {
                 items.push(ChatItem { id, kind, text, detail: String::new(), expanded: false });
@@ -200,7 +200,7 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
         }
         Event::ToolStarted { id, name, input } => {
             let detail = compact_json(&input);
-            if let Some(existing) = items.iter_mut().find(|m| m.id == id) {
+            if let Some(existing) = items.iter_mut().rev().find(|m| m.id == id) {
                 existing.detail = detail;
             } else {
                 items.push(ChatItem {
@@ -213,7 +213,7 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
             }
         }
         Event::ToolFinished { id, status, output } => {
-            if let Some(existing) = items.iter_mut().find(|m| m.id == id) {
+            if let Some(existing) = items.iter_mut().rev().find(|m| m.id == id) {
                 if let ItemKind::Tool { status: st, .. } = &mut existing.kind {
                     *st = status;
                 }
