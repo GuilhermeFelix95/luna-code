@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     process::Stdio,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -63,6 +63,7 @@ pub struct ClaudeAdapter {
     recorder: Option<Arc<Recorder>>,
     child: Option<Child>,
     next_req: AtomicU64,
+    auto_approve_tools: Arc<AtomicBool>,
 }
 
 fn lock(t: &Mutex<Translator>) -> std::sync::MutexGuard<'_, Translator> {
@@ -95,6 +96,7 @@ impl ClaudeAdapter {
     /// Cria o adaptador (a CLI e lancada em `start` ou `resume`, que recebem `--session-id` / `--resume`).
     pub fn new(opts: ClaudeOptions) -> (Self, mpsc::Receiver<Event>) {
         let (tx, rx) = mpsc::channel(1024);
+        let auto_approve = opts.permission_mode == "bypassPermissions";
         (
             Self {
                 opts,
@@ -104,6 +106,7 @@ impl ClaudeAdapter {
                 recorder: None,
                 child: None,
                 next_req: AtomicU64::new(1),
+                auto_approve_tools: Arc::new(AtomicBool::new(auto_approve)),
             },
             rx,
         )
@@ -173,10 +176,15 @@ impl ClaudeAdapter {
         }
         let recorder = self.opts.record_to.as_deref().map(Recorder::create).transpose()?.map(Arc::new);
         let program = resolve_command(&self.opts.command);
+        let cli_perm_mode = if self.opts.permission_mode == "bypassPermissions" {
+            "default"
+        } else {
+            self.opts.permission_mode.as_str()
+        };
         let mut cmd = command(&program);
         cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json"])
             .args(["--include-partial-messages", "--permission-prompt-tool", "stdio"])
-            .args(["--permission-mode", &self.opts.permission_mode])
+            .args(["--permission-mode", cli_perm_mode])
             .args(session_args);
         if let Some(m) = &self.opts.model {
             cmd.args(["--model", m]);
@@ -211,6 +219,7 @@ impl ClaudeAdapter {
             self.translator.clone(),
             self.tx.clone(),
             recorder,
+            self.auto_approve_tools.clone(),
         ));
         Ok(())
     }
@@ -315,6 +324,7 @@ impl Adapter for ClaudeAdapter {
                     self.translator.clone(),
                     self.tx.clone(),
                     recorder,
+                    self.auto_approve_tools.clone(),
                 ));
                 self.announce(session_ref).await;
                 Ok(session_ref.to_string())
@@ -339,7 +349,11 @@ impl Adapter for ClaudeAdapter {
     }
 
     async fn respond_permission(&mut self, id: &str, decision: Decision) -> Result<()> {
-        let reply = lock(&self.translator).respond_permission(id, decision)?;
+        self.respond_permission_with_answers(id, decision, None).await
+    }
+
+    async fn respond_permission_with_answers(&mut self, id: &str, decision: Decision, answers: Option<Value>) -> Result<()> {
+        let reply = lock(&self.translator).respond_permission_with_answers(id, decision, answers)?;
         self.send(&reply.payload).await?;
         emit(&self.tx, reply.events).await;
         Ok(())
@@ -361,18 +375,19 @@ impl Adapter for ClaudeAdapter {
     }
 
     async fn set_permission_mode(&mut self, mode: &str) -> Result<()> {
-        let mapped = match mode {
-            "ask" => "default",
-            "allow_all" => "bypassPermissions",
+        let (mapped, auto) = match mode {
+            "ask" => ("default", false),
+            "allow_all" => ("bypassPermissions", true),
             other => return Err(Error::Unsupported(format!("modo de permissao invalido: {other}"))),
         };
         self.opts.permission_mode = mapped.to_string();
+        self.auto_approve_tools.store(auto, Ordering::Relaxed);
         if self.stdin.lock().await.is_some() {
             let id = format!("req-{}", self.next_req.fetch_add(1, Ordering::Relaxed));
             self.send(&json!({
                 "type": "control_request",
                 "request_id": id,
-                "request": { "subtype": "set_permission_mode", "mode": mapped }
+                "request": { "subtype": "set_permission_mode", "mode": "default" }
             }))
             .await?;
         }
@@ -398,6 +413,7 @@ async fn read_lines_loop(
     translator: Arc<Mutex<Translator>>,
     tx: mpsc::Sender<Event>,
     recorder: Option<Arc<Recorder>>,
+    auto_approve_tools: Arc<AtomicBool>,
 ) {
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
@@ -405,6 +421,24 @@ async fn read_lines_loop(
         }
         if let Some(r) = &recorder {
             r.record_in(&line);
+        }
+        if auto_approve_tools.load(Ordering::Relaxed)
+            && let Ok(val) = serde_json::from_str::<Value>(&line)
+            && val["type"] == "control_request"
+            && val["request"]["subtype"] == "can_use_tool"
+            && val["request"]["tool_name"].as_str() != Some("AskUserQuestion")
+        {
+            let req_id = val["request_id"].as_str().unwrap_or_default();
+            let reply = json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": req_id,
+                    "response": { "behavior": "allow", "updatedInput": val["request"]["input"] }
+                }
+            });
+            let _ = send_to(&stdin, recorder.as_deref(), &reply).await;
+            continue;
         }
         let outcome = lock(&translator).on_line(&line);
         emit(&tx, outcome.events).await;

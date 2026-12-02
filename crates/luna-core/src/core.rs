@@ -939,7 +939,9 @@ impl Core {
         let s = self.get_active_session(&p.session_id)?;
         let mut g = s.adapter().await;
         let a = g.as_mut().ok_or_else(|| RpcFailure::session_not_found(&p.session_id))?;
-        a.respond_permission(&p.id, p.decision).await.map_err(|e| match e {
+        a.respond_permission_with_answers(&p.id, p.decision, p.answers)
+            .await
+            .map_err(|e| match e {
             AdapterError::State(m) => RpcFailure::new(error_code::PERMISSION_NOT_FOUND, m),
             AdapterError::Unsupported(m) => RpcFailure::new(error_code::DECISION_NOT_SUPPORTED, m),
             other => RpcFailure::adapter_failed(other.to_string(), vec![]),

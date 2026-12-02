@@ -74,6 +74,20 @@ impl Adapter for AnyAdapter {
         }
     }
 
+    async fn respond_permission_with_answers(
+        &mut self,
+        id: &str,
+        decision: Decision,
+        answers: Option<serde_json::Value>,
+    ) -> Result<()> {
+        match self {
+            Self::Acp(a) => a.respond_permission_with_answers(id, decision, answers).await,
+            Self::Claude(a) => a.respond_permission_with_answers(id, decision, answers).await,
+            Self::Codex(a) => a.respond_permission_with_answers(id, decision, answers).await,
+            Self::Scripted(a) => a.respond_permission_with_answers(id, decision, answers).await,
+        }
+    }
+
     async fn set_model(&mut self, model: &str, effort: Option<&str>) -> Result<()> {
         match self {
             Self::Acp(a) => a.set_model(model, effort).await,

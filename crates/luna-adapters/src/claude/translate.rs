@@ -34,6 +34,7 @@ pub struct PermissionReply {
 #[derive(Default)]
 pub struct Translator {
     msg_id: String,
+    active_text_id: Option<String>,
     perms: HashMap<String, PendingPerm>,
 }
 
@@ -153,14 +154,30 @@ impl Translator {
 
     /// Decisao do usuario sobre um pedido de permissao pendente.
     pub fn respond_permission(&mut self, id: &str, decision: Decision) -> Result<PermissionReply> {
+        self.respond_permission_with_answers(id, decision, None)
+    }
+
+    /// Decisao do usuario sobre um pedido de permissao ou `AskUserQuestion` com respostas.
+    pub fn respond_permission_with_answers(
+        &mut self,
+        id: &str,
+        decision: Decision,
+        answers: Option<Value>,
+    ) -> Result<PermissionReply> {
         let p = self
             .perms
             .remove(id)
             .ok_or_else(|| Error::State(format!("pedido de permissao desconhecido: {id}")))?;
+        let mut updated_input = p.input;
+        if let Some(ans) = answers
+            && let Some(obj) = updated_input.as_object_mut()
+        {
+            obj.insert("answers".into(), ans);
+        }
         let result = match decision {
-            Decision::Approve => json!({ "behavior": "allow", "updatedInput": p.input }),
+            Decision::Approve => json!({ "behavior": "allow", "updatedInput": updated_input }),
             Decision::ApproveForSession => {
-                json!({ "behavior": "allow", "updatedInput": p.input, "updatedPermissions": p.suggestions })
+                json!({ "behavior": "allow", "updatedInput": updated_input, "updatedPermissions": p.suggestions })
             }
             Decision::Deny => json!({ "behavior": "deny", "message": "Negado pelo usuario no Luna" }),
             Decision::Cancel => json!({ "behavior": "deny", "message": "Cancelado pelo usuario no Luna", "interrupt": true }),
@@ -184,12 +201,16 @@ impl Translator {
                 match e["type"].as_str().unwrap_or("") {
                     "message_start" => {
                         self.msg_id = s(&e["message"]["id"]);
+                        self.active_text_id = None;
                         vec![]
                     }
                     "content_block_delta" => {
                         let base = format!("{}:{}", self.msg_id, e["index"]);
                         match e["delta"]["type"].as_str().unwrap_or("") {
-                            "text_delta" => vec![Event::MessageDelta { id: base, role: Role::Assistant, text: s(&e["delta"]["text"]) }],
+                            "text_delta" => {
+                                let id = self.active_text_id.get_or_insert_with(|| base.clone()).clone();
+                                vec![Event::MessageDelta { id, role: Role::Assistant, text: s(&e["delta"]["text"]) }]
+                            }
                             "thinking_delta" => {
                                 vec![Event::MessageDelta { id: format!("{base}:thinking"), role: Role::Reasoning, text: s(&e["delta"]["thinking"]) }]
                             }
@@ -206,7 +227,10 @@ impl Translator {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, b)| match b["type"].as_str().unwrap_or("") {
-                        "text" => Some(Event::MessageFinal { id: format!("{mid}:{i}"), role: Role::Assistant, text: s(&b["text"]) }),
+                        "text" => {
+                            let id = self.active_text_id.take().unwrap_or_else(|| format!("{mid}:{i}"));
+                            Some(Event::MessageFinal { id, role: Role::Assistant, text: s(&b["text"]) })
+                        }
                         "thinking" => {
                             Some(Event::MessageFinal { id: format!("{mid}:{i}:thinking"), role: Role::Reasoning, text: s(&b["thinking"]) })
                         }
@@ -296,6 +320,9 @@ pub fn map_permission_request(req: &Value) -> Option<(String, String)> {
     }
     let tool = s(&req["tool_name"]);
     let input = &req["input"];
+    if tool == "AskUserQuestion" {
+        return Some((tool, input.to_string()));
+    }
     let detail = ["command", "file_path", "path", "url", "pattern"]
         .iter()
         .find_map(|k| input[k].as_str())
@@ -455,5 +482,40 @@ mod tests {
         assert_eq!(models[1].id, "fable");
         assert_eq!(models[2].id, "claude-haiku-4-5-20251001");
         assert!(models[2].efforts.is_empty());
+    }
+
+    #[test]
+    fn ask_user_question_preserva_json_e_injeta_answers() {
+        let mut t = Translator::new();
+        let out = t.on_value(&json!({
+            "type": "control_request",
+            "request_id": "req-q",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": {
+                    "questions": [{ "question": "Qual cor?", "options": [{ "label": "Azul" }] }]
+                }
+            }
+        }));
+        assert!(matches!(&out.events[0], Event::PermissionRequested { tool, detail, .. } if tool == "AskUserQuestion" && detail.contains("Qual cor?")));
+        let reply = t
+            .respond_permission_with_answers("req-q", Decision::Approve, Some(json!({ "Qual cor?": "Azul" })))
+            .unwrap();
+        assert_eq!(reply.payload["response"]["response"]["behavior"], "allow");
+        assert_eq!(reply.payload["response"]["response"]["updatedInput"]["answers"]["Qual cor?"], "Azul");
+    }
+
+    #[test]
+    fn texto_final_reaproveita_id_do_delta_mesmo_com_indice_diferente() {
+        let mut t = Translator::new();
+        t.on_value(&json!({ "type": "stream_event", "event": { "type": "message_start", "message": { "id": "m9" } } }));
+        let d = t.on_value(&json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "ola" } }
+        }));
+        let f = t.on_value(&json!({ "type": "assistant", "message": { "id": "m9", "content": [{ "type": "text", "text": "ola" }] } }));
+        assert_eq!(d.events[0], Event::MessageDelta { id: "m9:1".into(), role: Role::Assistant, text: "ola".into() });
+        assert_eq!(f.events[0], Event::MessageFinal { id: "m9:1".into(), role: Role::Assistant, text: "ola".into() });
     }
 }

@@ -14,6 +14,7 @@ mod icons;
 mod markdown;
 mod models;
 mod prefs;
+mod question_card;
 mod quotas;
 mod right_sidebar;
 mod state;
@@ -40,6 +41,7 @@ use luna_protocol::{
 };
 use models::{CliErrorInfo, ModelsState};
 use prefs::{Lang, UserPrefs};
+use question_card::{detect_text_question, parse_ask_user_questions, QuestionItem, QuestionState};
 use quotas::CliQuota;
 use right_sidebar::RightTab;
 use state::{AppState, ChatItem, ItemKind, SessionView};
@@ -91,6 +93,8 @@ struct LunaApp {
     git_commit_input: Entity<TextInput>,
     term_input: Entity<TextInput>,
     editor_line_input: Entity<TextInput>,
+    question_other_input: Entity<TextInput>,
+    question_state: RefCell<QuestionState>,
     rename_target: Option<String>,
     modal: Modal,
     settings_section: SettingsSection,
@@ -156,6 +160,11 @@ impl LunaApp {
             t.set_text_color(text_col, cx);
             t
         });
+        let question_other_input = cx.new(|cx| {
+            let mut t = TextInput::new(cx, "Escreva sua resposta...");
+            t.set_text_color(text_col, cx);
+            t
+        });
 
         cx.subscribe(&composer, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
             this.send_prompt(ev.0.clone(), cx);
@@ -199,6 +208,8 @@ impl LunaApp {
             git_commit_input,
             term_input,
             editor_line_input,
+            question_other_input,
+            question_state: RefCell::new(QuestionState::default()),
             rename_target: None,
             modal: Modal::None,
             settings_section: SettingsSection::Themes,
@@ -244,6 +255,7 @@ impl LunaApp {
         self.git_commit_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.term_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.editor_line_input.update(cx, |t, cx| t.set_text_color(col, cx));
+        self.question_other_input.update(cx, |t, cx| t.set_text_color(col, cx));
     }
 
     fn models_state(&self, cli: &str) -> &ModelsState {
@@ -2542,58 +2554,99 @@ impl LunaApp {
         if let Some(s) = selected
             && let Some(pm) = &s.info.pending_permission
         {
-            let sid_a = s.info.session_id.clone();
-            let sid_d = s.info.session_id.clone();
-            let pid_a = pm.id.clone();
-            let pid_d = pm.id.clone();
-            dock_inner = dock_inner.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(px(8.))
-                    .bg(p.bg_surface)
-                    .border_1()
-                    .border_color(p.perm_border)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_xs().text_color(p.allow_all_text).child(pm.tool.clone()))
-                            .child(div().min_w_0().truncate().text_xs().text_color(p.text_muted).child(pm.detail.clone())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .flex_none()
-                            .child(btn_ghost("perm-deny", self.tr("Negar", "Deny"), true, p).on_click(cx.listener(
-                                move |this, _, _, _| {
-                                    let _ = this.cmd.send(BridgeCmd::RespondPermission {
-                                        session_id: sid_d.clone(),
-                                        id: pid_d.clone(),
-                                        decision: Decision::Deny,
-                                    });
-                                },
-                            )))
-                            .child(btn_primary("perm-allow", self.tr("Permitir", "Allow"), p).on_click(cx.listener(
-                                move |this, _, _, _| {
-                                    let _ = this.cmd.send(BridgeCmd::RespondPermission {
-                                        session_id: sid_a.clone(),
-                                        id: pid_a.clone(),
-                                        decision: Decision::Approve,
-                                    });
-                                },
-                            ))),
-                    ),
-            );
+            if pm.tool == "AskUserQuestion"
+                && let Some(questions) = parse_ask_user_questions(&pm.detail)
+            {
+                let q_key = format!("perm:{}", pm.id);
+                dock_inner = dock_inner.child(self.render_question_card(
+                    &s.info.session_id,
+                    Some(pm.id.clone()),
+                    q_key,
+                    questions,
+                    p,
+                    cx,
+                ));
+            } else {
+                let sid_a = s.info.session_id.clone();
+                let sid_d = s.info.session_id.clone();
+                let pid_a = pm.id.clone();
+                let pid_d = pm.id.clone();
+                dock_inner = dock_inner.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3()
+                        .py_2p5()
+                        .rounded(px(8.))
+                        .bg(p.bg_surface)
+                        .border_1()
+                        .border_color(p.perm_border)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_xs().text_color(p.allow_all_text).child(pm.tool.clone()))
+                                .child(div().min_w_0().truncate().text_xs().text_color(p.text_muted).child(pm.detail.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_none()
+                                .child(btn_ghost("perm-deny", self.tr("Negar", "Deny"), true, p).on_click(cx.listener(
+                                    move |this, _, _, _| {
+                                        let _ = this.cmd.send(BridgeCmd::RespondPermission {
+                                            session_id: sid_d.clone(),
+                                            id: pid_d.clone(),
+                                            decision: Decision::Deny,
+                                            answers: None,
+                                        });
+                                    },
+                                )))
+                                .child(btn_primary("perm-allow", self.tr("Permitir", "Allow"), p).on_click(cx.listener(
+                                    move |this, _, _, _| {
+                                        let _ = this.cmd.send(BridgeCmd::RespondPermission {
+                                            session_id: sid_a.clone(),
+                                            id: pid_a.clone(),
+                                            decision: Decision::Approve,
+                                            answers: None,
+                                        });
+                                    },
+                                ))),
+                        ),
+                );
+            }
+        } else if let Some(s) = selected
+            && !s.info.turn_active
+            && !s.is_inactive()
+            && !s.resuming
+        {
+            let last_user_idx = s.items.iter().rposition(|it| it.kind == ItemKind::User);
+            let after_user = match last_user_idx {
+                Some(i) => &s.items[i + 1..],
+                None => &s.items[..],
+            };
+            if let Some(last_asst) = after_user.iter().rev().find(|it| it.kind == ItemKind::Assistant)
+                && let Some(q) = detect_text_question(&last_asst.text)
+            {
+                let q_key = format!("msg:{}:{}:{}", s.info.session_id, last_asst.id, last_asst.text.len());
+                if self.question_state.borrow().dismissed_key.as_deref() != Some(q_key.as_str()) {
+                    dock_inner = dock_inner.child(self.render_question_card(
+                        &s.info.session_id,
+                        None,
+                        q_key,
+                        vec![q],
+                        p,
+                        cx,
+                    ));
+                }
+            }
         }
 
         let Some(s) = selected else {
@@ -3017,6 +3070,338 @@ impl LunaApp {
             .border_color(p.border_subtle)
             .bg(p.bg_base)
             .child(dock_inner)
+    }
+
+    fn render_question_card(
+        &self,
+        session_id: &str,
+        perm_id: Option<String>,
+        q_key: String,
+        questions: Vec<QuestionItem>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let total = questions.len();
+        let (step, other_active, can_submit, q_cur, opts_selected) = {
+            let mut qs = self.question_state.borrow_mut();
+            qs.sync_key(&q_key);
+            if qs.step >= total {
+                qs.step = 0;
+            }
+            let step = qs.step;
+            let q = &questions[step];
+            let cur_other = self.question_other_input.read(cx).text();
+            let can_submit = qs.answer_for_step(q, step, &cur_other).is_some();
+            let opts_sel: Vec<bool> = q
+                .options
+                .iter()
+                .map(|o| qs.is_option_selected(step, &o.label, q.multi_select))
+                .collect();
+            (step, qs.other_active, can_submit, q.clone(), opts_sel)
+        };
+
+        let badge = if q_cur.header.is_empty() {
+            self.tr("Pergunta", "Question").to_string()
+        } else {
+            q_cur.header.clone()
+        };
+
+        let sid_skip = session_id.to_string();
+        let pid_skip = perm_id.clone();
+        let key_skip = q_key.clone();
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(5.))
+                            .bg(p.allow_all_bg)
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.allow_all_text)
+                            .child(badge),
+                    )
+                    .when(total > 1, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.text_subtle)
+                                .child(format!("{} / {}", step + 1, total)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("q-skip")
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(5.))
+                    .text_size(px(11.))
+                    .text_color(p.text_subtle)
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(p.bg_surface_elevated).text_color(p.text_primary))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(pid) = &pid_skip {
+                            let _ = this.cmd.send(BridgeCmd::RespondPermission {
+                                session_id: sid_skip.clone(),
+                                id: pid.clone(),
+                                decision: Decision::Deny,
+                                answers: None,
+                            });
+                        } else {
+                            this.question_state.borrow_mut().dismissed_key = Some(key_skip.clone());
+                        }
+                        this.question_state.borrow_mut().clear();
+                        this.question_other_input.update(cx, |t, cx| t.set_text("", cx));
+                        cx.notify();
+                    }))
+                    .child(self.tr("Ignorar", "Skip")),
+            );
+
+        let mut card = div()
+            .rounded(px(10.))
+            .bg(p.bg_surface)
+            .border_1()
+            .border_color(p.perm_border)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(header)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(p.text_primary)
+                    .child(q_cur.question.clone()),
+            );
+
+        let mut opts_col = div().flex().flex_col().gap_1p5();
+        for (oi, opt) in q_cur.options.iter().enumerate() {
+            let sel = opts_selected[oi];
+            let label = opt.label.clone();
+            let multi = q_cur.multi_select;
+            let marker = if multi {
+                if sel { "☑" } else { "☐" }
+            } else if sel {
+                "●"
+            } else {
+                "○"
+            };
+            opts_col = opts_col.child(
+                div()
+                    .id(("q-opt", oi))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px_2p5()
+                    .py_2()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if sel { p.perm_border } else { p.border_subtle })
+                    .bg(if sel { p.allow_all_bg } else { p.bg_surface_elevated })
+                    .cursor_pointer()
+                    .hover(move |st| st.border_color(p.border_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.question_state.borrow_mut().toggle_option(step, &label, multi);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(if sel { p.allow_all_text } else { p.text_subtle })
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(opt.label.clone()),
+                            )
+                            .when(!opt.description.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.text_muted)
+                                        .child(opt.description.clone()),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        let multi_other = q_cur.multi_select;
+        let other_marker = if multi_other {
+            if other_active { "☑" } else { "☐" }
+        } else if other_active {
+            "●"
+        } else {
+            "○"
+        };
+        opts_col = opts_col.child(
+            div()
+                .id("q-opt-other")
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if other_active { p.perm_border } else { p.border_subtle })
+                .bg(if other_active { p.allow_all_bg } else { p.bg_surface_elevated })
+                .cursor_pointer()
+                .hover(move |st| st.border_color(p.border_hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.question_state.borrow_mut().select_other(step, multi_other);
+                    let fh = this.question_other_input.read(cx).focus_handle(cx);
+                    window.focus(&fh);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(if other_active { p.allow_all_text } else { p.text_subtle })
+                        .child(other_marker),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.text_muted)
+                        .child(self.tr("Outro...", "Other...")),
+                ),
+        );
+
+        if other_active {
+            opts_col = opts_col.child(
+                div()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(7.))
+                    .bg(p.bg_base)
+                    .border_1()
+                    .border_color(p.border_hover)
+                    .child(self.question_other_input.clone()),
+            );
+        }
+
+        card = card.child(opts_col);
+
+        let sid_sub = session_id.to_string();
+        let pid_sub = perm_id;
+        let key_sub = q_key;
+        let qs_all = questions;
+        let is_last = step + 1 >= total;
+
+        let mut footer = div().flex().items_center().justify_between().pt_1();
+        if step > 0 {
+            footer = footer.child(btn_ghost("q-back", self.tr("Voltar", "Back"), true, p).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let cur_other = this.question_other_input.read(cx).text();
+                    let prev_other = {
+                        let mut qs = this.question_state.borrow_mut();
+                        qs.other_texts.insert(step, cur_other);
+                        qs.step = step.saturating_sub(1);
+                        qs.other_active = false;
+                        qs.other_texts.get(&qs.step).cloned().unwrap_or_default()
+                    };
+                    this.question_other_input.update(cx, |t, cx| t.set_text(&prev_other, cx));
+                    cx.notify();
+                },
+            )));
+        } else {
+            footer = footer.child(div());
+        }
+
+        let action_label = if is_last {
+            self.tr("Enviar resposta", "Submit answer")
+        } else {
+            self.tr("Proxima", "Next")
+        };
+
+        footer = footer.child(
+            div()
+                .id("q-submit")
+                .px_3()
+                .py_1p5()
+                .rounded(px(6.))
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .bg(if can_submit { p.text_primary } else { p.bg_surface_elevated })
+                .text_color(if can_submit { p.text_primary_fg } else { p.text_subtle })
+                .when(can_submit, |d| d.cursor_pointer())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !can_submit {
+                        return;
+                    }
+                    let cur_other = this.question_other_input.read(cx).text();
+                    if !is_last {
+                        let next_other = {
+                            let mut qs = this.question_state.borrow_mut();
+                            qs.other_texts.insert(step, cur_other);
+                            qs.step = step + 1;
+                            qs.other_active = false;
+                            qs.other_texts.get(&qs.step).cloned().unwrap_or_default()
+                        };
+                        this.question_other_input.update(cx, |t, cx| t.set_text(&next_other, cx));
+                        cx.notify();
+                        return;
+                    }
+
+                    if let Some(pid) = &pid_sub {
+                        let answers = this
+                            .question_state
+                            .borrow()
+                            .build_claude_answers(&qs_all, &cur_other);
+                        let _ = this.cmd.send(BridgeCmd::RespondPermission {
+                            session_id: sid_sub.clone(),
+                            id: pid.clone(),
+                            decision: Decision::Approve,
+                            answers: Some(answers),
+                        });
+                    } else {
+                        let answer = this
+                            .question_state
+                            .borrow()
+                            .answer_for_step(&qs_all[step], step, &cur_other);
+                        if let Some(ans) = answer {
+                            if let Some(sv) = this.state.borrow_mut().sessions.get_mut(&sid_sub) {
+                                sv.push_user(ans.clone());
+                            }
+                            let _ = this.cmd.send(BridgeCmd::Prompt {
+                                session_id: sid_sub.clone(),
+                                text: ans,
+                            });
+                            this.sync_list_len(true);
+                        }
+                        this.question_state.borrow_mut().dismissed_key = Some(key_sub.clone());
+                    }
+                    this.question_state.borrow_mut().clear();
+                    this.question_other_input.update(cx, |t, cx| t.set_text("", cx));
+                    cx.notify();
+                }))
+                .child(action_label),
+        );
+
+        card.child(footer)
     }
 
     fn render_modal(&self, p: Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {

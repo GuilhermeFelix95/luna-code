@@ -236,7 +236,22 @@ impl Client {
     }
 
     pub async fn permission_respond(&self, session_id: &str, id: &str, decision: Decision) -> Result<(), CallError> {
-        let p = PermissionRespondParams { session_id: session_id.into(), id: id.into(), decision };
+        self.permission_respond_with_answers(session_id, id, decision, None).await
+    }
+
+    pub async fn permission_respond_with_answers(
+        &self,
+        session_id: &str,
+        id: &str,
+        decision: Decision,
+        answers: Option<Value>,
+    ) -> Result<(), CallError> {
+        let p = PermissionRespondParams {
+            session_id: session_id.into(),
+            id: id.into(),
+            decision,
+            answers,
+        };
         self.call::<_, OkResult>(method::PERMISSION_RESPOND, &p).await.map(|_| ())
     }
 

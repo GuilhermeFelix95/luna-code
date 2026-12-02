@@ -152,3 +152,9 @@ Decidido nos dados (a tela depende de aprovação):
 ## Dúvidas abertas
 - Plano B: como cada adaptador distingue "CLI não retoma/`session_ref` inválido" de falha transitória (a verificar com fixtures reais; até lá, só o caso de CLI sem capacidade `resume` é seguro).
 - Mecanismo de `session.set_permission_mode` por CLI (Claude Code recebe o modo como argumento de lançamento; ACP/Codex a especificar) e mapeamento dos modos do Antigravity.
+
+## P7. Seletor de perguntas unificado da Luna
+- O seletor de perguntas pertence à **Luna** (exibido acima do composer no dock) e funciona em **qualquer CLI**:
+  - **Claude Code (`AskUserQuestion`):** mesmo quando `Permitir tudo` (`allow_all`) está ativo, ferramentas de sistema/arquivo/shell são auto-aprovadas no adaptador sem pedir permissão, mas `AskUserQuestion` **sempre** chega ao usuário com opções estruturadas (seleção única ou múltipla, paginação entre perguntas e opção `Outro...`) e responde via `permission.respond` com `answers`.
+  - **Outras CLIs (Codex, OpenCode, Antigravity ou texto do Claude):** quando o turno termina com uma pergunta acompanhada de opções numeradas ou por letras (`1.`, `2.` / `A.`, `B.`), o card da Luna aparece com as opções clicáveis + `Outro...` e envia a escolha selecionada como prompt da sessão.
+- O usuário pode clicar em **Ignorar** a qualquer momento para dispensar o seletor (ou negar a solicitação estruturada) e responder livremente no chat.
