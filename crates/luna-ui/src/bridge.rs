@@ -82,6 +82,12 @@ pub enum BridgeMsg {
         session_id: String,
     },
     EventsLagged,
+    /// `question.respond` falhou: destrava o envio da pergunta (respostas mantidas) e mostra o erro no banner.
+    QuestionRespondFailed {
+        session_id: String,
+        id: String,
+        error: String,
+    },
     Error(String),
 }
 
@@ -420,7 +426,7 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
         }
         BridgeCmd::RespondQuestion { session_id, id, outcome, answers } => {
             if let Err(e) = client.question_respond(&session_id, &id, outcome, answers).await {
-                let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
+                let _ = ui.send(BridgeMsg::QuestionRespondFailed { session_id, id, error: e.to_string() }).await;
             }
         }
         BridgeCmd::CloseSession { session_id } => {

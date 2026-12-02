@@ -1,18 +1,23 @@
-//! Seletor de perguntas unificado da Luna (funciona com `AskUserQuestion` do Claude e perguntas detectadas em qualquer CLI).
+//! Seletor de perguntas da Luna: lê `pending_question` (evento tipado `question_requested`).
+//! Estado por sessão e sem GPUI: a UI só lê e escreve por aqui.
 
-use luna_protocol::{api::QuestionAnswer, Event, Question, QuestionOption};
+use luna_protocol::{api::QuestionAnswer, Event, Question};
 use std::collections::{HashMap, HashSet};
 
 /// Mesmo formato de `question_requested` (contrato): a UI não tem tipo próprio de pergunta.
 pub type QuestionItem = Question;
 
-/// Decide se um evento do daemon zera o seletor. Só pergunta nova ou resolvida da sessão selecionada zera;
-/// evento de outra sessão não mexe no seletor da sessão ativa.
-pub fn zera_seletor_de_pergunta(event: &Event, evento_sid: &str, selecionada: Option<&str>) -> bool {
-    matches!(event, Event::QuestionRequested { .. } | Event::QuestionResolved { .. }) && selecionada == Some(evento_sid)
+/// Chave da pergunta no estado: muda com o `id` do `question_requested`.
+pub fn chave_da_pergunta(id: &str) -> String {
+    format!("q:{id}")
 }
 
-/// Estado por passo. Opções são guardadas por índice (base 0), que é o que vai para `question.respond`.
+/// Eventos que encerram a pergunta corrente da sessão do evento: pergunta nova, resolvida ou fim do turno.
+pub fn zera_seletor_de_pergunta(event: &Event) -> bool {
+    matches!(event, Event::QuestionRequested { .. } | Event::QuestionResolved { .. } | Event::TurnFinished { .. })
+}
+
+/// Estado do seletor de uma pergunta. Opções são guardadas por índice (base 0), que é o que vai para `question.respond`.
 #[derive(Default)]
 pub struct QuestionState {
     pub source_key: String,
@@ -22,50 +27,53 @@ pub struct QuestionState {
     pub other_texts: HashMap<usize, String>,
     /// Passos com "Outro..." ativo. Por passo: escolher "Outro" em um passo nao afeta os demais.
     pub other_active: HashSet<usize>,
-    pub dismissed_key: Option<String>,
+    /// Envio em curso, aguardando `question_resolved` ou erro do `question.respond`. Bloqueia novo envio.
+    pub submitted: bool,
 }
 
 impl QuestionState {
+    /// Pergunta diferente zera o estado; a mesma mantém passo, respostas e texto.
     pub fn sync_key(&mut self, key: &str) {
         if self.source_key != key {
-            self.source_key = key.to_string();
-            self.step = 0;
-            self.single_answers.clear();
-            self.multi_answers.clear();
-            self.other_texts.clear();
-            self.other_active.clear();
+            *self = Self { source_key: key.to_string(), ..Self::default() };
         }
-    }
-
-    pub fn clear(&mut self) {
-        self.source_key.clear();
-        self.step = 0;
-        self.single_answers.clear();
-        self.multi_answers.clear();
-        self.other_texts.clear();
-        self.other_active.clear();
     }
 
     pub fn is_other_active(&self, step: usize) -> bool {
         self.other_active.contains(&step)
     }
 
+    /// Guarda o texto de "Outro..." do passo atual.
+    pub fn guarda_outro(&mut self, texto: &str) {
+        self.other_texts.insert(self.step, texto.to_string());
+    }
+
+    /// Texto de "Outro..." guardado para o passo atual (vazio se não há).
+    pub fn texto_outro(&self) -> String {
+        self.other_texts.get(&self.step).cloned().unwrap_or_default()
+    }
+
     /// Avanca um passo guardando o texto de "Outro" do passo atual. Devolve o texto a exibir no novo passo.
     pub fn next_step(&mut self, current_other: &str) -> String {
-        self.other_texts.insert(self.step, current_other.to_string());
+        self.guarda_outro(current_other);
         self.step += 1;
-        self.restored_other()
+        self.texto_outro()
     }
 
     /// Volta um passo guardando o texto de "Outro" do passo atual. Devolve o texto a exibir no passo anterior.
     pub fn prev_step(&mut self, current_other: &str) -> String {
-        self.other_texts.insert(self.step, current_other.to_string());
+        self.guarda_outro(current_other);
         self.step = self.step.saturating_sub(1);
-        self.restored_other()
+        self.texto_outro()
     }
 
-    fn restored_other(&self) -> String {
-        self.other_texts.get(&self.step).cloned().unwrap_or_default()
+    /// Marca o envio. `false` se já há um envio aguardando resposta (clique duplo).
+    pub fn marca_envio(&mut self) -> bool {
+        if self.submitted {
+            return false;
+        }
+        self.submitted = true;
+        true
     }
 
     pub fn toggle_option(&mut self, step: usize, oi: usize, multi: bool) {
@@ -99,7 +107,7 @@ impl QuestionState {
         }
     }
 
-    /// Texto da resposta do passo, usado quando a resposta vai como prompt (pergunta detectada no texto).
+    /// Resposta do passo, ou `None` se o passo ainda não tem resposta (habilita o avanço).
     pub fn answer_for_step(&self, q: &QuestionItem, step: usize, current_other: &str) -> Option<String> {
         let custom = current_other.trim();
         if q.multi_select {
@@ -151,188 +159,252 @@ impl QuestionState {
     }
 }
 
-/// Detecta perguntas com opcoes numeradas ou por letras no final da resposta de qualquer CLI.
-pub fn detect_text_question(text: &str) -> Option<QuestionItem> {
-    let mut lines: Vec<&str> = Vec::new();
-    let mut in_fence = false;
-    for raw in text.lines() {
-        let trimmed = raw.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if !in_fence {
-            lines.push(trimmed);
-        }
-    }
-
-    // Procura de baixo para cima o ultimo bloco de opcoes (2..=6 opcoes) proximo ao fim da mensagem.
-    let mut non_empty_after = 0usize;
-    let mut opt_end: Option<usize> = None;
-    for idx in (0..lines.len()).rev() {
-        let l = lines[idx];
-        if l.is_empty() {
-            continue;
-        }
-        if parse_option_marker(l).is_some() {
-            opt_end = Some(idx);
-            break;
-        }
-        non_empty_after += 1;
-        if non_empty_after > 2 {
-            return None;
-        }
-    }
-    let end_idx = opt_end?;
-
-    let mut raw_opts: Vec<(usize, String)> = Vec::new();
-    let mut idx = end_idx;
-    loop {
-        let l = lines[idx];
-        if l.is_empty() {
-            if idx == 0 {
-                break;
-            }
-            idx -= 1;
-            continue;
-        }
-        if let Some((num, body)) = parse_option_marker(l) {
-            raw_opts.push((num, body));
-            if idx == 0 {
-                break;
-            }
-            idx -= 1;
-        } else {
-            break;
-        }
-    }
-    raw_opts.reverse();
-
-    if !(2..=6).contains(&raw_opts.len()) {
-        return None;
-    }
-    // Exige sequencia 1, 2, ... (ou A, B, ... normalizados para 1, 2, ...).
-    for (pos, (num, _)) in raw_opts.iter().enumerate() {
-        if *num != pos + 1 {
-            return None;
-        }
-    }
-
-    // Linha de pergunta antes ou logo depois do bloco de opcoes.
-    let before_q = (0..=idx)
-        .rev()
-        .find(|&i| !lines[i].is_empty() && parse_option_marker(lines[i]).is_none())
-        .map(|i| lines[i]);
-    let after_q = ((end_idx + 1)..lines.len())
-        .find(|&i| !lines[i].is_empty())
-        .map(|i| lines[i]);
-
-    let question_line = match (before_q, after_q) {
-        (_, Some(a)) if a.contains('?') => a,
-        (Some(b), _) if b.contains('?') => b,
-        _ => return None,
-    };
-
-    let options = raw_opts
-        .into_iter()
-        .map(|(_, body)| split_label_desc(&body))
-        .collect();
-
-    Some(QuestionItem {
-        question: clean_md(question_line),
-        header: String::new(),
-        multi_select: false,
-        options,
-    })
+/// Estado do seletor por sessão. Trocar de sessão não perde o que o usuário já escolheu.
+#[derive(Default)]
+pub struct QuestionStates {
+    por_sessao: HashMap<String, QuestionState>,
 }
 
-fn parse_option_marker(line: &str) -> Option<(usize, String)> {
-    let bytes = line.as_bytes();
-    if bytes.len() < 3 {
-        return None;
+impl QuestionStates {
+    /// Estado da sessão para a pergunta `key`. Pergunta diferente zera só o estado dessa sessão.
+    pub fn para(&mut self, sid: &str, key: &str) -> &mut QuestionState {
+        let st = self.por_sessao.entry(sid.to_string()).or_default();
+        st.sync_key(key);
+        st
     }
-    // `1. texto` ou `1) texto`
-    if bytes[0].is_ascii_digit() && (bytes[1] == b'.' || bytes[1] == b')') && bytes[2] == b' ' {
-        let n = (bytes[0] - b'0') as usize;
-        if n >= 1 {
-            return Some((n, line[3..].trim().to_string()));
-        }
-    }
-    // `A. texto`, `A) texto`, `a) texto`
-    if bytes[0].is_ascii_alphabetic() && (bytes[1] == b'.' || bytes[1] == b')') && bytes[2] == b' ' {
-        let upper = bytes[0].to_ascii_uppercase();
-        if (b'A'..=b'F').contains(&upper) {
-            let n = (upper - b'A' + 1) as usize;
-            return Some((n, line[3..].trim().to_string()));
-        }
-    }
-    None
-}
 
-fn split_label_desc(body: &str) -> QuestionOption {
-    let cleaned = clean_md(body);
-    for sep in [" — ", " - ", ": "] {
-        if let Some((left, right)) = cleaned.split_once(sep) {
-            let l = left.trim();
-            let r = right.trim();
-            if !l.is_empty() && l.chars().count() <= 60 && !r.is_empty() {
-                return QuestionOption {
-                    label: l.to_string(),
-                    description: r.to_string(),
-                };
-            }
+    /// Aplica um evento do daemon: zera só o estado da sessão do evento. Devolve `true` se zerou.
+    /// `question_requested` zera só com id novo; `question_resolved` só se for da pergunta atual da sessão.
+    pub fn aplica_evento(&mut self, sid: &str, event: &Event) -> bool {
+        let zera = match event {
+            Event::QuestionRequested { id, .. } => !self.e_pergunta_atual(sid, id),
+            Event::QuestionResolved { id, .. } => self.e_pergunta_atual(sid, id),
+            _ => zera_seletor_de_pergunta(event),
+        };
+        if zera {
+            self.esquece(sid);
+        }
+        zera
+    }
+
+    fn e_pergunta_atual(&self, sid: &str, id: &str) -> bool {
+        self.por_sessao.get(sid).is_some_and(|st| st.source_key == chave_da_pergunta(id))
+    }
+
+    /// Descarta o estado de uma sessão (fechada ou zerada).
+    pub fn esquece(&mut self, sid: &str) {
+        self.por_sessao.remove(sid);
+    }
+
+    /// Troca a sessão exibida: guarda o texto vivo de "Outro..." na sessão que sai e devolve o texto da que entra.
+    pub fn troca_sessao(&mut self, de: Option<&str>, texto_vivo: &str, para: Option<&str>) -> String {
+        if let Some(st) = de.and_then(|sid| self.por_sessao.get_mut(sid)) {
+            st.guarda_outro(texto_vivo);
+        }
+        para.and_then(|sid| self.por_sessao.get(sid)).map(QuestionState::texto_outro).unwrap_or_default()
+    }
+
+    /// Marca o envio da pergunta. `false` se já há um envio aguardando resposta.
+    pub fn marca_envio(&mut self, sid: &str, key: &str) -> bool {
+        self.para(sid, key).marca_envio()
+    }
+
+    /// Destrava o envio após erro do `question.respond`, mantendo as respostas para nova tentativa.
+    pub fn destrava_envio(&mut self, sid: &str, key: &str) {
+        if let Some(st) = self.por_sessao.get_mut(sid).filter(|st| st.source_key == key) {
+            st.submitted = false;
         }
     }
-    QuestionOption {
-        label: cleaned,
-        description: String::new(),
-    }
-}
-
-fn clean_md(s: &str) -> String {
-    s.replace("**", "").replace('`', "").trim().to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use luna_protocol::QuestionOutcome;
+    use luna_protocol::{QuestionOption, QuestionOutcome, State};
 
-    /// Evento de pergunta de outra sessao nao zera o seletor da sessao ativa.
-    #[test]
-    fn evento_de_pergunta_de_outra_sessao_nao_zera_o_seletor() {
-        let pedido = Event::QuestionRequested { id: "q1".into(), questions: vec![] };
-        let resolvido = Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Answered };
-        assert!(!zera_seletor_de_pergunta(&pedido, "outra", Some("ativa")));
-        assert!(!zera_seletor_de_pergunta(&resolvido, "outra", Some("ativa")));
-        assert!(!zera_seletor_de_pergunta(&pedido, "ativa", None), "sem sessao selecionada nao ha seletor");
+    fn pedido(id: &str) -> Event {
+        Event::QuestionRequested { id: id.into(), questions: vec![] }
     }
 
-    /// Pergunta nova ou resolvida da sessao selecionada zera o seletor; outros eventos nao.
+    fn resolvido(id: &str) -> Event {
+        Event::QuestionResolved { id: id.into(), outcome: QuestionOutcome::Answered }
+    }
+
+    fn fim_do_turno() -> Event {
+        Event::TurnFinished { ok: true, error: None }
+    }
+
+    fn status() -> Event {
+        Event::Status { state: State::Idle, detail: None }
+    }
+
+    /// Pergunta nova, resolvida ou fim do turno zeram; status comum não.
     #[test]
-    fn evento_de_pergunta_da_sessao_ativa_zera_o_seletor() {
-        let pedido = Event::QuestionRequested { id: "q1".into(), questions: vec![] };
-        let resolvido = Event::QuestionResolved { id: "q1".into(), outcome: QuestionOutcome::Answered };
-        assert!(zera_seletor_de_pergunta(&pedido, "ativa", Some("ativa")));
-        assert!(zera_seletor_de_pergunta(&resolvido, "ativa", Some("ativa")));
-        let fim = Event::TurnFinished { ok: true, error: None };
-        assert!(!zera_seletor_de_pergunta(&fim, "ativa", Some("ativa")));
+    fn zera_seletor_so_em_pergunta_nova_resolvida_ou_fim_do_turno() {
+        assert!(zera_seletor_de_pergunta(&pedido("q1")));
+        assert!(zera_seletor_de_pergunta(&resolvido("q1")));
+        assert!(zera_seletor_de_pergunta(&fim_do_turno()));
+        assert!(!zera_seletor_de_pergunta(&status()));
+    }
+
+    /// Estados de sessões diferentes são independentes.
+    #[test]
+    fn estados_sao_independentes_por_sessao() {
+        let mut st = QuestionStates::default();
+        st.para("a", "q:1").toggle_option(0, 1, false);
+        assert!(st.para("a", "q:1").is_option_selected(0, 1, false));
+        assert!(!st.para("b", "q:1").is_option_selected(0, 1, false));
+    }
+
+    /// Trocar de sessão e voltar restaura passo, seleções e texto de "Outro...".
+    #[test]
+    fn trocar_de_sessao_e_voltar_restaura_passo_selecoes_e_outro() {
+        let qs = duas_perguntas();
+        let mut st = QuestionStates::default();
+        st.para("a", "q:1").toggle_option(0, 0, false);
+        st.para("a", "q:1").next_step("");
+        st.para("a", "q:1").select_other(1, false);
+        // Sai de "a" com o texto do campo; "b" não tem estado, então o campo entra vazio.
+        assert_eq!(st.troca_sessao(Some("a"), "rascunho", Some("b")), "");
+        // Volta para "a": o texto volta junto com o passo e "Outro..." ativo.
+        assert_eq!(st.troca_sessao(Some("b"), "", Some("a")), "rascunho");
+        let a = st.para("a", "q:1");
+        assert_eq!(a.step, 1);
+        assert!(a.is_other_active(1));
+        assert_eq!(a.build_answers(&qs, "rascunho"), vec![resposta(&[0], None), resposta(&[], Some("rascunho"))]);
+    }
+
+    /// Evento de pergunta resolvida ou fim do turno zera só a sessão do evento; status não zera nada.
+    #[test]
+    fn evento_zera_so_o_estado_da_sessao_do_evento() {
+        let mut st = QuestionStates::default();
+        st.para("a", "q:1").toggle_option(0, 0, false);
+        st.para("b", "q:1").toggle_option(0, 1, false);
+        assert!(st.aplica_evento("a", &resolvido("1")));
+        assert!(!st.para("a", "q:1").is_option_selected(0, 0, false), "a zerou");
+        assert!(st.para("b", "q:1").is_option_selected(0, 1, false), "b intacta");
+        assert!(st.aplica_evento("b", &fim_do_turno()));
+        assert!(!st.para("b", "q:1").is_option_selected(0, 1, false));
+        assert!(!st.aplica_evento("b", &status()));
+    }
+
+    /// Pergunta nova em uma sessão não mexe no estado da outra (evento de outra sessão não zera a ativa).
+    #[test]
+    fn pergunta_nova_de_outra_sessao_nao_zera_a_ativa() {
+        let mut st = QuestionStates::default();
+        st.para("ativa", "q:1").toggle_option(0, 0, false);
+        assert!(st.aplica_evento("outra", &pedido("2")));
+        assert!(st.para("ativa", "q:1").is_option_selected(0, 0, false));
+    }
+
+    /// Pergunta com id novo zera o passo e as respostas da sessão (chave diferente).
+    #[test]
+    fn chave_nova_zera_so_a_sessao_dela() {
+        let mut st = QuestionStates::default();
+        st.para("a", "q:1").next_step("");
+        st.para("b", "q:1").next_step("");
+        assert_eq!(st.para("a", "q:2").step, 0);
+        assert_eq!(st.para("b", "q:1").step, 1);
+    }
+
+    /// Clique duplo: o segundo envio é ignorado enquanto aguarda resposta.
+    #[test]
+    fn segundo_envio_enquanto_aguarda_e_ignorado() {
+        let mut st = QuestionStates::default();
+        assert!(st.marca_envio("a", "q:1"));
+        assert!(!st.marca_envio("a", "q:1"));
+    }
+
+    /// Envio -> erro do `question.respond` -> destrava: respostas mantidas e nova tentativa permitida.
+    #[test]
+    fn envio_com_erro_destrava_e_mantem_respostas() {
+        let qs = duas_perguntas();
+        let mut st = QuestionStates::default();
+        st.para("a", "q:1").toggle_option(0, 0, false);
+        assert!(st.marca_envio("a", "q:1"));
+        st.destrava_envio("a", "q:1");
+        assert_eq!(st.para("a", "q:1").build_answers(&qs, ""), vec![resposta(&[0], None), resposta(&[], None)]);
+        assert!(st.marca_envio("a", "q:1"), "nova tentativa");
+    }
+
+    /// Destravar com outra chave (pergunta diferente) não mexe no envio corrente.
+    #[test]
+    fn destrava_de_outra_pergunta_nao_destrava() {
+        let mut st = QuestionStates::default();
+        assert!(st.marca_envio("a", "q:1"));
+        st.destrava_envio("a", "q:2");
+        assert!(!st.marca_envio("a", "q:1"));
+    }
+
+    /// Envio -> `question_resolved`: o estado da sessão some e a próxima pergunta envia normalmente.
+    #[test]
+    fn envio_resolvido_limpa_a_sessao() {
+        let mut st = QuestionStates::default();
+        st.para("a", "q:1").toggle_option(0, 0, false);
+        assert!(st.marca_envio("a", "q:1"));
+        assert!(st.aplica_evento("a", &resolvido("1")));
+        assert!(!st.para("a", "q:1").is_option_selected(0, 0, false));
+        assert!(st.marca_envio("a", "q:1"), "pergunta seguinte envia");
     }
 
     #[test]
-    fn detects_numbered_question_from_any_cli() {
-        let text = "Antes de continuar, qual abordagem voce prefere?\n\n1. **SQLite local** — mais rapido para desktop\n2. **PostgreSQL** — melhor para multiusuario\n";
-        let q = detect_text_question(text).expect("should detect question");
-        assert_eq!(q.question, "Antes de continuar, qual abordagem voce prefere?");
-        assert_eq!(q.options.len(), 2);
-        assert_eq!(q.options[0].label, "SQLite local");
-        assert_eq!(q.options[0].description, "mais rapido para desktop");
+    fn fim_do_turno_com_envio_pendente_libera_a_sessao() {
+        let mut st = QuestionStates::default();
+        assert!(st.marca_envio("a", "q:1"));
+        assert!(st.aplica_evento("a", &fim_do_turno()));
+        assert!(st.marca_envio("a", "q:1"));
     }
 
+    /// `question_resolved` atrasado de outra pergunta (q1) não zera a pergunta atual (q2) nem o envio em curso.
     #[test]
-    fn ignores_numbered_list_without_question_mark() {
-        let text = "Alteracoes concluidas:\n1. Atualizei Cargo.toml\n2. Rodei os testes\n";
-        assert!(detect_text_question(text).is_none());
+    fn resolvido_atrasado_de_outra_pergunta_preserva_envio_e_respostas() {
+        let mut st = QuestionStates::default();
+        st.para("a", "q:2").toggle_option(0, 0, false);
+        assert!(st.marca_envio("a", "q:2"));
+        assert!(!st.aplica_evento("a", &resolvido("1")));
+        assert!(st.para("a", "q:2").submitted);
+        assert!(st.para("a", "q:2").is_option_selected(0, 0, false));
+    }
+
+    /// `question_resolved` da pergunta atual (q2) limpa a sessão.
+    #[test]
+    fn resolvido_da_pergunta_atual_limpa_a_sessao() {
+        let mut st = QuestionStates::default();
+        st.para("a", "q:2").toggle_option(0, 0, false);
+        assert!(st.marca_envio("a", "q:2"));
+        assert!(st.aplica_evento("a", &resolvido("2")));
+        assert!(!st.para("a", "q:2").submitted);
+        assert!(!st.para("a", "q:2").is_option_selected(0, 0, false));
+    }
+
+    /// `question_requested` repetido com o mesmo id (replay/reenvio) não apaga seleções nem o envio em curso.
+    #[test]
+    fn requested_repetido_com_mesmo_id_preserva_selecoes_e_envio() {
+        let mut st = QuestionStates::default();
+        st.para("a", "q:1").toggle_option(0, 0, false);
+        assert!(st.marca_envio("a", "q:1"));
+        assert!(!st.aplica_evento("a", &pedido("1")));
+        assert!(st.para("a", "q:1").submitted);
+        assert!(st.para("a", "q:1").is_option_selected(0, 0, false));
+    }
+
+    /// `question_requested` com id novo na mesma sessão zera a seleção anterior.
+    #[test]
+    fn requested_com_id_novo_zera_a_sessao() {
+        let mut st = QuestionStates::default();
+        st.para("a", "q:1").toggle_option(0, 0, false);
+        assert!(st.aplica_evento("a", &pedido("2")));
+        assert!(!st.para("a", "q:2").is_option_selected(0, 0, false));
+    }
+
+    /// Plano B descarta o estado da sessão antiga; a troca de texto depois não o recria.
+    #[test]
+    fn sessao_substituida_nao_recria_estado_orfao() {
+        let mut st = QuestionStates::default();
+        st.para("old", "q:1").toggle_option(0, 0, false);
+        st.esquece("old");
+        assert_eq!(st.troca_sessao(Some("old"), "texto vivo", Some("new")), "");
+        assert!(!st.por_sessao.contains_key("old"));
     }
 
     fn item(q: &str, multi: bool, labels: &[&str]) -> QuestionItem {
