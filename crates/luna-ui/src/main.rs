@@ -1967,7 +1967,7 @@ impl LunaApp {
                                         cx.notify();
                                     }))
                                     .child(icon("icons/settings.svg", px(13.), p.text_muted))
-                                    .child(self.tr("Configuracoes", "Settings")),
+                                    .child(self.tr("Configurações", "Settings")),
                             )
                             .child(
                                 div()
@@ -4172,9 +4172,13 @@ impl LunaApp {
                     self.painel_notificacoes(p, cx)
                 };
 
+                // Notificações tem mais conteúdo (2 chaves + teste): altura maior, limitada a 90% da janela,
+                // e o corpo rola quando ainda assim não couber (o botão Testar não pode ficar cortado).
+                let card_h = if is_notify { 470. } else { 340. };
                 let card = div()
                     .w(px(560.))
-                    .h(px(340.))
+                    .h(px(card_h))
+                    .max_h(gpui::relative(0.9))
                     .bg(p.bg_surface)
                     .border_1()
                     .border_color(p.border_hover)
@@ -4207,7 +4211,7 @@ impl LunaApp {
                                         },
                                     ))),
                             )
-                            .child(panel_body),
+                            .child(div().id("settings-body").flex_1().min_h_0().overflow_y_scroll().child(panel_body)),
                     );
 
                 Some(div().absolute().inset_0().bg(p.modal_backdrop).flex().items_center().justify_center().child(card))

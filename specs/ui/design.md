@@ -554,6 +554,7 @@ Documenta o card como está em `crates/luna-ui/src/question_card.rs` e `render_q
 2. **N-P2 Ícone do item `Notificações`:** falta decidir se o item leva um ícone (e qual).
 3. **N-P3 Legenda da pré-visualização (†):** não implementada, porque a pré-visualização do mockup também não é (instrução do PR).
 4. **N-P4 Verificação na GUI:** a seção de Configurações (chaves, grupo, Testar, 150 px, resultado) não foi vista rodando. Toast, som e ícone do topo foram confirmados no spike, não no app.
+5. **N-P4 (resolvida pelo teste de GUI de 2026-12-02):** a altura fixa de 340 px cortava o botão Testar. O modal de Configurações usa 470 px na seção Notificações (340 px nas demais), limitado a 90% da janela, e o corpo rola quando não couber. "Configuracoes" do rodapé da sidebar ganhou o acento (Decisões 15).
 5. **N-P5 Linha 2 sem sessão:** o Testar sem sessão selecionada manda a linha 2 vazia (N3). Falta confirmar.
 
 ## P14. Balão de cotas
