@@ -9,7 +9,7 @@ use crate::{
     tokens::Palette,
     LunaApp,
 };
-use gpui::{div, prelude::*, px, Context, FontWeight, KeyDownEvent};
+use gpui::{div, prelude::*, px, Context, FontWeight};
 
 impl LunaApp {
     /// Modal de descarte, se houver alvo armado. Cobre a janela com o fundo escurecido.
@@ -33,11 +33,6 @@ impl LunaApp {
             .flex()
             .flex_col()
             .gap_3()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "enter" {
-                    this.confirma_descarte_git(cx);
-                }
-            }))
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text_primary).child(texto.titulo))
             .child(div().text_xs().text_color(p.text_muted).child(texto.descricao))
             .child(

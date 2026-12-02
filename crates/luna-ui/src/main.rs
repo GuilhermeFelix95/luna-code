@@ -1436,6 +1436,12 @@ impl Render for LunaApp {
             .on_action(cx.listener(Self::close_overlays))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::on_save_file))
+            // Enter confirma o modal de descarte do Git (G2.25); o foco fica no root ao armar.
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "enter" && this.git_state.confirmacao.alvo().is_some() {
+                    this.confirma_descarte_git(cx);
+                }
+            }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
                 if let Some((start_x, start_w)) = this.right_drag {
                     let cur_x: f32 = ev.position.x.into();
