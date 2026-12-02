@@ -1417,7 +1417,15 @@ impl LunaApp {
 
         // P2: Cabecalho com uma aba por sessao do workspace ativo + '+' fixo a direita
         let space_sessions = st.sessions_in_active_workspace();
-        let mut tabs_left = div().id("tabs-strip").flex().items_center().gap_1().flex_1().min_w_0().overflow_x_hidden();
+        let mut tabs_left = div()
+            .id("tabs-strip")
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .scrollbar_width(px(4.));
         for s in space_sessions {
             let is_act = selected.is_some_and(|cur| cur.info.session_id == s.info.session_id);
             let is_inactive = s.is_inactive();
