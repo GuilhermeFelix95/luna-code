@@ -1,0 +1,510 @@
+//! Sidebar direita: rail de icones (44 px) + painel expansivel (Arquivos, Git, Terminal).
+
+use crate::{
+    icons::icon,
+    prefs::Lang,
+    tokens::Palette,
+    LunaApp,
+};
+use gpui::{div, prelude::*, px, rgba, Context, SharedString};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RightTab {
+    Files,
+    Git,
+    Terminal,
+}
+
+impl LunaApp {
+    pub(crate) fn sync_right_workspace(&mut self) {
+        let root = self
+            .state
+            .borrow()
+            .active_workspace()
+            .map(|w| std::path::PathBuf::from(&w.info.path));
+        self.files_state.sync_root(root.as_deref());
+        self.git_state.sync_root(root.as_deref());
+    }
+
+    pub(crate) fn render_right_rail(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let has_git_changes = self.git_state.is_repo && !self.git_state.files.is_empty();
+        div()
+            .flex_none()
+            .w(px(44.))
+            .h_full()
+            .bg(p.bg_surface)
+            .border_l_1()
+            .border_color(p.border_subtle)
+            .py_2p5()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .child(rail_btn("right-files", "icons/folder.svg", self.right_tab == Some(RightTab::Files), false, p).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_right_tab(RightTab::Files, cx);
+                }),
+            ))
+            .child(
+                rail_btn(
+                    "right-git",
+                    "icons/git.svg",
+                    self.right_tab == Some(RightTab::Git),
+                    has_git_changes,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_right_tab(RightTab::Git, cx);
+                })),
+            )
+            .child(
+                rail_btn("right-term", "icons/terminal.svg", self.right_tab == Some(RightTab::Terminal), false, p).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_right_tab(RightTab::Terminal, cx);
+                    }),
+                ),
+            )
+    }
+
+    fn toggle_right_tab(&mut self, tab: RightTab, cx: &mut Context<Self>) {
+        if self.right_tab == Some(tab) {
+            self.right_tab = None;
+        } else {
+            self.sync_right_workspace();
+            match tab {
+                RightTab::Files => self.files_state.refresh(),
+                RightTab::Git => self.git_state.refresh(),
+                RightTab::Terminal => {}
+            }
+            self.right_tab = Some(tab);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn render_right_panel(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let tab = self.right_tab?;
+        self.sync_right_workspace();
+
+        let (title, sub) = match tab {
+            RightTab::Files => (
+                match self.prefs.lang {
+                    Lang::PtBr => "Arquivos",
+                    Lang::En => "Files",
+                },
+                self.files_state
+                    .root
+                    .as_ref()
+                    .and_then(|r| r.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "—".into()),
+            ),
+            RightTab::Git => (
+                "Git",
+                if self.git_state.is_repo {
+                    format!("{} · {}", self.git_state.branch, self.git_state.files.len())
+                } else {
+                    match self.prefs.lang {
+                        Lang::PtBr => "Sem repositório".into(),
+                        Lang::En => "Not a git repo".into(),
+                    }
+                },
+            ),
+            RightTab::Terminal => ("Terminal", "shell".into()),
+        };
+
+        let header = div()
+            .flex_none()
+            .h(px(44.))
+            .px_3()
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().text_xs().text_color(p.text_primary).child(title))
+                    .child(div().min_w_0().truncate().text_xs().text_color(p.text_subtle).child(sub)),
+            )
+            .child(
+                div()
+                    .id("right-refresh")
+                    .flex_none()
+                    .size(px(24.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.bg_surface_elevated))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sync_right_workspace();
+                        match tab {
+                            RightTab::Files => this.files_state.refresh(),
+                            RightTab::Git => this.git_state.refresh(),
+                            RightTab::Terminal => {}
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon("icons/refresh.svg", px(13.), p.text_muted)),
+            );
+
+        let body = match tab {
+            RightTab::Files => self.render_files_body(p, cx),
+            RightTab::Git => self.render_git_body(p, cx),
+            RightTab::Terminal => div()
+                .flex_1()
+                .p_3()
+                .text_xs()
+                .text_color(p.text_subtle)
+                .child("Terminal interativo em breve (PR 5)."),
+        };
+
+        Some(
+            div()
+                .flex_none()
+                .w(px(320.))
+                .h_full()
+                .bg(p.bg_surface)
+                .border_l_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(body),
+        )
+    }
+
+    fn render_files_body(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let mut tree = div()
+            .id("right-files-tree")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_1p5()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+
+        if let Some(err) = &self.files_state.error {
+            tree = tree.child(div().p_2().text_xs().text_color(p.text_subtle).child(err.clone()));
+        } else if self.files_state.entries.is_empty() {
+            tree = tree.child(div().p_2().text_xs().text_color(p.text_subtle).child("Pasta vazia."));
+        } else {
+            for (idx, entry) in self.files_state.entries.iter().enumerate() {
+                let is_sel = self.files_state.selected.as_ref() == Some(&entry.path);
+                let path = entry.path.clone();
+                let is_dir = entry.is_dir;
+                let prefix = if is_dir {
+                    if entry.expanded { "▾ " } else { "▸ " }
+                } else {
+                    "  "
+                };
+                let label = format!("{prefix}{}", entry.name);
+                let indent = px(8. + (entry.depth as f32) * 14.);
+
+                tree = tree.child(
+                    div()
+                        .id(("file-entry", idx))
+                        .w_full()
+                        .pl(indent)
+                        .pr_2()
+                        .py_1()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if is_sel || is_dir { p.text_primary } else { p.text_muted })
+                        .when(is_sel, |d| d.bg(p.bg_surface_elevated))
+                        .hover(move |s| s.bg(p.bg_surface_elevated).text_color(p.text_primary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_dir {
+                                this.files_state.toggle_dir(&path);
+                            } else {
+                                this.files_state.select_file(&path);
+                            }
+                            cx.notify();
+                        }))
+                        .child(div().min_w_0().truncate().child(label)),
+                );
+            }
+        }
+
+        let mut col = div().flex_1().min_h_0().flex().flex_col().child(tree);
+        if let Some(preview) = &self.files_state.preview {
+            let fname = self
+                .files_state
+                .selected
+                .as_ref()
+                .and_then(|s| s.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            col = col.child(
+                div()
+                    .flex_none()
+                    .h(px(210.))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .bg(p.bg_code_block)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_2p5()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(p.border_subtle)
+                            .text_xs()
+                            .text_color(p.text_subtle)
+                            .child(fname),
+                    )
+                    .child(
+                        div()
+                            .id("file-preview-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_2p5()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(preview.clone()),
+                    ),
+            );
+        }
+        col
+    }
+
+    fn render_git_body(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        if !self.git_state.is_repo {
+            return div()
+                .flex_1()
+                .p_3()
+                .text_xs()
+                .text_color(p.text_subtle)
+                .child("Este workspace não é um repositório Git.");
+        }
+
+        let mut list_box = div()
+            .id("right-git-files")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_1p5()
+            .flex()
+            .flex_col()
+            .gap_0p5();
+
+        if self.git_state.files.is_empty() {
+            list_box = list_box.child(div().p_2().text_xs().text_color(p.text_subtle).child("Nenhuma alteração pendente."));
+        } else {
+            for (idx, f) in self.git_state.files.iter().enumerate() {
+                let is_sel = self
+                    .git_state
+                    .selected
+                    .as_ref()
+                    .is_some_and(|(sp, ss)| sp == &f.path && *ss == f.staged);
+                let path_sel = f.path.clone();
+                let staged = f.staged;
+                let path_stage = f.path.clone();
+                let badge_col = match f.code.as_str() {
+                    "A" | "?" => p.status_idle,
+                    "D" => p.status_error,
+                    _ => p.status_working,
+                };
+                let stage_lbl = if staged { "−" } else { "+" };
+
+                list_box = list_box.child(
+                    div()
+                        .id(("git-file", idx))
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .text_xs()
+                        .when(is_sel, |d| d.bg(p.bg_surface_elevated))
+                        .hover(move |s| s.bg(p.bg_surface_elevated))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.git_state.select_file(&path_sel, staged);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(if is_sel { p.text_primary } else { p.text_muted })
+                                .child(f.path.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(badge_col)
+                                        .child(if staged { format!("{}·S", f.code) } else { f.code.clone() }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("git-stage-btn", idx))
+                                        .px_1p5()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(p.border_subtle)
+                                        .text_color(p.text_muted)
+                                        .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.git_state.toggle_stage(&path_stage, staged);
+                                            cx.notify();
+                                        }))
+                                        .child(stage_lbl),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let mut col = div().flex_1().min_h_0().flex().flex_col().child(list_box);
+
+        if !self.git_state.diff_lines.is_empty() {
+            let mut diff_box = div()
+                .id("git-diff-scroll")
+                .flex_none()
+                .h(px(170.))
+                .overflow_y_scroll()
+                .border_t_1()
+                .border_color(p.border_subtle)
+                .bg(p.bg_code_block)
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_0p5();
+            for line in &self.git_state.diff_lines {
+                let lc = if line.starts_with('+') && !line.starts_with("+++") {
+                    p.status_idle
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    p.status_error
+                } else if line.starts_with("@@") {
+                    p.text_bold_accent
+                } else {
+                    p.text_subtle
+                };
+                diff_box = diff_box.child(div().text_xs().text_color(lc).child(line.clone()));
+            }
+            col = col.child(diff_box);
+        }
+
+        let mut footer = div()
+            .flex_none()
+            .p_2()
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .gap_1p5();
+        if let Some(fb) = &self.git_state.feedback {
+            footer = footer.child(div().text_xs().text_color(p.text_muted).child(fb.clone()));
+        }
+        footer = footer.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(p.bg_base)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .child(self.git_commit_input.clone()),
+                )
+                .child(
+                    div()
+                        .id("git-stage-all")
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.git_state.stage_all();
+                            cx.notify();
+                        }))
+                        .child("+All"),
+                )
+                .child(
+                    div()
+                        .id("git-commit-btn")
+                        .flex_none()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(p.text_primary)
+                        .text_color(p.text_primary_fg)
+                        .text_xs()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let msg = this.git_commit_input.read(cx).text().to_string();
+                            if this.git_state.commit(&msg) {
+                                this.git_commit_input.update(cx, |inp, cx| inp.set_text("", cx));
+                            }
+                            cx.notify();
+                        }))
+                        .child("Commit"),
+                ),
+        );
+
+        col.child(footer)
+    }
+}
+
+fn rail_btn(id: &'static str, icon_path: &'static str, active: bool, badge: bool, p: Palette) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(id))
+        .relative()
+        .size(px(30.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(if active { p.border_hover } else { rgba(0x00000000).into() })
+        .bg(if active { p.bg_surface_elevated } else { rgba(0x00000000).into() })
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.bg_surface_elevated))
+        .child(icon(icon_path, px(15.), if active { p.text_primary } else { p.text_muted }))
+        .when(badge, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .right(px(3.))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(p.status_working),
+            )
+        })
+}

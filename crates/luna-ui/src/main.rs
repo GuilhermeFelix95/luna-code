@@ -4,16 +4,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod files;
+mod git_panel;
 mod icons;
 mod markdown;
 mod models;
 mod prefs;
+mod right_sidebar;
 mod state;
 mod tab_beam;
 mod text_input;
 mod tokens;
 
 use bridge::{spawn_bridge, BridgeCmd, BridgeMsg, CLIS};
+use files::FilesState;
+use git_panel::GitState;
 use gpui::{
     actions, div, list, prelude::*, px, rgb, rgba, size, App, Application, AsyncApp, Bounds, Context, Entity, FocusHandle,
     Focusable, KeyBinding, ListAlignment, ListState, PathPromptOptions, SharedString, TitlebarOptions, WeakEntity, Window,
@@ -26,6 +31,7 @@ use luna_protocol::{
 };
 use models::{CliErrorInfo, ModelsState};
 use prefs::{Lang, UserPrefs};
+use right_sidebar::RightTab;
 use state::{AppState, ChatItem, ItemKind, SessionView};
 use std::{
     cell::RefCell,
@@ -70,10 +76,14 @@ struct LunaApp {
     composer: Entity<TextInput>,
     search_input: Entity<TextInput>,
     rename_input: Entity<TextInput>,
+    git_commit_input: Entity<TextInput>,
     rename_target: Option<String>,
     modal: Modal,
     settings_section: SettingsSection,
     popover: Popover,
+    right_tab: Option<RightTab>,
+    files_state: FilesState,
+    git_state: GitState,
     new_cli: &'static str,
     new_session_error: Option<CliErrorInfo>,
     creating_session: bool,
@@ -107,6 +117,11 @@ impl LunaApp {
             t.set_text_color(text_col, cx);
             t
         });
+        let git_commit_input = cx.new(|cx| {
+            let mut t = TextInput::new(cx, "Mensagem de commit...");
+            t.set_text_color(text_col, cx);
+            t
+        });
 
         cx.subscribe(&composer, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
             this.send_prompt(ev.0.clone(), cx);
@@ -136,10 +151,14 @@ impl LunaApp {
             composer,
             search_input,
             rename_input,
+            git_commit_input,
             rename_target: None,
             modal: Modal::None,
             settings_section: SettingsSection::Themes,
             popover: Popover::None,
+            right_tab: None,
+            files_state: FilesState::default(),
+            git_state: GitState::default(),
             new_cli: "claude",
             new_session_error: None,
             creating_session: false,
@@ -165,6 +184,7 @@ impl LunaApp {
         self.composer.update(cx, |t, cx| t.set_text_color(col, cx));
         self.search_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.rename_input.update(cx, |t, cx| t.set_text_color(col, cx));
+        self.git_commit_input.update(cx, |t, cx| t.set_text_color(col, cx));
     }
 
     fn models_state(&self, cli: &str) -> &ModelsState {
@@ -774,6 +794,8 @@ impl Render for LunaApp {
         let p = self.palette();
         let sidebar = self.render_sidebar(p, cx);
         let main = self.render_main(p, cx);
+        let right_panel = self.render_right_panel(p, cx);
+        let right_rail = self.render_right_rail(p, cx);
         let modal = self.render_modal(p, cx);
 
         let mut root = div()
@@ -796,6 +818,11 @@ impl Render for LunaApp {
             }))
             .child(sidebar)
             .child(main);
+
+        if let Some(rp) = right_panel {
+            root = root.child(rp);
+        }
+        root = root.child(right_rail);
 
         if let Some(m) = modal {
             root = root.child(m);
