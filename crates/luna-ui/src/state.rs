@@ -40,6 +40,8 @@ pub struct SessionView {
     pub resume_error: Option<CliErrorInfo>,
     pub context_used: u64,
     pub context_limit: u64,
+    pub queued_prompts: Vec<String>,
+    pub send_now_pending: Option<String>,
 }
 
 impl SessionView {
@@ -54,7 +56,31 @@ impl SessionView {
             resume_error: None,
             context_used: 0,
             context_limit: 200_000,
+            queued_prompts: Vec::new(),
+            send_now_pending: None,
         }
+    }
+
+    pub fn enqueue_prompt(&mut self, text: String) {
+        self.queued_prompts.push(text);
+    }
+
+    pub fn remove_queued(&mut self, idx: usize) -> Option<String> {
+        if idx < self.queued_prompts.len() {
+            Some(self.queued_prompts.remove(idx))
+        } else {
+            None
+        }
+    }
+
+    pub fn take_next_queued(&mut self) -> Option<String> {
+        if let Some(p) = self.send_now_pending.take() {
+            return Some(p);
+        }
+        if !self.queued_prompts.is_empty() {
+            return Some(self.queued_prompts.remove(0));
+        }
+        None
     }
 
     pub fn title_or_default(&self, lang: Lang) -> String {
@@ -620,5 +646,16 @@ mod tests {
         let cur = st.sessions.get("s2").unwrap();
         assert_eq!(cur.previous_items.len(), 1);
         assert_eq!(cur.plan_b_notice, Some(PlanBNotice { model_fallback: true }));
+    }
+
+    #[test]
+    fn fila_de_mensagens_respeita_ordem_e_prioridade_de_enviar_agora() {
+        let mut sv = SessionView::from_info(sample_info("s1"));
+        sv.enqueue_prompt("primeiro".into());
+        sv.enqueue_prompt("segundo".into());
+        sv.send_now_pending = sv.remove_queued(1);
+        assert_eq!(sv.take_next_queued().as_deref(), Some("segundo"));
+        assert_eq!(sv.take_next_queued().as_deref(), Some("primeiro"));
+        assert_eq!(sv.take_next_queued(), None);
     }
 }
