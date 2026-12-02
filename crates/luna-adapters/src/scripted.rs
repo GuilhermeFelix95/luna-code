@@ -37,6 +37,7 @@ pub struct Script {
 
 struct PendingDecision {
     id: String,
+    tool: String,
     tx: oneshot::Sender<Decision>,
 }
 
@@ -110,9 +111,21 @@ impl Adapter for ScriptedAdapter {
     }
 
     async fn respond_permission(&mut self, id: &str, decision: Decision) -> Result<()> {
+        self.respond_permission_with_answers(id, decision, None).await
+    }
+
+    /// Mesma regra do adaptador Claude (`claude/translate.rs`): `AskUserQuestion` so e aprovado com `answers`
+    /// nao vazios. Sem elas, recusa e o pedido segue pendente.
+    async fn respond_permission_with_answers(&mut self, id: &str, decision: Decision, answers: Option<serde_json::Value>) -> Result<()> {
         let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         match slot.take() {
             Some(p) if p.id == id => {
+                let sem_respostas = !answers.as_ref().and_then(|v| v.as_object()).is_some_and(|o| !o.is_empty());
+                let aprova = matches!(decision, Decision::Approve | Decision::ApproveForSession);
+                if p.tool == "AskUserQuestion" && aprova && sem_respostas {
+                    *slot = Some(p);
+                    return Err(Error::Unsupported("AskUserQuestion exige respostas (answers) para ser aprovado".into()));
+                }
                 let _ = p.tx.send(decision);
                 Ok(())
             }
@@ -159,7 +172,7 @@ async fn run_turn(turn: Turn, tx: &mpsc::Sender<Event>, pending: &Mutex<Option<P
             Step::Sleep(d) => tokio::time::sleep(d).await,
             Step::AskPermission { id, tool, detail, approved, denied } => {
                 let (dtx, drx) = oneshot::channel();
-                *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingDecision { id: id.clone(), tx: dtx });
+                *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingDecision { id: id.clone(), tool: tool.clone(), tx: dtx });
                 let options = ["approve", "approve_session", "deny", "cancel"].map(String::from).to_vec();
                 let _ = tx.send(Event::PermissionRequested { id: id.clone(), tool, detail, options }).await;
                 let _ = tx.send(Event::Status { state: State::WaitingPermission, detail: None }).await;

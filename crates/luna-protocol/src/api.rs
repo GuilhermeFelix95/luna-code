@@ -435,6 +435,24 @@ mod tests {
         assert_eq!(serde_json::to_value(OkResult::yes()).unwrap(), json!({ "ok": true }));
     }
 
+    /// `permission.respond` com `answers` (AskUserQuestion): ida e volta sem perder o mapa de respostas.
+    #[test]
+    fn permission_respond_com_answers_faz_round_trip() {
+        let p = PermissionRespondParams {
+            session_id: "s1".into(),
+            id: "0".into(),
+            decision: Decision::Approve,
+            answers: Some(json!({ "Qual cor?": "Azul", "Quais?": "X, Y" })),
+        };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(
+            v,
+            json!({ "session_id": "s1", "id": "0", "decision": "approve", "answers": { "Qual cor?": "Azul", "Quais?": "X, Y" } })
+        );
+        let volta: PermissionRespondParams = serde_json::from_value(v).unwrap();
+        assert_eq!(volta, p);
+    }
+
     #[test]
     fn campos_desconhecidos_sao_ignorados_e_from_tem_padrao() {
         let p: SubscribeParams = serde_json::from_value(json!({ "session_id": "s1", "campo_futuro": [1] })).unwrap();

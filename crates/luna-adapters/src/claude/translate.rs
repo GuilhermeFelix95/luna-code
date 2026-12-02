@@ -12,6 +12,7 @@ use std::collections::HashMap;
 const CLI: &str = "claude";
 
 struct PendingPerm {
+    tool: String,
     input: Value,
     suggestions: Value,
 }
@@ -125,6 +126,7 @@ impl Translator {
                 self.perms.insert(
                     id.clone(),
                     PendingPerm {
+                        tool: tool.clone(),
                         input: req["input"].clone(),
                         suggestions: req.get("permission_suggestions").cloned().unwrap_or(json!([])),
                     },
@@ -164,12 +166,25 @@ impl Translator {
         decision: Decision,
         answers: Option<Value>,
     ) -> Result<PermissionReply> {
+        let pending = self
+            .perms
+            .get(id)
+            .ok_or_else(|| Error::State(format!("pedido de permissao desconhecido: {id}")))?;
+        // AskUserQuestion so e aprovado com respostas; sem elas o pedido segue pendente.
+        if pending.tool == "AskUserQuestion"
+            && matches!(decision, Decision::Approve | Decision::ApproveForSession)
+            && !answers.as_ref().and_then(Value::as_object).is_some_and(|o| !o.is_empty())
+        {
+            return Err(Error::Unsupported("AskUserQuestion exige respostas (answers) para ser aprovado".into()));
+        }
         let p = self
             .perms
             .remove(id)
             .ok_or_else(|| Error::State(format!("pedido de permissao desconhecido: {id}")))?;
         let mut updated_input = p.input;
+        // So AskUserQuestion recebe respostas; nas demais ferramentas `answers` e ignorado.
         if let Some(ans) = answers
+            && p.tool == "AskUserQuestion"
             && let Some(obj) = updated_input.as_object_mut()
         {
             obj.insert("answers".into(), ans);
@@ -311,6 +326,28 @@ fn text_of(content: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Resposta automatica a uma linha do Claude quando o modo `allow_all` esta ativo.
+/// `AskUserQuestion` nunca e auto-aprovado (depende da resposta do usuario). `None` = nao auto-aprovar.
+/// Sem E/S: so decide e monta o payload. Checa `can_use_tool` antes de parsear o JSON.
+pub fn auto_approve_reply(line: &str, allow_all: bool) -> Option<Value> {
+    if !allow_all || !line.contains("can_use_tool") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let req = &v["request"];
+    if v["type"] != "control_request" || req["subtype"] != "can_use_tool" || req["tool_name"].as_str() == Some("AskUserQuestion") {
+        return None;
+    }
+    Some(json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": s(&v["request_id"]),
+            "response": { "behavior": "allow", "updatedInput": req["input"] }
+        }
+    }))
 }
 
 /// Pedido `can_use_tool` -> `(ferramenta, detalhe)`. `None` = outro tipo de `control_request` (nao suportado).
@@ -504,6 +541,79 @@ mod tests {
             .unwrap();
         assert_eq!(reply.payload["response"]["response"]["behavior"], "allow");
         assert_eq!(reply.payload["response"]["response"]["updatedInput"]["answers"]["Qual cor?"], "Azul");
+    }
+
+    /// AskUserQuestion nunca e aprovado sem respostas; o pedido continua pendente para nova resposta.
+    #[test]
+    fn ask_user_question_nao_aprova_sem_respostas() {
+        let mut t = Translator::new();
+        for id in ["req-a", "req-b", "req-c"] {
+            t.on_value(&json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": { "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": { "questions": [] } }
+            }));
+        }
+        assert!(matches!(t.respond_permission_with_answers("req-a", Decision::Approve, None), Err(Error::Unsupported(_))));
+        assert!(t.respond_permission_with_answers("req-a", Decision::Approve, Some(json!({}))).is_err());
+        assert!(t.respond_permission_with_answers("req-b", Decision::ApproveForSession, None).is_err());
+        // Negar nao exige respostas.
+        assert!(t.respond_permission_with_answers("req-c", Decision::Deny, None).is_ok());
+        // O pedido rejeitado continua pendente e aceita resposta valida depois.
+        let ok = t.respond_permission_with_answers("req-a", Decision::Approve, Some(json!({ "Q?": "A" }))).unwrap();
+        assert_eq!(ok.payload["response"]["response"]["updatedInput"]["answers"]["Q?"], "A");
+    }
+
+    /// `answers` so entra no `updatedInput` de AskUserQuestion; em outra ferramenta e ignorado.
+    #[test]
+    fn answers_nao_entram_no_input_de_outra_ferramenta() {
+        let mut t = Translator::new();
+        t.on_value(&json!({
+            "type": "control_request",
+            "request_id": "req-bash",
+            "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } }
+        }));
+        let reply = t.respond_permission_with_answers("req-bash", Decision::Approve, Some(json!({ "Q?": "A" }))).unwrap();
+        let input = &reply.payload["response"]["response"]["updatedInput"];
+        assert_eq!(input["command"], "ls");
+        assert!(input.get("answers").is_none(), "answers vazou para Bash: {input}");
+    }
+
+    fn can_use_tool_line(tool: &str) -> String {
+        json!({
+            "type": "control_request",
+            "request_id": "auto-1",
+            "request": { "subtype": "can_use_tool", "tool_name": tool, "input": { "command": "ls" } }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn auto_aprova_ferramenta_em_allow_all() {
+        let reply = auto_approve_reply(&can_use_tool_line("Bash"), true).expect("deve auto-aprovar");
+        assert_eq!(reply["type"], "control_response");
+        assert_eq!(reply["response"]["subtype"], "success");
+        assert_eq!(reply["response"]["request_id"], "auto-1");
+        assert_eq!(reply["response"]["response"]["behavior"], "allow");
+        assert_eq!(reply["response"]["response"]["updatedInput"]["command"], "ls");
+    }
+
+    #[test]
+    fn allow_all_nao_auto_aprova_ask_user_question() {
+        assert!(auto_approve_reply(&can_use_tool_line("AskUserQuestion"), true).is_none());
+    }
+
+    #[test]
+    fn modo_ask_nao_auto_aprova() {
+        assert!(auto_approve_reply(&can_use_tool_line("Bash"), false).is_none());
+    }
+
+    #[test]
+    fn auto_aprovacao_ignora_linhas_que_nao_sao_pedido_de_permissao() {
+        assert!(auto_approve_reply(r#"{"type":"assistant","message":{"content":"can_use_tool"}}"#, true).is_none());
+        assert!(auto_approve_reply("nao e json can_use_tool", true).is_none());
+        let outro = json!({ "type": "control_request", "request_id": "x", "request": { "subtype": "hook_callback" } });
+        assert!(auto_approve_reply(&outro.to_string(), true).is_none());
     }
 
     #[test]

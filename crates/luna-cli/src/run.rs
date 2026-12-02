@@ -74,6 +74,19 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
     })
 }
 
+/// Decisao do CLI headless para um pedido de permissao. `AskUserQuestion` e sempre negado: o `luna run`
+/// nao responde perguntas, e negar deixa o turno seguir. `None` = a politica `ask` pergunta no terminal.
+fn decisao_sem_ui(policy: Policy, tool: &str) -> Option<Decision> {
+    if tool == "AskUserQuestion" {
+        return Some(Decision::Deny);
+    }
+    match policy {
+        Policy::Approve => Some(Decision::Approve),
+        Policy::Deny => Some(Decision::Deny),
+        Policy::Ask => None,
+    }
+}
+
 /// Pergunta ao usuario no terminal (`--permission ask`).
 async fn ask(tool: &str, detail: &str) -> Decision {
     eprintln!("\n[permissao] {tool}: {detail}\n  [a]provar  [s]essao inteira  [n]egar  [c]ancelar o turno > ");
@@ -126,10 +139,9 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode, String> {
                         }
                         match &e.event {
                             Event::PermissionRequested { id, tool, detail, .. } => {
-                                let decision = match opts.policy {
-                                    Policy::Approve => Decision::Approve,
-                                    Policy::Deny => Decision::Deny,
-                                    Policy::Ask => ask(tool, detail).await,
+                                let decision = match decisao_sem_ui(opts.policy, tool) {
+                                    Some(d) => d,
+                                    None => ask(tool, detail).await,
                                 };
                                 client.permission_respond(&session.session_id, id, decision).await.map_err(|e| e.to_string())?;
                             }
@@ -174,5 +186,25 @@ fn stderr_of(e: &luna_ipc::client::CallError) -> String {
     match e {
         luna_ipc::client::CallError::Rpc(r) => r.data["stderr"].as_array().map(|a| a.iter().filter_map(|l| l.as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `AskUserQuestion` e sempre negado no `luna run`, qualquer que seja a politica (ver ipc-methods.md).
+    #[test]
+    fn ask_user_question_e_sempre_negado() {
+        for policy in [Policy::Approve, Policy::Deny, Policy::Ask] {
+            assert_eq!(decisao_sem_ui(policy, "AskUserQuestion"), Some(Decision::Deny));
+        }
+    }
+
+    #[test]
+    fn outras_ferramentas_seguem_a_politica() {
+        assert_eq!(decisao_sem_ui(Policy::Approve, "Bash"), Some(Decision::Approve));
+        assert_eq!(decisao_sem_ui(Policy::Deny, "Bash"), Some(Decision::Deny));
+        assert_eq!(decisao_sem_ui(Policy::Ask, "Bash"), None, "a politica ask pergunta no terminal");
     }
 }

@@ -61,6 +61,22 @@ fn standard_script() -> Script {
     }
 }
 
+/// Um turno com um pedido de `AskUserQuestion`: so e aprovado com `answers` (ipc-methods.md, `permission.respond`).
+fn perguntas_script() -> Script {
+    Script {
+        session_ref: "ses_perguntas".into(),
+        turns: vec![Turn {
+            steps: vec![Step::AskPermission {
+                id: "0".into(),
+                tool: "AskUserQuestion".into(),
+                detail: "Qual cor?".into(),
+                approved: vec![Event::MessageFinal { id: "a1".into(), role: Role::Assistant, text: "respondido".into() }],
+                denied: vec![],
+            }],
+        }],
+    }
+}
+
 /// Um turno que emite muitos eventos grandes de uma vez (para forcar um cliente lento a ficar para tras).
 fn flood_script(events: usize, bytes: usize) -> Script {
     let payload = "x".repeat(bytes);
@@ -68,7 +84,7 @@ fn flood_script(events: usize, bytes: usize) -> Script {
     Script { session_ref: "ses_flood".into(), turns: vec![Turn { steps }] }
 }
 
-/// CLIs de teste: `scripted` (padrao), `flood` (muitos eventos), `boom` (nao inicia), `ausente` (programa nao instalado). Outras: nao suportadas.
+/// CLIs de teste: `scripted` (padrao), `perguntas` (pede AskUserQuestion), `flood` (muitos eventos), `boom` (nao inicia), `ausente` (programa nao instalado). Outras: nao suportadas.
 pub struct TestFactory;
 
 impl AdapterFactory for TestFactory {
@@ -76,6 +92,7 @@ impl AdapterFactory for TestFactory {
         let cwd = cwd.display().to_string();
         let script = match cli {
             "scripted" => standard_script(),
+            "perguntas" => perguntas_script(),
             "flood" => flood_script(6_000, 2_000),
             "boom" => return Err(FactoryError::Adapter(Error::Protocol("a CLI nao iniciou".into()))),
             "ausente" => {
