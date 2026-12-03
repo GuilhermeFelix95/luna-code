@@ -927,21 +927,21 @@ impl LunaApp {
                 self.sync_list_len(false);
                 cx.notify();
             }
-            BridgeMsg::SessionTransferred { old_session_id, new_session } => {
+            BridgeMsg::SessionTransferred { new_session } => {
                 self.transfer_busy = false;
                 self.popover = Popover::None;
                 self.transfer_note_input.update(cx, |t, cx| t.set_text("", cx));
-                self.question_states.borrow_mut().esquece(&old_session_id);
                 let new_sid = new_session.session_id.clone();
-                let is_selected = {
+                let wid = new_session.workspace_id.clone();
+                {
                     let mut st = self.state.borrow_mut();
-                    let was_sel = st.selected_session_id() == Some(old_session_id.as_str());
-                    st.replace_with_plan_b(&old_session_id, new_session);
-                    was_sel || st.selected_session_id() == Some(new_sid.as_str())
-                };
-                if is_selected {
-                    self.sync_list_len(true);
+                    st.upsert_session(new_session);
+                    if let Some(ws) = st.workspaces.iter_mut().find(|w| w.info.workspace_id == wid) {
+                        ws.info.active_session_id = Some(new_sid.clone());
+                    }
+                    st.active_workspace_id = Some(wid);
                 }
+                self.sync_list_len(true);
                 cx.notify();
             }
             BridgeMsg::TransferFailed { error } => {

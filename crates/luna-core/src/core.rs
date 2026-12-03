@@ -1123,16 +1123,57 @@ impl Core {
             &snap.replay,
             p.note.as_deref(),
         );
-        let res = self
-            .replace_session_with(&old, &p.cli, &old.cwd, p.model, p.effort, false)
-            .await?;
-        old.deactivate().await;
+        let opts = SessionOptions {
+            model: p.model.clone(),
+            effort: p.effort.clone(),
+            permission_mode: Some(old.permission_mode()),
+        };
+        let (adapter, rx, session_ref) = self.spawn_and_start(&p.cli, &effective_cwd, &opts).await?;
+        let new_id = format!("s{}", self.next_session_id.fetch_add(1, Ordering::SeqCst));
+        let ws_id = old.workspace_id();
+        let position = self.next_position_in_workspace(&ws_id);
+        let row = SessionRow {
+            id: new_id.clone(),
+            workspace_id: ws_id.clone(),
+            cli: p.cli.clone(),
+            cli_session_id: session_ref,
+            cwd: old.cwd.clone(),
+            worktree_path: old.worktree_path.clone(),
+            title: old.title(),
+            model: p.model,
+            effort: p.effort,
+            permission_mode: old.permission_mode(),
+            previous_session_id: Some(old.id.clone()),
+            position,
+            created_at: now_unix(),
+            closed_at: None,
+        };
+        self.db.insert_session(&row).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
+        let history_enabled = self.workspace_history_enabled(&ws_id);
+        let new_session = Session::new_active(
+            row,
+            adapter,
+            self.db.clone(),
+            self.config.max_log_events,
+            self.config.broadcast_capacity,
+            history_enabled,
+        );
+        Self::attach_pump(self.db.clone(), new_session.clone(), rx, false);
+        self.sessions().insert(new_id.clone(), new_session.clone());
+        {
+            let mut ws = self.workspaces();
+            if let Some(w) = ws.by_id.get_mut(&ws_id) {
+                w.active_session_id = Some(new_id.clone());
+                let _ = self.db.upsert_workspace(w);
+            }
+        }
+        self.emit_session("created", &new_session.id, &ws_id);
         self.prompt(SessionPromptParams {
-            session_id: res.session_id.clone(),
+            session_id: new_id,
             text: handoff,
         })
         .await?;
-        Ok(res)
+        Ok(resumed(&new_session, Some(old.id.clone())))
     }
 
     pub fn list_permission_rules(&self, p: PermissionRuleListParams) -> Result<PermissionRuleListResult, RpcFailure> {

@@ -670,7 +670,8 @@ async fn session_transfer_encadeia_previous_session_e_envia_handoff() {
     let _ = n2.try_recv();
 
     let list = c.session_list().await.unwrap();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].session_id, res.session_id);
-    assert_eq!(list[0].title.as_deref(), Some("Tarefa Handoff"));
+    assert_eq!(list.len(), 2, "sessao anterior deve continuar aberta junto com a nova");
+    assert!(list.iter().any(|x| x.session_id == s.session_id && x.state == luna_protocol::api::SessionState::Active));
+    let nova = list.iter().find(|x| x.session_id == res.session_id).expect("nova sessao na lista");
+    assert_eq!(nova.title.as_deref(), Some("Tarefa Handoff"));
 }
