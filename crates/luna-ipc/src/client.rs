@@ -215,6 +215,13 @@ impl Client {
         self.call::<_, OkResult>(method::SESSION_CLOSE, &SessionIdParams { session_id: session_id.into() }).await.map(|_| ())
     }
 
+    pub async fn session_clear(&self, session_id: &str) -> Result<String, CallError> {
+        Ok(self
+            .call::<_, SessionCleared>(method::SESSION_CLEAR, &SessionIdParams { session_id: session_id.into() })
+            .await?
+            .session_ref)
+    }
+
     pub async fn models_list(&self, cli: &str, cwd: Option<&str>, refresh: bool) -> Result<Vec<ModelInfo>, CallError> {
         let p = ModelsListParams { cli: cli.into(), cwd: cwd.map(str::to_string), refresh };
         Ok(self.call::<_, ModelsListResult>(method::MODELS_LIST, &p).await?.models)

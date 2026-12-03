@@ -1,9 +1,15 @@
 //! Ponte entre a thread do GPUI e o daemon (`luna`) via `luna_ipc::Client` tipado.
 
 use crate::models::CliErrorInfo;
-use luna_ipc::{client::ServerMessage, Client, Endpoint};
+use luna_ipc::{
+    client::{CallError, ServerMessage},
+    Client, Endpoint,
+};
 use luna_protocol::{
-    api::{ModelInfo, QuestionAnswer, QuestionRespondOutcome, SessionCreateParams, SessionInfo, WorkspaceInfo, WorkspaceUpdateParams},
+    api::{
+        error_code, ModelInfo, QuestionAnswer, QuestionRespondOutcome, SessionCreateParams, SessionInfo, WorkspaceInfo,
+        WorkspaceUpdateParams,
+    },
     Decision, Event,
 };
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
@@ -37,6 +43,7 @@ pub enum BridgeCmd {
         answers: Vec<QuestionAnswer>,
     },
     CloseSession { session_id: String },
+    ClearSession { session_id: String },
 }
 
 pub enum BridgeMsg {
@@ -87,11 +94,23 @@ pub enum BridgeMsg {
     SessionClosed {
         session_id: String,
     },
+    SessionCleared {
+        session_id: String,
+        session_ref: String,
+    },
     EventsLagged,
     /// `question.respond` falhou: destrava o envio da pergunta (respostas mantidas) e mostra o erro no banner.
     QuestionRespondFailed {
         session_id: String,
         id: String,
+        error: String,
+    },
+    PromptTurnBusy {
+        session_id: String,
+        text: String,
+    },
+    PromptFailed {
+        session_id: String,
         error: String,
     },
     Error(String),
@@ -436,7 +455,11 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
         }
         BridgeCmd::Prompt { session_id, text } => {
             if let Err(e) = client.session_prompt(&session_id, &text).await {
-                let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
+                if matches!(&e, CallError::Rpc(r) if r.code == error_code::TURN_IN_PROGRESS) {
+                    let _ = ui.send(BridgeMsg::PromptTurnBusy { session_id, text }).await;
+                } else {
+                    let _ = ui.send(BridgeMsg::PromptFailed { session_id, error: e.to_string() }).await;
+                }
             }
         }
         BridgeCmd::Interrupt { session_id } => {
@@ -459,5 +482,13 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                 let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
             }
         }
+        BridgeCmd::ClearSession { session_id } => match client.session_clear(&session_id).await {
+            Ok(session_ref) => {
+                let _ = ui.send(BridgeMsg::SessionCleared { session_id, session_ref }).await;
+            }
+            Err(e) => {
+                let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
+            }
+        },
     }
 }

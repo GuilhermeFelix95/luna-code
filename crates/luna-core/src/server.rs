@@ -240,6 +240,7 @@ async fn call(core: &Arc<Core>, writer: &Writer, subscriptions: &Subscriptions, 
             core.close_session(&parse::<SessionIdParams>(params)?.session_id).await?;
             json_of(OkResult::yes())?
         }
+        method::SESSION_CLEAR => json_of(core.clear_session(&parse::<SessionIdParams>(params)?.session_id).await?)?,
         method::PERMISSION_RESPOND => {
             core.respond_permission(parse::<PermissionRespondParams>(params)?).await?;
             json_of(OkResult::yes())?
@@ -390,6 +391,11 @@ async fn forward(writer: Writer, session_id: String, snap: Snapshot, from: u64, 
                 if notify_event(&writer, &session_id, None, event).await.is_err() {
                     return;
                 }
+            }
+            Ok(Broadcast::Cleared) => {
+                // `session.clear` reinicia `next_seq = 1` na mesma sessão: zera `last`
+                // para não descartar os eventos novos com `seq <= last`.
+                last = 0;
             }
             Ok(Broadcast::Closed) => {
                 ended.store(true, Ordering::SeqCst);

@@ -238,6 +238,19 @@ pub fn map_notification(method: &str, p: &Value) -> Vec<Event> {
         "item/reasoning/summaryTextDelta" => {
             vec![Event::MessageDelta { id: s(&p["itemId"]), role: Role::Reasoning, text: s(&p["delta"]) }]
         }
+        "thread/tokenUsage/updated" => {
+            let tu = &p["tokenUsage"];
+            let used = tu["last"]["totalTokens"]
+                .as_u64()
+                .or_else(|| tu["total"]["totalTokens"].as_u64())
+                .unwrap_or(0);
+            let limit = tu["modelContextWindow"].as_u64().filter(|&w| w > 0).unwrap_or(200_000);
+            if used > 0 {
+                vec![Event::ContextUsage { used, limit }]
+            } else {
+                vec![]
+            }
+        }
         "error" => {
             let detail = p["error"]["message"].as_str().map(str::to_string).unwrap_or_else(|| p["error"].to_string());
             vec![Event::Status { state: State::Error, detail: Some(detail) }]
@@ -513,5 +526,21 @@ mod tests {
         t.skills_loaded(&json!({ "data": [{ "skills": [] }] }));
         assert_eq!(t.user_input("/skill-repo x"), vec![texto("/skill-repo x")]);
         assert_eq!(t.skills_loaded(&json!({ "sem": "data" })), Event::CommandsAvailable { commands: vec![] });
+    }
+
+    #[test]
+    fn token_usage_updated_emite_context_usage() {
+        let mut t = Translator::new();
+        let evs = t.on_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "tokenUsage": {
+                    "last": { "totalTokens": 120_000 },
+                    "total": { "totalTokens": 450_000 },
+                    "modelContextWindow": 258_000
+                }
+            }),
+        );
+        assert_eq!(evs, vec![Event::ContextUsage { used: 120_000, limit: 258_000 }]);
     }
 }

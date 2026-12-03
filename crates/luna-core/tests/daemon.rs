@@ -573,3 +573,51 @@ async fn notificacoes_multi_cliente_workspace_e_sessao() {
     }
     assert!(saw_ws_open && saw_sess_create && saw_sess_update && saw_sess_close && saw_ws_close);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_clear_limpa_historico_e_reinicia_mesma_aba() {
+    let d = start_daemon().await;
+    let (c, mut n) = connect(&d).await;
+    c.state_subscribe().await.unwrap();
+    let s = c.session_create("scripted", &cwd()).await.unwrap();
+    c.session_rename(&s.session_id, "Minha Sessao").await.unwrap();
+    c.events_subscribe(&s.session_id, 0).await.unwrap();
+    c.session_prompt(&s.session_id, "ola").await.unwrap();
+    let p = events_until(&mut n, is_permission_request).await;
+    let pid = match &p.last().unwrap().event {
+        Event::PermissionRequested { id, .. } => id.clone(),
+        _ => unreachable!(),
+    };
+    c.permission_respond(&s.session_id, &pid, Decision::Approve).await.unwrap();
+    events_until(&mut n, is_turn_finished).await;
+
+    let new_ref = c.session_clear(&s.session_id).await.unwrap();
+    assert_eq!(new_ref, s.session_ref);
+
+    // Nao deve emitir `status: error` ao encerrar o processo antigo durante o clear.
+    while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(120), n.recv()).await {
+        if msg.method == "event" && msg.params["event"]["type"] == "status" {
+            assert_ne!(msg.params["event"]["state"], "error", "clear nao deve disparar status error");
+        }
+    }
+
+    // Historico anterior foi apagado: replay volta com apenas `session_started` (seq 1).
+    let (c2, _n2) = connect(&d).await;
+    let sub = c2.events_subscribe(&s.session_id, 0).await.unwrap();
+    assert_eq!(sub.replaying, 1);
+    assert_eq!(sub.last_seq, 1);
+
+    // Assinatura ja aberta (`n`) deve voltar a receber `seq = 1, 2, 3...` apos o clear.
+    c.session_prompt(&s.session_id, "apos clear").await.unwrap();
+    let p2 = events_until(&mut n, is_permission_request).await;
+    let pid2 = match &p2.last().unwrap().event {
+        Event::PermissionRequested { id, .. } => id.clone(),
+        _ => unreachable!(),
+    };
+    c.permission_respond(&s.session_id, &pid2, Decision::Approve).await.unwrap();
+    events_until(&mut n, is_turn_finished).await;
+
+    let list = c.session_list().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].title.as_deref(), Some("Minha Sessao"));
+}

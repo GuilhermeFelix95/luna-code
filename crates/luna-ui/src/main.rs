@@ -109,6 +109,7 @@ enum Popover {
     None,
     Model,
     Effort,
+    Context,
     Quotas,
 }
 
@@ -132,12 +133,13 @@ struct LunaApp {
     search_cache: RefCell<CacheBusca>,
     rename_input: Entity<TextInput>,
     git_commit_input: Entity<TextInput>,
-    term_input: Entity<TextInput>,
+    term_focus: FocusHandle,
     editor_line_input: Entity<TextInput>,
     question_other_input: Entity<TextInput>,
     /// Sessão cujo texto de "Outro..." está no campo `question_other_input`.
     question_input_sid: Option<String>,
     question_states: RefCell<QuestionStates>,
+    question_other_anim: RefCell<SlideAnim>,
     rename_target: Option<String>,
     modal: Modal,
     settings_section: SettingsSection,
@@ -158,6 +160,7 @@ struct LunaApp {
     term_state: TerminalState,
     file_editor: FileEditorState,
     expanded_changes: HashSet<String>,
+    changes_card_expanded: Option<bool>,
     expanded_tool_groups: HashSet<String>,
     quotas: Vec<CliQuota>,
     quotas_loading: bool,
@@ -209,11 +212,6 @@ impl LunaApp {
             t.set_text_color(text_col, cx);
             t
         });
-        let term_input = cx.new(|cx| {
-            let mut t = TextInput::new(cx, "Comando no terminal... (Enter envia)");
-            t.set_text_color(text_col, cx);
-            t
-        });
         let editor_line_input = cx.new(|cx| {
             let mut t = TextInput::new(cx, "");
             t.set_text_color(text_col, cx);
@@ -255,11 +253,6 @@ impl LunaApp {
         })
         .detach();
 
-        cx.subscribe(&term_input, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
-            this.send_terminal_line(ev.0.clone(), cx);
-        })
-        .detach();
-
         cx.subscribe(&editor_line_input, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
             this.submit_editor_line(ev.0.clone(), None, cx);
         })
@@ -289,6 +282,22 @@ impl LunaApp {
         })
         .detach();
 
+        let git_ui = GitUi::new(cx);
+        git_ui.branch_input.update(cx, |t, cx| t.set_text_color(text_col, cx));
+        cx.subscribe(&git_ui.branch_input, |_: &mut LunaApp, _, _: &TextChanged, cx| {
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&git_ui.branch_input, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
+            let name = ev.0.trim().to_string();
+            if name.is_empty() || name.chars().any(char::is_whitespace) {
+                return;
+            }
+            let exists = this.git_ui.branches.iter().any(|b| b == &name);
+            this.switch_or_create_branch(name, !exists, cx);
+        })
+        .detach();
+
         let left_init = if prefs.sidebar_rail { 44.0 } else { 204.0 };
         Self {
             state,
@@ -304,11 +313,12 @@ impl LunaApp {
             search_cache: RefCell::new(CacheBusca::default()),
             rename_input,
             git_commit_input,
-            term_input,
+            term_focus: cx.focus_handle(),
             editor_line_input,
             question_other_input,
             question_input_sid: None,
             question_states: RefCell::new(QuestionStates::default()),
+            question_other_anim: RefCell::new(SlideAnim::new(0.0)),
             rename_target: None,
             modal: Modal::None,
             settings_section: SettingsSection::Themes,
@@ -323,10 +333,11 @@ impl LunaApp {
             right_anim: SlideAnim::new(0.0),
             files_state: FilesState::default(),
             git_state: GitState::default(),
-            git_ui: GitUi::new(cx),
+            git_ui,
             term_state: TerminalState::default(),
             file_editor: FileEditorState::default(),
             expanded_changes: HashSet::new(),
+            changes_card_expanded: None,
             expanded_tool_groups: HashSet::new(),
             quotas: Vec::new(),
             quotas_loading: false,
@@ -359,9 +370,9 @@ impl LunaApp {
         self.search_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.rename_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.git_commit_input.update(cx, |t, cx| t.set_text_color(col, cx));
-        self.term_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.editor_line_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.question_other_input.update(cx, |t, cx| t.set_text_color(col, cx));
+        self.git_ui.branch_input.update(cx, |t, cx| t.set_text_color(col, cx));
     }
 
     fn models_state(&self, cli: &str) -> &ModelsState {
@@ -491,6 +502,8 @@ impl LunaApp {
                 None
             } else {
                 s.push_user(text.clone());
+                s.info.turn_active = true;
+                s.info.status = Some(luna_protocol::State::Working);
                 Some(s.info.session_id.clone())
             }
         };
@@ -515,6 +528,27 @@ impl LunaApp {
         let texto = slash_menu::monta_prompt(card.as_deref(), &args);
         self.slash.card = None;
         self.composer.update(cx, |inp, cx| inp.set_text("", cx));
+        if let Some(acao) = slash_menu::resolver_acao_local(&texto) {
+            let Some(sid) = self.state.borrow().selected_session_id().map(str::to_string) else {
+                return;
+            };
+            match acao {
+                slash_menu::AcaoLocal::Clear => {
+                    let _ = self.cmd.send(BridgeCmd::ClearSession { session_id: sid });
+                }
+                slash_menu::AcaoLocal::CloseTab => {
+                    let _ = self.cmd.send(BridgeCmd::CloseSession { session_id: sid });
+                }
+                slash_menu::AcaoLocal::OpenModelPicker => {
+                    self.popover = Popover::Model;
+                    cx.notify();
+                }
+                slash_menu::AcaoLocal::SetModel(model) => {
+                    let _ = self.cmd.send(BridgeCmd::SetModel { session_id: sid, model, effort: None });
+                }
+            }
+            return;
+        }
         self.send_prompt(texto, cx);
     }
 
@@ -866,10 +900,46 @@ impl LunaApp {
                 self.sync_list_len(false);
                 cx.notify();
             }
+            BridgeMsg::SessionCleared { session_id, session_ref } => {
+                self.question_states.borrow_mut().esquece(&session_id);
+                self.state.borrow_mut().clear_session(&session_id, &session_ref);
+                self.sync_list_len(false);
+                cx.notify();
+            }
             BridgeMsg::EventsLagged => {}
             BridgeMsg::QuestionRespondFailed { session_id, id, error } => {
                 self.question_states.borrow_mut().destrava_envio(&session_id, &chave_da_pergunta(&id));
                 self.state.borrow_mut().banner_error = Some(error);
+                cx.notify();
+            }
+            BridgeMsg::PromptTurnBusy { session_id, text } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.sessions.get_mut(&session_id) {
+                        s.info.turn_active = true;
+                        if matches!(s.info.status, None | Some(luna_protocol::State::Idle)) {
+                            s.info.status = Some(luna_protocol::State::Working);
+                        }
+                        if s.items.last().is_some_and(|m| m.kind == ItemKind::User && m.text == text && m.id.starts_with("local-user-")) {
+                            s.items.pop();
+                        }
+                        s.enqueue_prompt(text);
+                    }
+                }
+                self.sync_list_len(false);
+                cx.notify();
+            }
+            BridgeMsg::PromptFailed { session_id, error } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(s) = st.sessions.get_mut(&session_id) {
+                        s.info.turn_active = false;
+                        if s.info.status == Some(luna_protocol::State::Working) {
+                            s.info.status = Some(luna_protocol::State::Idle);
+                        }
+                    }
+                    st.banner_error = Some(error);
+                }
                 cx.notify();
             }
             BridgeMsg::Error(err) => {
@@ -954,7 +1024,8 @@ impl LunaApp {
             return;
         }
         let menu_commit = self.fecha_menu_commit();
-        if self.modal != Modal::None || self.popover != Popover::None || menu_commit {
+        let menu_branch = std::mem::take(&mut self.git_ui.menu_branch);
+        if self.modal != Modal::None || self.popover != Popover::None || menu_commit || menu_branch {
             self.modal = Modal::None;
             self.popover = Popover::None;
             cx.notify();
@@ -995,6 +1066,21 @@ fn summarize_tool_detail(detail: &str) -> String {
         }
     }
     detail.to_string()
+}
+
+fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{}M", m.round() as u64)
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if n >= 1_000 {
+        format!("{}k", (n as f64 / 1_000.0).round() as u64)
+    } else {
+        n.to_string()
+    }
 }
 
 fn render_context_ring(used: u64, limit: u64, p: Palette) -> gpui::Div {
@@ -1417,7 +1503,7 @@ impl Render for LunaApp {
             .h_full()
             .overflow_hidden()
             .child(self.render_sidebar(p, rail, cx));
-        let main = self.render_main(p, cx);
+        let main = self.render_main(p, window, cx);
         let split_editor = self.render_split_editor(p, cx);
         let right_panel = self.render_right_panel(right_w, narrow, p, cx);
         let right_rail = self.render_right_rail(p, cx);
@@ -2030,7 +2116,7 @@ impl LunaApp {
             )
     }
 
-    fn render_main(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_main(&self, p: Palette, window: &mut gpui::Window, cx: &mut Context<Self>) -> gpui::Div {
         let st = self.state.borrow();
         let banner_error = st.banner_error.clone();
         let active_ws = st.active_workspace();
@@ -2222,7 +2308,7 @@ impl LunaApp {
         let stream = self.render_stream(&st, active_ws, selected, p, cx);
 
         // Dock inferior (permissao + composer)
-        let dock = self.render_dock(selected, p, cx);
+        let dock = self.render_dock(selected, p, window, cx);
 
         let mut main = div().flex().flex_col().flex_1().min_w_0().h_full().child(header);
         if let Some(err) = banner_error {
@@ -2585,6 +2671,7 @@ impl LunaApp {
         let total_add: usize = self.git_state.summaries.iter().map(|s| s.added).sum();
         let total_del: usize = self.git_state.summaries.iter().map(|s| s.removed).sum();
         let count = self.git_state.summaries.len();
+        let is_open = self.changes_card_expanded.unwrap_or(count <= 5);
         let title = if count == 1 {
             "1 arquivo alterado".to_string()
         } else {
@@ -2602,83 +2689,107 @@ impl LunaApp {
             .overflow_hidden()
             .child(
                 div()
+                    .id("changes-card-toggle")
                     .px_3()
                     .py_2()
-                    .border_b_1()
-                    .border_color(p.border_subtle)
+                    .when(is_open, |d| d.border_b_1().border_color(p.border_subtle))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.bg_surface_elevated))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let cur = this.changes_card_expanded.unwrap_or(count <= 5);
+                        this.changes_card_expanded = Some(!cur);
+                        cx.notify();
+                    }))
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_2()
                     .text_xs()
-                    .child(div().text_color(p.text_muted).child(title))
-                    .when(total_add > 0, |d| {
-                        d.child(div().text_color(p.status_idle).child(format!("+{total_add}")))
-                    })
-                    .when(total_del > 0, |d| {
-                        d.child(div().text_color(p.status_error).child(format!("-{total_del}")))
-                    })
-                    .when(!self.git_state.is_repo, |d| {
-                        d.child(div().text_color(p.text_subtle).child("Snapshot local"))
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_color(p.text_subtle).child(if is_open { "▾" } else { "▸" }))
+                            .child(div().text_color(p.text_muted).child(title))
+                            .when(total_add > 0, |d| {
+                                d.child(div().text_color(p.status_idle).child(format!("+{total_add}")))
+                            })
+                            .when(total_del > 0, |d| {
+                                d.child(div().text_color(p.status_error).child(format!("-{total_del}")))
+                            })
+                            .when(!self.git_state.is_repo, |d| {
+                                d.child(div().text_color(p.text_subtle).child("Snapshot local"))
+                            }),
+                    )
+                    .child(div().text_color(p.text_subtle).child(if is_open {
+                        self.tr("Recolher", "Collapse")
+                    } else {
+                        self.tr("Expandir", "Expand")
+                    })),
             );
 
-        for (idx, item) in self.git_state.summaries.iter().enumerate() {
-            let expanded = self.expanded_changes.contains(&item.rel_path);
-            let rel_toggle = item.rel_path.clone();
-            let row = div()
-                .id(("chg-row", idx))
-                .w_full()
-                .px_3()
-                .py_1p5()
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .text_xs()
-                .hover(move |s| s.bg(p.bg_surface_elevated))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.expanded_changes.remove(&rel_toggle) {
-                        this.expanded_changes.insert(rel_toggle.clone());
-                        if let Some(job) = this.git_state.summary_job(&rel_toggle) {
-                            this.inicia_diff_git(job, cx);
+        if is_open {
+            let mut body = div().id("changes-card-body").max_h(px(220.)).overflow_y_scroll();
+            for (idx, item) in self.git_state.summaries.iter().enumerate() {
+                let expanded = self.expanded_changes.contains(&item.rel_path);
+                let rel_toggle = item.rel_path.clone();
+                let row = div()
+                    .id(("chg-row", idx))
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .text_xs()
+                    .hover(move |s| s.bg(p.bg_surface_elevated))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded_changes.remove(&rel_toggle) {
+                            this.expanded_changes.insert(rel_toggle.clone());
+                            if let Some(job) = this.git_state.summary_job(&rel_toggle) {
+                                this.inicia_diff_git(job, cx);
+                            }
                         }
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(div().text_color(p.text_subtle).child(if expanded { "▾" } else { "▸" }))
-                        .child(div().flex_none().text_color(p.text_primary).child(item.name.clone()))
-                        .child(div().min_w_0().uma_linha().text_color(p.text_subtle).child(item.rel_path.clone())),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .when(item.added > 0, |d| {
-                            d.child(div().text_color(p.status_idle).child(format!("+{}", item.added)))
-                        })
-                        .when(item.removed > 0, |d| {
-                            d.child(div().text_color(p.status_error).child(format!("-{}", item.removed)))
-                        }),
-                );
-            card = card.child(row);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().text_color(p.text_subtle).child(if expanded { "▾" } else { "▸" }))
+                            .child(div().flex_none().text_color(p.text_primary).child(item.name.clone()))
+                            .child(div().min_w_0().uma_linha().text_color(p.text_subtle).child(item.rel_path.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(item.added > 0, |d| {
+                                d.child(div().text_color(p.status_idle).child(format!("+{}", item.added)))
+                            })
+                            .when(item.removed > 0, |d| {
+                                d.child(div().text_color(p.status_error).child(format!("-{}", item.removed)))
+                            }),
+                    );
+                body = body.child(row);
 
-            if expanded && !item.diff_lines.is_empty() {
-                card = card.child(diff_view::render_diff_lines(
-                    format!("chg-diff-{idx}"),
-                    &item.diff_lines,
-                    px(180.),
-                    p,
-                ));
+                if expanded && !item.diff_lines.is_empty() {
+                    body = body.child(diff_view::render_diff_lines(
+                        format!("chg-diff-{idx}"),
+                        &item.diff_lines,
+                        px(180.),
+                        p,
+                    ));
+                }
             }
+            card = card.child(body);
         }
 
         div().w_full().flex().justify_center().child(card)
@@ -2817,7 +2928,7 @@ impl LunaApp {
         div().w_full().py_1().child(box_div)
     }
 
-    fn render_dock(&self, selected: Option<&SessionView>, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_dock(&self, selected: Option<&SessionView>, p: Palette, window: &mut gpui::Window, cx: &mut Context<Self>) -> gpui::Div {
         let mut dock_inner = div().w_full().max_w(tokens::CHAT_MAX_WIDTH).flex().flex_col().gap_2();
 
         if let Some(s) = selected
@@ -2928,6 +3039,7 @@ impl LunaApp {
                 pq.id.clone(),
                 pq.questions.clone(),
                 p,
+                window,
                 cx,
             ));
         } else if let Some(s) = selected
@@ -3341,6 +3453,114 @@ impl LunaApp {
                 if can_send { p.text_primary_fg } else { p.text_subtle },
             ));
 
+        let interrupt_btn = turn_active.then(|| {
+            let sid_int = sid.clone();
+            div()
+                .id("btn-interrupt")
+                .flex_none()
+                .size(px(28.))
+                .rounded(px(14.))
+                .bg(rgba(0xEF444424))
+                .border_1()
+                .border_color(p.status_error)
+                .text_xs()
+                .text_color(p.status_error)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(git_view::dica(self.tr("Interromper", "Stop"), p))
+                .hover(move |s| s.bg(rgba(0xEF444438)))
+                .on_click(cx.listener(move |this, _, _, _| {
+                    let _ = this.cmd.send(BridgeCmd::Interrupt { session_id: sid_int.clone() });
+                }))
+                .child("■")
+        });
+
+        let mut context_wrap = div().relative().child(
+            div()
+                .id("btn-context")
+                .px_1()
+                .py_0p5()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |st| st.bg(p.bg_surface_elevated))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.popover = if this.popover == Popover::Context {
+                        Popover::None
+                    } else {
+                        Popover::Context
+                    };
+                    cx.notify();
+                }))
+                .child(render_context_ring(ctx_used, ctx_limit, p)),
+        );
+        if self.popover == Popover::Context {
+            let ratio = if ctx_limit > 0 {
+                (ctx_used as f32 / ctx_limit as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pct = (ratio * 100.0).round() as u64;
+            let bar_col: gpui::Rgba = if ratio >= 0.9 {
+                p.status_error.into()
+            } else if ratio >= 0.75 {
+                p.status_permission.into()
+            } else {
+                p.text_primary.into()
+            };
+            let summary = if ctx_used == 0 {
+                self.tr("Sem dados ainda", "No data yet").to_string()
+            } else {
+                format!("{} / {} · {}%", format_tokens(ctx_used), format_tokens(ctx_limit), pct)
+            };
+            context_wrap = context_wrap.child(
+                div()
+                    .id("pop-context")
+                    .absolute()
+                    .bottom(px(30.))
+                    .left_0()
+                    .w(px(210.))
+                    .p_2p5()
+                    .rounded(px(8.))
+                    .bg(p.bg_surface_elevated)
+                    .border_1()
+                    .border_color(p.border_hover)
+                    .shadow(vec![tokens::sombra_popover()])
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(self.tr("Contexto", "Context")),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(p.bg_base)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .overflow_hidden()
+                            .when(ratio > 0.0, |d| {
+                                d.child(div().h_full().w(gpui::relative(ratio)).rounded_full().bg(bar_col))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if ctx_used == 0 { p.text_subtle } else { p.text_muted })
+                            .child(summary),
+                    ),
+            );
+        }
+
         // Card acima do campo, dentro da caixa (P10); menu acima da caixa, com a largura dela (P9).
         let card_el = card.as_deref().map(|nome| self.render_card_comando(nome, p, cx));
         let menu = self.slash_visivel(&texto_campo).then(|| self.render_slash_menu(&texto_campo, p, cx));
@@ -3357,39 +3577,7 @@ impl LunaApp {
             .border_color(p.border_subtle)
             .when(disabled, |d| d.opacity(0.55))
             .when_some(card_el, |d, el| d.child(el))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2p5()
-                    .child(div().flex_1().min_w_0().child(self.composer.clone()))
-                    .when(turn_active, |d| {
-                        let sid_int = sid.clone();
-                        d.child(
-                            div()
-                                .id("btn-interrupt")
-                                .flex_none()
-                                .px_2p5()
-                                .py_1()
-                                .rounded(px(7.))
-                                .bg(rgba(0xEF444424))
-                                .border_1()
-                                .border_color(p.status_error)
-                                .text_xs()
-                                .text_color(p.status_error)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .hover(move |s| s.bg(rgba(0xEF444438)))
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    let _ = this.cmd.send(BridgeCmd::Interrupt { session_id: sid_int.clone() });
-                                }))
-                                .child("■")
-                                .child(self.tr("Interromper", "Stop")),
-                        )
-                    })
-            )
+            .child(div().w_full().min_w_0().child(self.composer.clone()))
             .child(
                 div()
                     .flex()
@@ -3406,7 +3594,7 @@ impl LunaApp {
                             .gap_1p5()
                             .child(model_wrap)
                             .children(effort_wrap)
-                            .child(render_context_ring(ctx_used, ctx_limit, p)),
+                            .child(context_wrap),
                     )
                     .child(
                         div()
@@ -3414,6 +3602,7 @@ impl LunaApp {
                             .items_center()
                             .gap_1p5()
                             .child(perm_toggle)
+                            .children(interrupt_btn)
                             .child(send_btn),
                     ),
             );
@@ -3453,6 +3642,7 @@ impl LunaApp {
         question_id: String,
         questions: Vec<QuestionItem>,
         p: Palette,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let q_key = chave_da_pergunta(&question_id);
@@ -3565,11 +3755,13 @@ impl LunaApp {
                     .child(q_cur.question.clone()),
             );
 
+        let is_last = step + 1 >= total;
         let mut opts_col = div().flex().flex_col().gap_1p5();
         for (oi, opt) in q_cur.options.iter().enumerate() {
             let sel = opts_selected[oi];
             let multi = q_cur.multi_select;
-            let (sid_o, key_o) = (session_id.to_string(), q_key.clone());
+            let (sid_o, qid_o, key_o, qs_o) = (session_id.to_string(), question_id.clone(), q_key.clone(), questions.clone());
+            let opt_label_click = opt.label.clone();
             let marker = if multi {
                 if sel { "☑" } else { "☐" }
             } else if sel {
@@ -3591,8 +3783,23 @@ impl LunaApp {
                     .bg(if sel { p.allow_all_bg } else { p.bg_surface_elevated })
                     .cursor_pointer()
                     .hover(move |st| st.border_color(p.border_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let is_other = matches!(
+                            opt_label_click.trim().trim_end_matches('.').to_ascii_lowercase().as_str(),
+                            "outro" | "other"
+                        );
+                        if is_other {
+                            this.question_states.borrow_mut().para(&sid_o, &key_o).select_other(step, multi);
+                            let fh = this.question_other_input.read(cx).focus_handle(cx);
+                            window.focus(&fh);
+                            cx.notify();
+                            return;
+                        }
                         this.question_states.borrow_mut().para(&sid_o, &key_o).toggle_option(step, oi, multi);
+                        if !multi {
+                            this.advance_or_submit_question(&sid_o, &qid_o, &key_o, &qs_o, is_last, cx);
+                            return;
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -3672,9 +3879,21 @@ impl LunaApp {
                 ),
         );
 
-        if other_active {
+        let (other_pct, other_busy) = {
+            let mut anim = self.question_other_anim.borrow_mut();
+            anim.set_target(if other_active { 100.0 } else { 0.0 });
+            anim.step()
+        };
+        if other_busy {
+            window.request_animation_frame();
+        }
+        let other_frac = (other_pct / 100.0).clamp(0.0, 1.0);
+        if other_frac > 0.01 {
             opts_col = opts_col.child(
                 div()
+                    .h(px(38.0 * other_frac))
+                    .opacity(other_frac)
+                    .overflow_hidden()
                     .px_2p5()
                     .py_1p5()
                     .rounded(px(7.))
@@ -3692,7 +3911,7 @@ impl LunaApp {
         let qid_sub = question_id;
         let key_sub = q_key;
         let qs_all = questions;
-        let is_last = step + 1 >= total;
+        let show_submit = q_cur.multi_select || other_active;
 
         let mut footer = div().flex_none().flex().items_center().justify_between().pt_1();
         if step > 0 {
@@ -3705,7 +3924,7 @@ impl LunaApp {
                     cx.notify();
                 },
             )));
-        } else {
+        } else if show_submit {
             footer = footer.child(div());
         }
 
@@ -3715,47 +3934,65 @@ impl LunaApp {
             self.tr("Próxima", "Next")
         };
 
-        footer = footer.child(
-            div()
-                .id("q-submit")
-                .flex_none()
-                .whitespace_nowrap()
-                .px_3()
-                .py_1p5()
-                .rounded(px(6.))
-                .text_size(px(12.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .bg(if can_submit { p.text_primary } else { p.bg_surface_elevated })
-                .text_color(if can_submit { p.text_primary_fg } else { p.text_subtle })
-                .when(can_submit, |d| d.cursor_pointer())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !can_submit {
-                        return;
-                    }
-                    let cur_other = this.question_other_input.read(cx).text();
-                    if !is_last {
-                        let next_other = this.question_states.borrow_mut().para(&sid_sub, &key_sub).next_step(&cur_other);
-                        this.question_other_input.update(cx, |t, cx| t.set_text(&next_other, cx));
-                        cx.notify();
-                        return;
-                    }
-                    // Envio em curso: o segundo clique é ignorado. Respostas ficam até `question_resolved` ou erro.
-                    if !this.question_states.borrow_mut().marca_envio(&sid_sub, &key_sub) {
-                        return;
-                    }
-                    let answers = this.question_states.borrow_mut().para(&sid_sub, &key_sub).build_answers(&qs_all, &cur_other);
-                    let _ = this.cmd.send(BridgeCmd::RespondQuestion {
-                        session_id: sid_sub.clone(),
-                        id: qid_sub.clone(),
-                        outcome: QuestionRespondOutcome::Answered,
-                        answers,
-                    });
-                    cx.notify();
-                }))
-                .child(action_label),
-        );
+        if show_submit {
+            footer = footer.child(
+                div()
+                    .id("q-submit")
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .bg(if can_submit { p.text_primary } else { p.bg_surface_elevated })
+                    .text_color(if can_submit { p.text_primary_fg } else { p.text_subtle })
+                    .when(can_submit, |d| d.cursor_pointer())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !can_submit {
+                            return;
+                        }
+                        this.advance_or_submit_question(&sid_sub, &qid_sub, &key_sub, &qs_all, is_last, cx);
+                    }))
+                    .child(action_label),
+            );
+        }
 
-        card.child(footer)
+        if step > 0 || show_submit {
+            card.child(footer)
+        } else {
+            card
+        }
+    }
+
+    fn advance_or_submit_question(
+        &mut self,
+        sid: &str,
+        qid: &str,
+        q_key: &str,
+        qs_all: &[QuestionItem],
+        is_last: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let cur_other = self.question_other_input.read(cx).text();
+        if !is_last {
+            let next_other = self.question_states.borrow_mut().para(sid, q_key).next_step(&cur_other);
+            self.question_other_input.update(cx, |t, cx| t.set_text(&next_other, cx));
+            cx.notify();
+            return;
+        }
+        // Envio em curso: o segundo clique é ignorado. Respostas ficam até `question_resolved` ou erro.
+        if !self.question_states.borrow_mut().marca_envio(sid, q_key) {
+            return;
+        }
+        let answers = self.question_states.borrow_mut().para(sid, q_key).build_answers(qs_all, &cur_other);
+        let _ = self.cmd.send(BridgeCmd::RespondQuestion {
+            session_id: sid.to_string(),
+            id: qid.to_string(),
+            outcome: QuestionRespondOutcome::Answered,
+            answers,
+        });
+        cx.notify();
     }
 
     fn render_modal(&self, p: Palette, cx: &mut Context<Self>) -> Option<gpui::Div> {

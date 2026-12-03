@@ -523,3 +523,36 @@ fn por_lotes_divide_em_blocos_e_para_no_primeiro_erro() {
     assert_eq!(erro, Err("falhou".to_string()));
     assert_eq!(tentativas.get(), 1, "não segue para o próximo lote depois do erro");
 }
+
+#[test]
+fn branches_lista_cria_e_troca_em_fluxo_completo_de_dev() {
+    exige_git!();
+    com_limite("branches-fluxo", || {
+        let repo = Repo::com_commit_inicial("branches-fluxo");
+        assert_eq!(list_branches(repo.dir()).expect("listar inicial"), vec!["main"]);
+
+        assert!(create_branch(repo.dir(), "   ").is_err(), "nome vazio deve falhar");
+        assert!(create_branch(repo.dir(), "feat com espaco").is_err(), "espaço deve falhar");
+
+        assert_eq!(
+            create_branch(repo.dir(), "feat/nova-api").expect("criar branch"),
+            "Branch criada: feat/nova-api"
+        );
+        let snap1 = read_git_snapshot(repo.dir(), &WorkspaceSnapshot::default()).expect("snapshot");
+        assert_eq!(snap1.branch, "feat/nova-api");
+        assert_eq!(list_branches(repo.dir()).expect("listar"), vec!["feat/nova-api", "main"]);
+
+        // Simula trabalho na branch nova: editar, preparar, despreparar, preparar e commitar.
+        repo.escreve("api.txt", "endpoint\n");
+        stage(repo.dir(), &s(&["api.txt"])).expect("stage");
+        unstage(repo.dir(), &s(&["api.txt"])).expect("unstage");
+        stage(repo.dir(), &s(&["api.txt"])).expect("stage novamente");
+        assert_eq!(commit(repo.dir(), "feat: endpoint").expect("commit"), "Commit criado.");
+
+        // Volta manualmente para `main` e verifica que o working tree reflete `main`.
+        assert_eq!(checkout_branch(repo.dir(), "main").expect("checkout main"), "Branch: main");
+        let snap2 = read_git_snapshot(repo.dir(), &WorkspaceSnapshot::default()).expect("snapshot main");
+        assert_eq!(snap2.branch, "main");
+        assert!(!repo.dir().join("api.txt").exists());
+    });
+}
