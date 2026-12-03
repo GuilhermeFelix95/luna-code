@@ -106,7 +106,6 @@ pub enum BridgeMsg {
         session_ref: String,
     },
     SessionTransferred {
-        old_session_id: String,
         new_session: SessionInfo,
     },
     TransferFailed {
@@ -542,7 +541,6 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                     let _ = client.events_subscribe(&resumed.session_id, 0).await;
                     let _ = ui
                         .send(BridgeMsg::SessionTransferred {
-                            old_session_id: session_id,
                             new_session: info,
                         })
                         .await;

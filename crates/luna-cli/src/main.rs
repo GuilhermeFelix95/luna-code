@@ -9,6 +9,7 @@
 //!
 //! `LUNA_ENDPOINT_SUFFIX` seleciona outra instancia do daemon (testes e perfis).
 
+mod computer;
 mod connect;
 mod run;
 
@@ -17,7 +18,7 @@ use luna_ipc::Listener;
 use std::{path::PathBuf, process::ExitCode};
 
 fn usage() -> ExitCode {
-    eprintln!("uso:\n  luna daemon\n  luna status\n  luna shutdown\n  luna run --cli <opencode|antigravity|claude|codex> [--cwd DIR] [--permission approve|deny|ask] [--raw] [--keep] \"prompt\"\n  luna --version");
+    eprintln!("uso:\n  luna daemon\n  luna status\n  luna shutdown\n  luna run --cli <opencode|antigravity|claude|codex> [--cwd DIR] [--permission approve|deny|ask] [--raw] [--keep] \"prompt\"\n  luna computer <comando> [opcoes] [--json]\n  luna mcp\n  luna --version");
     ExitCode::from(2)
 }
 
@@ -33,6 +34,8 @@ async fn main() -> ExitCode {
         Some("status") => status().await,
         Some("shutdown") => shutdown().await,
         Some("run") => run::run(args.collect()).await,
+        Some("computer") => computer::run(args.collect()),
+        Some("mcp") => computer::mcp::run(),
         _ => return usage(),
     };
     match result {

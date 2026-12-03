@@ -3192,8 +3192,11 @@ dependencies = [
  "luna-core",
  "luna-ipc",
  "luna-protocol",
+ "serde",
  "serde_json",
  "tokio",
+ "windows 0.61.3",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
