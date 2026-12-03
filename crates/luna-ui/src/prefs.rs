@@ -36,6 +36,9 @@ pub struct UserPrefs {
     /// Configurações > Notificações > "Som da Luna" (P13).
     #[serde(default = "default_true")]
     pub notify_sound: bool,
+    /// Configurações > Computer Use: desligado por padrão; quando desligado só roda via `/luna-computer`.
+    #[serde(default)]
+    pub computer_use: bool,
 }
 
 impl Default for UserPrefs {
@@ -47,6 +50,7 @@ impl Default for UserPrefs {
             right_width: RIGHT_PANEL_DEFAULT_WIDTH,
             notify_toast: true,
             notify_sound: true,
+            computer_use: false,
         }
     }
 }

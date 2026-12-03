@@ -84,10 +84,80 @@ impl LunaApp {
             .child(grupo)
             .child(teste)
     }
+
+    pub(crate) fn painel_computer_use(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let ligada = self.prefs.computer_use;
+        let chave = linha_chave(
+            "set-computer-use",
+            self.tr("Ativar Computer Use", "Enable Computer Use"),
+            self.tr(
+                "Desligado por padrão: só executa quando você chamar /luna-computer. Quando ligado, os agentes podem controlar janelas, mouse, teclado e screenshots livremente.",
+                "Off by default: only runs when you invoke /luna-computer. When on, agents can freely control windows, mouse, keyboard, and screenshots.",
+            ),
+            ligada,
+            p,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.prefs.computer_use = !this.prefs.computer_use;
+            this.prefs.save();
+            sync_computer_use_skill(this.prefs.computer_use);
+            cx.notify();
+        }));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(chave)
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(7.))
+                    .bg(p.bg_base)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(if ligada {
+                        self.tr(
+                            "Estado: liberado automaticamente para os agentes (CLI `luna computer` e skill `/luna-computer`).",
+                            "Status: enabled automatically for agents (`luna computer` CLI and `/luna-computer` skill).",
+                        )
+                    } else {
+                        self.tr(
+                            "Estado: desligado — só será usado quando você digitar `/luna-computer` no chat.",
+                            "Status: disabled — only used when you type `/luna-computer` in chat.",
+                        )
+                    }),
+            )
+    }
+}
+
+fn sync_computer_use_skill(enabled: bool) {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join(if cfg!(windows) { "luna.exe" } else { "luna" })))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from(if cfg!(windows) { "luna.exe" } else { "luna" }));
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([
+        "computer",
+        "install-skill",
+        if enabled { "--enabled" } else { "--disabled" },
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.spawn();
 }
 
 /// Linha com título, descrição e chave à direita. Clicar em qualquer parte alterna a chave.
-fn linha_chave(id: &'static str, titulo: &str, descricao: &str, ligada: bool, p: Palette) -> Stateful<Div> {
+pub(crate) fn linha_chave(id: &'static str, titulo: &str, descricao: &str, ligada: bool, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
         .flex()

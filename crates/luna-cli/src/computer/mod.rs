@@ -70,6 +70,14 @@ pub fn exec_command(cmd: &str, args: &[String]) -> Result<Value, String> {
     let win_id = flag_u64(args, "--window-id")?;
     let win_ix = flag_usize(args, "--window-index")?;
     let no_shot = has_flag(args, "--no-screenshot");
+    let via_skill = has_flag(args, "--via-skill");
+
+    if !matches!(cmd, "capabilities" | "install-skill") && !via_skill && !is_computer_use_enabled() {
+        return Err(
+            "Computer Use esta desligado nas Configuracoes. Ative em Configuracoes > Computer Use ou chame via /luna-computer."
+                .into(),
+        );
+    }
 
     match cmd {
         "capabilities" => Ok(json!({
@@ -88,8 +96,15 @@ pub fn exec_command(cmd: &str, args: &[String]) -> Result<Value, String> {
             }
         })),
         "install-skill" => {
-            let paths = skill::install_skill()?;
-            Ok(json!({ "installed": paths }))
+            let enabled = if has_flag(args, "--enabled") {
+                true
+            } else if has_flag(args, "--disabled") {
+                false
+            } else {
+                is_computer_use_enabled()
+            };
+            let paths = skill::install_skill(enabled)?;
+            Ok(json!({ "installed": paths, "autoEnabled": enabled }))
         }
         "list-apps" => Ok(json!({ "apps": win32::list_apps() })),
         "list-windows" => Ok(json!({ "windows": win32::list_windows(app.as_deref()) })),
@@ -270,7 +285,7 @@ fn first_positional(args: &[String]) -> Option<String> {
             continue;
         }
         if a.starts_with("--") {
-            if !matches!(a.as_str(), "--json" | "--no-screenshot" | "--desktop" | "--double" | "--background" | "--force" | "--text-stdin" | "--value-stdin") {
+            if !matches!(a.as_str(), "--json" | "--no-screenshot" | "--desktop" | "--double" | "--background" | "--force" | "--text-stdin" | "--value-stdin" | "--via-skill" | "--enabled" | "--disabled") {
                 skip_next = true;
             }
             continue;
@@ -278,6 +293,34 @@ fn first_positional(args: &[String]) -> Option<String> {
         return Some(a.clone());
     }
     None
+}
+
+fn is_computer_use_enabled() -> bool {
+    if std::env::var("LUNA_COMPUTER_USE").ok().as_deref() == Some("1") {
+        return true;
+    }
+    let Some(path) = prefs_path() else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v["computer_use"].as_bool())
+        .unwrap_or(false)
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    base.map(|d| d.join("luna-code").join("prefs.json"))
 }
 
 fn print_help() {

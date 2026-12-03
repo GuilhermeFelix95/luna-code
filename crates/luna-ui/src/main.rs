@@ -102,6 +102,7 @@ enum SettingsSection {
     Themes,
     Languages,
     Notifications,
+    ComputerUse,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4542,6 +4543,7 @@ impl LunaApp {
                 let is_themes = self.settings_section == SettingsSection::Themes;
                 let is_langs = self.settings_section == SettingsSection::Languages;
                 let is_notify = self.settings_section == SettingsSection::Notifications;
+                let is_comp = self.settings_section == SettingsSection::ComputerUse;
                 let is_dark = self.prefs.theme == ThemeMode::Dark;
                 let is_pt = self.prefs.lang == Lang::PtBr;
 
@@ -4615,14 +4617,34 @@ impl LunaApp {
                                 cx.notify();
                             }))
                             .child(self.tr("Notificações", "Notifications")),
+                    )
+                    .child(
+                        div()
+                            .id("nav-computer-use")
+                            .flex()
+                            .items_center()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(is_comp, |d| d.bg(p.bg_surface_elevated).text_color(p.text_primary))
+                            .when(!is_comp, |d| d.text_color(p.text_muted).hover(move |s| s.bg(p.bg_surface)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_section = SettingsSection::ComputerUse;
+                                cx.notify();
+                            }))
+                            .child("Computer Use"),
                     );
 
                 let section_title = if is_themes {
                     self.tr("Temas", "Themes")
                 } else if is_langs {
                     self.tr("Idiomas", "Languages")
-                } else {
+                } else if is_notify {
                     self.tr("Notificações", "Notifications")
+                } else {
+                    "Computer Use"
                 };
                 let panel_body = if is_themes {
                     div()
@@ -4767,8 +4789,10 @@ impl LunaApp {
                                         .child(div().text_xs().text_color(p.text_muted).child(if !is_pt { "✓" } else { "" })),
                                 ),
                         )
-                } else {
+                } else if is_notify {
                     self.painel_notificacoes(p, cx)
+                } else {
+                    self.painel_computer_use(p, cx)
                 };
 
                 // Notificações tem mais conteúdo (2 chaves + teste): altura maior, limitada a 90% da janela,
