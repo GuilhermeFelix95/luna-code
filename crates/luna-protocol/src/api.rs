@@ -20,6 +20,7 @@ pub mod method {
     pub const SESSION_RENAME: &str = "session.rename";
     pub const SESSION_CLOSE: &str = "session.close";
     pub const SESSION_CLEAR: &str = "session.clear";
+    pub const SESSION_TRANSFER: &str = "session.transfer";
     pub const PERMISSION_RESPOND: &str = "permission.respond";
     pub const QUESTION_RESPOND: &str = "question.respond";
     pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
@@ -111,6 +112,18 @@ pub struct SessionResumeParams {
     pub cli: String,
     pub cwd: String,
     pub session_ref: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionTransferParams {
+    pub session_id: String,
+    pub cli: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
