@@ -2475,21 +2475,10 @@ impl LunaApp {
             );
         }
 
-        let mut model_box = div()
-            .id("tr-model-list")
-            .max_h(px(140.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .p_1()
-            .rounded(px(6.))
-            .bg(p.bg_base)
-            .border_1()
-            .border_color(p.border_subtle);
+        let mut model_col = div().flex().flex_col().gap_0p5().p_1();
 
         let is_default_model = self.transfer_model.is_none();
-        model_box = model_box.child(
+        model_col = model_col.child(
             div()
                 .id("tr-mod-default")
                 .px_2()
@@ -2519,7 +2508,7 @@ impl LunaApp {
                     let sel = self.transfer_model.as_deref() == Some(m.id.as_str());
                     let mid = m.id.clone();
                     let meff = m.efforts.first().cloned();
-                    model_box = model_box.child(
+                    model_col = model_col.child(
                         div()
                             .id(("tr-mod", ix))
                             .px_2()
@@ -2544,26 +2533,27 @@ impl LunaApp {
                 }
             }
             ModelsState::Loading => {
-                model_box = model_box.child(div().px_2().py_1().text_xs().text_color(p.text_subtle).child(self.tr("Carregando modelos...", "Loading models...")));
+                model_col = model_col.child(div().px_2().py_1().text_xs().text_color(p.text_subtle).child(self.tr("Carregando modelos...", "Loading models...")));
             }
             _ => {}
         }
 
-        let mut pop = div()
-            .id("pop-transfer")
-            .absolute()
-            .top(px(48.))
-            .right(px(12.))
-            .w(px(330.))
-            .p_3()
-            .rounded(px(10.))
-            .bg(p.bg_surface_elevated)
+        let model_box = div()
+            .id("tr-model-list")
+            .max_h(px(150.))
+            .overflow_y_scroll()
+            .scrollbar_width(px(4.))
+            .rounded(px(6.))
+            .bg(p.bg_base)
             .border_1()
-            .border_color(p.border_hover)
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .border_color(p.border_subtle)
+            .child(model_col);
+
+        let mut pop_col = div()
             .flex()
             .flex_col()
             .gap_2p5()
+            .p_3()
             .child(div().text_xs().text_color(p.text_primary).child(self.tr("Transferir para outro agente", "Transfer to another agent")))
             .child(cli_row)
             .child(model_box);
@@ -2592,10 +2582,10 @@ impl LunaApp {
                         .child(eff.clone()),
                 );
             }
-            pop = pop.child(eff_row);
+            pop_col = pop_col.child(eff_row);
         }
 
-        pop.child(
+        pop_col = pop_col.child(
             div()
                 .px_2()
                 .py_1()
@@ -2650,7 +2640,23 @@ impl LunaApp {
                             self.tr("Transferir", "Transfer")
                         }),
                 ),
-        )
+        );
+
+        div()
+            .id("pop-transfer")
+            .absolute()
+            .top(px(48.))
+            .right(px(12.))
+            .w(px(330.))
+            .max_h(px(460.))
+            .overflow_y_scroll()
+            .scrollbar_width(px(4.))
+            .rounded(px(10.))
+            .bg(p.bg_surface_elevated)
+            .border_1()
+            .border_color(p.border_hover)
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(pop_col)
     }
 
     fn render_stream(
