@@ -683,7 +683,8 @@ Outras escolhas de implementação, sem texto na spec:
 **Problema:** sem suporte a tabelas, as linhas viram um parágrafo corrido com `|` cru.
 
 **Componente:** bloco de tabela dentro da coluna do chat (680 px). Tabela GFM: cabeçalho + linhas de dados.
-- **Caixa:** fundo `bg-surface`, borda `border-subtle` de 1 px, raio 8 px. A caixa rola na horizontal quando as colunas não cabem; a página nunca rola na horizontal.
+- **Modo responsivo (cards verticais):** quando a largura natural da tabela ultrapassa a largura disponível da coluna do chat (até 680 px, ou menor em janela estreita), a tabela é renderizada em **layout vertical** dentro de um container único (`bg-surface`, borda `border-subtle` de 1 px, raio 8 px). Cada linha vira um registro empilhado separado por divisória fina (`border-subtle`), com a **1ª coluna em destaque** (`semibold`, `text-primary`) e os demais campos empilhados (`Rótulo` em `text-muted` 11,5 px + `Valor` em `text-primary` 12,5 px, com quebra em várias linhas inclusive para caminhos longos).
+- **Caixa (quando cabe na coluna):** fundo `bg-surface`, borda `border-subtle` de 1 px, raio 8 px. Se ainda houver transbordo horizontal, rola na horizontal com barra de rolagem visível embaixo (`scrollbar_width` 5 px); a página nunca rola na horizontal.
 - **Cabeçalho:** fundo `bg-surface-elevated`, 12,5 px semibold, `text-primary`, sem quebra de linha, divisória inferior de 1 px `border-subtle`.
 - **Células:** 12,5 px, `text-primary`, padding 6 px vertical e 10 px horizontal, alinhadas ao topo. Divisórias de 1 px `border-subtle` entre linhas e entre colunas (sem borda após a última linha). Sem zebra e sem hover.
 - **Largura das colunas:** pelo conteúdo, mínimo 72 px e máximo 320 px por coluna. Texto maior que o máximo quebra em várias linhas (é conteúdo do assistente, não controle de ação). A tabela tem a largura natural das colunas; se for menor que a coluna do chat, não estica.

@@ -1169,7 +1169,7 @@ fn render_chat_item(
     streaming: bool,
     lang: Lang,
     state: Rc<RefCell<AppState>>,
-    p: Palette,
+    (p, chat_max_w): (Palette, f32),
     cx: &mut Context<LunaApp>,
 ) -> gpui::AnyElement {
     let row = match &item.kind {
@@ -1184,7 +1184,7 @@ fn render_chat_item(
                 .text_sm()
                 .child(item.text.clone()),
         ),
-        ItemKind::Assistant => markdown::render_markdown(&item.text, p),
+        ItemKind::Assistant => markdown::render_markdown(&item.text, p, chat_max_w),
         ItemKind::System => div()
             .px_3()
             .py_2()
@@ -2376,8 +2376,12 @@ impl LunaApp {
         if !s.items.is_empty() {
             let list_el = list(
                 self.list_state.clone(),
-                cx.processor(move |this, idx, _, cx| {
+                cx.processor(move |this, idx, window, cx| {
                     let epoch = this.beam_epoch;
+                    let win_w = largura_janela(window);
+                    let left_w = if is_narrow(win_w) || this.prefs.sidebar_rail { 44.0 } else { 204.0 };
+                    let right_w = 44.0 + if !is_narrow(win_w) && this.right_tab.is_some() { this.prefs.right_width } else { 0.0 };
+                    let chat_max_w = (win_w - left_w - right_w - 48.0).clamp(240.0, 680.0);
                     let st_b = this.state.borrow();
                     let (item, streaming, tool_group, card) = match st_b.selected() {
                         Some(sv) => {
@@ -2435,7 +2439,7 @@ impl LunaApp {
                             streaming,
                             this.prefs.lang,
                             this.state.clone(),
-                            p,
+                            (p, chat_max_w),
                             cx,
                         ),
                     };

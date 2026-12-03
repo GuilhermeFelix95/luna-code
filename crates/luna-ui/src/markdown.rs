@@ -387,7 +387,7 @@ fn to_styled_text(data: &StyledTextData, p: Palette) -> StyledText {
     StyledText::new(data.text.clone()).with_highlights(highlights)
 }
 
-fn render_block(block: &MdBlock, p: Palette) -> gpui::Div {
+fn render_block(block: &MdBlock, p: Palette, max_width: f32) -> gpui::Div {
     match block {
         MdBlock::Heading { level, content } => {
             let d = div()
@@ -453,11 +453,11 @@ fn render_block(block: &MdBlock, p: Palette) -> gpui::Div {
                 .flex_col()
                 .gap_1();
             for c in children {
-                q = q.child(render_block(c, p));
+                q = q.child(render_block(c, p, max_width));
             }
             q
         }
-        MdBlock::Table { aligns, header, rows } => render_tabela(aligns, header, rows, p),
+        MdBlock::Table { aligns, header, rows } => render_tabela(aligns, header, rows, p, max_width),
         MdBlock::Rule => div().w_full().h(px(1.)).my_1().bg(p.border_subtle),
     }
 }
@@ -490,8 +490,66 @@ pub fn largura_total(larguras: &[f32]) -> f32 {
     larguras.iter().sum()
 }
 
-fn render_tabela(aligns: &[ColAlign], header: &[StyledTextData], rows: &[Vec<StyledTextData>], p: Palette) -> gpui::Div {
+/// Decisão responsiva de P15: vira cards verticais quando a largura natural ultrapassa a largura disponível.
+pub fn tabela_usa_cards_verticais(larguras: &[f32], max_width: f32) -> bool {
+    !larguras.is_empty() && largura_total(larguras) > max_width
+}
+
+fn render_tabela_vertical(header: &[StyledTextData], rows: &[Vec<StyledTextData>], ncols: usize, p: Palette) -> gpui::Div {
+    let mut box_div = div()
+        .w_full()
+        .min_w_0()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(p.border_subtle)
+        .bg(p.bg_surface)
+        .flex()
+        .flex_col();
+    for (i, r) in rows.iter().enumerate() {
+        let mut card = div().w_full().min_w_0().px(px(12.)).py(px(10.)).flex().flex_col().gap(px(6.));
+        if i + 1 < rows.len() {
+            card = card.border_b_1().border_color(p.border_subtle);
+        }
+        // 1ª coluna em destaque como título do registro.
+        let titulo = match r.first() {
+            Some(d) if !d.text.is_empty() => div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_primary)
+                .child(to_styled_text(d, p)),
+            _ => div().w_full().min_w_0().text_size(px(13.)).text_color(p.text_subtle).child("—"),
+        };
+        card = card.child(titulo);
+        for c in 1..ncols {
+            let mut field = div().w_full().min_w_0().flex().flex_col().gap(px(2.));
+            if let Some(h) = header.get(c)
+                && !h.text.is_empty()
+            {
+                field = field.child(div().w_full().min_w_0().text_size(px(11.5)).text_color(p.text_muted).child(h.text.clone()));
+            }
+            let val = match r.get(c) {
+                Some(d) if !d.text.is_empty() => div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(12.5))
+                    .text_color(p.text_primary)
+                    .child(to_styled_text(d, p)),
+                _ => div().w_full().min_w_0().text_size(px(12.5)).text_color(p.text_subtle).child("—"),
+            };
+            card = card.child(field.child(val));
+        }
+        box_div = box_div.child(card);
+    }
+    box_div
+}
+
+fn render_tabela(aligns: &[ColAlign], header: &[StyledTextData], rows: &[Vec<StyledTextData>], p: Palette, max_width: f32) -> gpui::Div {
     let larguras = larguras_colunas(header, rows);
+    if tabela_usa_cards_verticais(&larguras, max_width) && !rows.is_empty() {
+        return render_tabela_vertical(header, rows, larguras.len(), p);
+    }
     let celula = |d: Option<&StyledTextData>, c: usize, cabecalho: bool, ultima_linha: bool| {
         let mut el = div()
             .w(px(larguras[c]))
@@ -544,6 +602,8 @@ fn render_tabela(aligns: &[ColAlign], header: &[StyledTextData], rows: &[Vec<Sty
             .min_w_0()
             .max_w_full()
             .overflow_x_scroll()
+            .scrollbar_width(px(5.))
+            .pb(px(5.))
             .rounded(px(8.))
             .border_1()
             .border_color(p.border_subtle)
@@ -552,14 +612,14 @@ fn render_tabela(aligns: &[ColAlign], header: &[StyledTextData], rows: &[Vec<Sty
     )
 }
 
-pub fn render_markdown(text: &str, p: Palette) -> gpui::Div {
+pub fn render_markdown(text: &str, p: Palette, max_width: f32) -> gpui::Div {
     let blocks = parse_cached(text);
     if blocks.is_empty() {
         return div().text_sm().text_color(p.text_primary).child(text.to_string());
     }
     let mut col = div().w_full().flex().flex_col().gap_2();
     for b in blocks.iter() {
-        col = col.child(render_block(b, p));
+        col = col.child(render_block(b, p, max_width));
     }
     col
 }
@@ -709,7 +769,7 @@ Depois");
         let _ = render_markdown("| A | B | C |
 |---|---|---|
 | 1 |
-", crate::tokens::Palette::dark());
+", crate::tokens::Palette::dark(), 680.);
         assert!(matches!(blocks[0], MdBlock::Table { .. }));
     }
 
@@ -723,5 +783,13 @@ Depois");
         let w = larguras_colunas(header, rows);
         assert_eq!(largura_total(&w), w[0] + w[1] + w[2]);
         assert!(largura_total(&w) > 680., "tabela larga passa da coluna do chat: {}", largura_total(&w));
+        assert!(tabela_usa_cards_verticais(&w, 680.));
+        assert!(!tabela_usa_cards_verticais(&[100., 120.], 680.));
+        assert!(tabela_usa_cards_verticais(&[100., 220.], 300.));
+        let _ = render_markdown(
+            "| Nome | Caminho |\n|---|---|\n| Alfa | C:\\Users\\exemplo\\Documents\\alfa\\dados.xlsx |\n",
+            crate::tokens::Palette::dark(),
+            260.,
+        );
     }
 }
