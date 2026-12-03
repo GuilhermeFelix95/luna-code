@@ -621,3 +621,56 @@ async fn session_clear_limpa_historico_e_reinicia_mesma_aba() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].title.as_deref(), Some("Minha Sessao"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_transfer_encadeia_previous_session_e_envia_handoff() {
+    let d = start_daemon().await;
+    let (c, mut n) = connect(&d).await;
+    c.state_subscribe().await.unwrap();
+    let s = c.session_create("scripted", &cwd()).await.unwrap();
+    c.session_rename(&s.session_id, "Tarefa Handoff").await.unwrap();
+    c.events_subscribe(&s.session_id, 0).await.unwrap();
+    c.session_prompt(&s.session_id, "implementar login").await.unwrap();
+    let p = events_until(&mut n, is_permission_request).await;
+    let pid = match &p.last().unwrap().event {
+        Event::PermissionRequested { id, .. } => id.clone(),
+        _ => unreachable!(),
+    };
+    c.permission_respond(&s.session_id, &pid, Decision::Approve).await.unwrap();
+    events_until(&mut n, is_turn_finished).await;
+
+    let res = c
+        .session_transfer(luna_protocol::api::SessionTransferParams {
+            session_id: s.session_id.clone(),
+            cli: "scripted".into(),
+            model: None,
+            effort: None,
+            note: Some("continue com testes".into()),
+        })
+        .await
+        .unwrap();
+
+    assert_ne!(res.session_id, s.session_id);
+    assert_eq!(res.previous_session_id.as_deref(), Some(s.session_id.as_str()));
+
+    let (_c2, mut n2) = connect(&d).await;
+    c.events_subscribe(&res.session_id, 0).await.unwrap();
+    let p2 = events_until(&mut n, is_permission_request).await;
+    assert!(p2.iter().any(|e| matches!(
+        &e.event,
+        Event::MessageFinal { role: luna_protocol::Role::User, text, .. }
+        if text.contains("implementar login") && text.contains("continue com testes")
+    )));
+    let pid2 = match &p2.last().unwrap().event {
+        Event::PermissionRequested { id, .. } => id.clone(),
+        _ => unreachable!(),
+    };
+    c.permission_respond(&res.session_id, &pid2, Decision::Approve).await.unwrap();
+    events_until(&mut n, is_turn_finished).await;
+    let _ = n2.try_recv();
+
+    let list = c.session_list().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].session_id, res.session_id);
+    assert_eq!(list[0].title.as_deref(), Some("Tarefa Handoff"));
+}

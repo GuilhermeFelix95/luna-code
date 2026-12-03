@@ -111,6 +111,7 @@ enum Popover {
     Effort,
     Context,
     Quotas,
+    Transfer,
 }
 
 /// Intervalo da atualização silenciosa das cotas (`ui/design.md` P14).
@@ -171,6 +172,11 @@ struct LunaApp {
     new_cli: &'static str,
     new_session_error: Option<CliErrorInfo>,
     creating_session: bool,
+    transfer_cli: &'static str,
+    transfer_model: Option<String>,
+    transfer_effort: Option<String>,
+    transfer_note_input: Entity<TextInput>,
+    transfer_busy: bool,
     /// Seletor de pasta e abertura pendente (um pedido por vez).
     abertura: AberturaPasta,
     cmd: UnboundedSender<BridgeCmd>,
@@ -219,6 +225,11 @@ impl LunaApp {
         });
         let question_other_input = cx.new(|cx| {
             let mut t = TextInput::new(cx, "Escreva sua resposta...");
+            t.set_text_color(text_col, cx);
+            t
+        });
+        let transfer_note_input = cx.new(|cx| {
+            let mut t = TextInput::new(cx, "Instrução opcional para o próximo agente...");
             t.set_text_color(text_col, cx);
             t
         });
@@ -297,6 +308,10 @@ impl LunaApp {
             this.switch_or_create_branch(name, !exists, cx);
         })
         .detach();
+        cx.subscribe(&transfer_note_input, |this: &mut LunaApp, _, _: &SubmitEvent, cx| {
+            this.confirm_transfer(cx);
+        })
+        .detach();
 
         let left_init = if prefs.sidebar_rail { 44.0 } else { 204.0 };
         Self {
@@ -346,6 +361,11 @@ impl LunaApp {
             new_cli: "claude",
             new_session_error: None,
             creating_session: false,
+            transfer_cli: "codex",
+            transfer_model: None,
+            transfer_effort: None,
+            transfer_note_input,
+            transfer_busy: false,
             abertura: AberturaPasta::default(),
             cmd,
             focus: cx.focus_handle(),
@@ -373,6 +393,7 @@ impl LunaApp {
         self.editor_line_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.question_other_input.update(cx, |t, cx| t.set_text_color(col, cx));
         self.git_ui.branch_input.update(cx, |t, cx| t.set_text_color(col, cx));
+        self.transfer_note_input.update(cx, |t, cx| t.set_text_color(col, cx));
     }
 
     fn models_state(&self, cli: &str) -> &ModelsState {
@@ -904,6 +925,28 @@ impl LunaApp {
                 self.question_states.borrow_mut().esquece(&session_id);
                 self.state.borrow_mut().clear_session(&session_id, &session_ref);
                 self.sync_list_len(false);
+                cx.notify();
+            }
+            BridgeMsg::SessionTransferred { old_session_id, new_session } => {
+                self.transfer_busy = false;
+                self.popover = Popover::None;
+                self.transfer_note_input.update(cx, |t, cx| t.set_text("", cx));
+                self.question_states.borrow_mut().esquece(&old_session_id);
+                let new_sid = new_session.session_id.clone();
+                let is_selected = {
+                    let mut st = self.state.borrow_mut();
+                    let was_sel = st.selected_session_id() == Some(old_session_id.as_str());
+                    st.replace_with_plan_b(&old_session_id, new_session);
+                    was_sel || st.selected_session_id() == Some(new_sid.as_str())
+                };
+                if is_selected {
+                    self.sync_list_len(true);
+                }
+                cx.notify();
+            }
+            BridgeMsg::TransferFailed { error } => {
+                self.transfer_busy = false;
+                self.state.borrow_mut().banner_error = Some(error);
                 cx.notify();
             }
             BridgeMsg::EventsLagged => {}
@@ -2271,6 +2314,47 @@ impl LunaApp {
             .when(!has_ws, |d| d.opacity(0.35))
             .child(icon("icons/plus.svg", px(14.), p.text_muted));
 
+        let can_transfer = selected.is_some_and(|s| !s.info.turn_active) && !self.transfer_busy;
+        let current_cli = selected.map(|s| s.info.cli.clone());
+        let transfer_btn = div()
+            .id("hdr-transfer-session")
+            .flex_none()
+            .px_2p5()
+            .py_1()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if self.popover == Popover::Transfer { p.border_hover } else { p.border_subtle })
+            .bg(if self.popover == Popover::Transfer { p.bg_surface_elevated } else { p.bg_surface })
+            .text_xs()
+            .text_color(if can_transfer { p.text_primary } else { p.text_subtle })
+            .when(can_transfer, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(p.bg_surface_elevated).border_color(p.border_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if this.popover == Popover::Transfer {
+                            this.popover = Popover::None;
+                        } else {
+                            let next_cli = match current_cli.as_deref() {
+                                Some("claude") => "codex",
+                                _ => "claude",
+                            };
+                            this.transfer_cli = next_cli;
+                            this.transfer_model = None;
+                            this.transfer_effort = None;
+                            for c in ["claude", "codex", "opencode", "antigravity"] {
+                                this.ensure_models(c);
+                            }
+                            this.popover = Popover::Transfer;
+                            let h = this.transfer_note_input.read(cx).focus_handle(cx);
+                            window.focus(&h);
+                        }
+                        cx.notify();
+                    }))
+            })
+            .when(!can_transfer, |d| d.opacity(0.45))
+            .child(self.tr("Transferir", "Transfer"));
+
         let header = div()
             .flex()
             .items_center()
@@ -2301,6 +2385,7 @@ impl LunaApp {
                                 .child(self.tr("Permitir tudo", "Allow all")),
                         )
                     })
+                    .child(transfer_btn)
                     .child(add_btn),
             );
 
@@ -2310,7 +2395,7 @@ impl LunaApp {
         // Dock inferior (permissao + composer)
         let dock = self.render_dock(selected, p, window, cx);
 
-        let mut main = div().flex().flex_col().flex_1().min_w_0().h_full().child(header);
+        let mut main = div().relative().flex().flex_col().flex_1().min_w_0().h_full().child(header);
         if let Some(err) = banner_error {
             main = main.child(
                 div()
@@ -2324,7 +2409,248 @@ impl LunaApp {
                     .child(err),
             );
         }
-        main.child(stream).child(dock)
+        main = main.child(stream).child(dock);
+        if self.popover == Popover::Transfer {
+            main = main.child(self.render_transfer_popover(p, cx));
+        }
+        main
+    }
+
+    fn confirm_transfer(&mut self, cx: &mut Context<Self>) {
+        if self.transfer_busy {
+            return;
+        }
+        let sid = {
+            let st = self.state.borrow();
+            let Some(s) = st.selected() else { return };
+            if s.info.turn_active {
+                return;
+            }
+            s.info.session_id.clone()
+        };
+        let note_raw = self.transfer_note_input.read(cx).text();
+        let note = (!note_raw.trim().is_empty()).then(|| note_raw.trim().to_string());
+        self.transfer_busy = true;
+        let _ = self.cmd.send(BridgeCmd::TransferSession {
+            session_id: sid,
+            cli: self.transfer_cli.to_string(),
+            model: self.transfer_model.clone(),
+            effort: self.transfer_effort.clone(),
+            note,
+        });
+        cx.notify();
+    }
+
+    fn render_transfer_popover(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let clis: [(&'static str, &'static str); 4] = [
+            ("claude", "Claude Code"),
+            ("codex", "Codex"),
+            ("opencode", "OpenCode"),
+            ("antigravity", "Antigravity"),
+        ];
+        let mut cli_row = div().flex().flex_wrap().gap_1p5();
+        for (id, label) in clis {
+            let sel = self.transfer_cli == id;
+            cli_row = cli_row.child(
+                div()
+                    .id(SharedString::from(format!("tr-cli-{id}")))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if sel { p.border_hover } else { p.border_subtle })
+                    .bg(if sel { p.bg_surface } else { p.bg_base })
+                    .text_xs()
+                    .text_color(if sel { p.text_primary } else { p.text_muted })
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.transfer_cli = id;
+                        this.transfer_model = None;
+                        this.transfer_effort = None;
+                        this.ensure_models(id);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
+        let mut model_box = div()
+            .id("tr-model-list")
+            .max_h(px(140.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_1()
+            .rounded(px(6.))
+            .bg(p.bg_base)
+            .border_1()
+            .border_color(p.border_subtle);
+
+        let is_default_model = self.transfer_model.is_none();
+        model_box = model_box.child(
+            div()
+                .id("tr-mod-default")
+                .px_2()
+                .py_1()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_xs()
+                .when(is_default_model, |d| d.bg(p.bg_surface).text_color(p.text_primary))
+                .when(!is_default_model, |d| d.text_color(p.text_muted).hover(move |s| s.bg(p.bg_surface)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.transfer_model = None;
+                    this.transfer_effort = None;
+                    cx.notify();
+                }))
+                .child(self.tr("Padrão da CLI", "CLI default")),
+        );
+
+        let mut available_efforts: Vec<String> = Vec::new();
+        match self.models_state(self.transfer_cli) {
+            ModelsState::Ready(list) => {
+                if let Some(sel_id) = &self.transfer_model
+                    && let Some(m) = list.iter().find(|m| &m.id == sel_id)
+                {
+                    available_efforts = m.efforts.clone();
+                }
+                for (ix, m) in list.iter().enumerate() {
+                    let sel = self.transfer_model.as_deref() == Some(m.id.as_str());
+                    let mid = m.id.clone();
+                    let meff = m.efforts.first().cloned();
+                    model_box = model_box.child(
+                        div()
+                            .id(("tr-mod", ix))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .when(sel, |d| d.bg(p.bg_surface).text_color(p.text_primary))
+                            .when(!sel, |d| d.text_color(p.text_muted).hover(move |s| s.bg(p.bg_surface)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.transfer_model = Some(mid.clone());
+                                this.transfer_effort = meff.clone();
+                                cx.notify();
+                            }))
+                            .child(div().min_w_0().uma_linha().child(m.name.clone()))
+                            .when(sel, |d| d.child(div().text_color(p.status_idle).child("✓"))),
+                    );
+                }
+            }
+            ModelsState::Loading => {
+                model_box = model_box.child(div().px_2().py_1().text_xs().text_color(p.text_subtle).child(self.tr("Carregando modelos...", "Loading models...")));
+            }
+            _ => {}
+        }
+
+        let mut pop = div()
+            .id("pop-transfer")
+            .absolute()
+            .top(px(48.))
+            .right(px(12.))
+            .w(px(330.))
+            .p_3()
+            .rounded(px(10.))
+            .bg(p.bg_surface_elevated)
+            .border_1()
+            .border_color(p.border_hover)
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(div().text_xs().text_color(p.text_primary).child(self.tr("Transferir para outro agente", "Transfer to another agent")))
+            .child(cli_row)
+            .child(model_box);
+
+        if !available_efforts.is_empty() {
+            let mut eff_row = div().flex().flex_wrap().gap_1();
+            for (ix, eff) in available_efforts.iter().enumerate() {
+                let sel = self.transfer_effort.as_deref() == Some(eff.as_str());
+                let eff_val = eff.clone();
+                eff_row = eff_row.child(
+                    div()
+                        .id(("tr-eff", ix))
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(if sel { p.border_hover } else { p.border_subtle })
+                        .bg(if sel { p.bg_surface } else { p.bg_base })
+                        .text_xs()
+                        .text_color(if sel { p.text_primary } else { p.text_muted })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.transfer_effort = Some(eff_val.clone());
+                            cx.notify();
+                        }))
+                        .child(eff.clone()),
+                );
+            }
+            pop = pop.child(eff_row);
+        }
+
+        pop.child(
+            div()
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .bg(p.bg_base)
+                .border_1()
+                .border_color(p.border_subtle)
+                .child(self.transfer_note_input.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    div()
+                        .id("tr-cancel-btn")
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.bg_surface))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.popover = Popover::None;
+                            cx.notify();
+                        }))
+                        .child(self.tr("Cancelar", "Cancel")),
+                )
+                .child(
+                    div()
+                        .id("tr-confirm-btn")
+                        .px_3()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(p.text_primary)
+                        .text_xs()
+                        .text_color(p.bg_base)
+                        .when(!self.transfer_busy, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_transfer(cx);
+                                }))
+                        })
+                        .when(self.transfer_busy, |d| d.opacity(0.5))
+                        .child(if self.transfer_busy {
+                            self.tr("Transferindo...", "Transferring...")
+                        } else {
+                            self.tr("Transferir", "Transfer")
+                        }),
+                ),
+        )
     }
 
     fn render_stream(

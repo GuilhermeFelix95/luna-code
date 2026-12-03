@@ -14,7 +14,8 @@ use luna_protocol::{
         ModelsListParams, OkResult, PermissionRespondParams, PermissionRuleCreateParams, PermissionRuleDeleteParams,
         PermissionRuleListParams, QuestionRespondParams, SessionChangedNotification, SessionClosedNotification,
         SessionCreateParams, SessionIdParams, SessionListParams, SessionPromptParams, SessionRenameParams,
-        SessionResumeParams, SessionSetModelParams, SessionSetPermissionModeParams, SubscribeParams, SubscribeResult,
+        SessionResumeParams, SessionSetModelParams, SessionSetPermissionModeParams, SessionTransferParams, SubscribeParams,
+        SubscribeResult,
         WorkspaceChangedNotification, WorkspaceCloseParams, WorkspaceListParams, WorkspaceOpenParams, WorkspaceUpdateParams,
     },
     jsonrpc::{classify, Incoming},
@@ -241,6 +242,7 @@ async fn call(core: &Arc<Core>, writer: &Writer, subscriptions: &Subscriptions, 
             json_of(OkResult::yes())?
         }
         method::SESSION_CLEAR => json_of(core.clear_session(&parse::<SessionIdParams>(params)?.session_id).await?)?,
+        method::SESSION_TRANSFER => json_of(core.transfer_session(parse::<SessionTransferParams>(params)?).await?)?,
         method::PERMISSION_RESPOND => {
             core.respond_permission(parse::<PermissionRespondParams>(params)?).await?;
             json_of(OkResult::yes())?

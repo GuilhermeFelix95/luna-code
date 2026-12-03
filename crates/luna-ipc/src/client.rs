@@ -222,6 +222,10 @@ impl Client {
             .session_ref)
     }
 
+    pub async fn session_transfer(&self, params: SessionTransferParams) -> Result<SessionResumed, CallError> {
+        self.call(method::SESSION_TRANSFER, &params).await
+    }
+
     pub async fn models_list(&self, cli: &str, cwd: Option<&str>, refresh: bool) -> Result<Vec<ModelInfo>, CallError> {
         let p = ModelsListParams { cli: cli.into(), cwd: cwd.map(str::to_string), refresh };
         Ok(self.call::<_, ModelsListResult>(method::MODELS_LIST, &p).await?.models)

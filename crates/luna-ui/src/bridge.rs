@@ -44,6 +44,13 @@ pub enum BridgeCmd {
     },
     CloseSession { session_id: String },
     ClearSession { session_id: String },
+    TransferSession {
+        session_id: String,
+        cli: String,
+        model: Option<String>,
+        effort: Option<String>,
+        note: Option<String>,
+    },
 }
 
 pub enum BridgeMsg {
@@ -97,6 +104,13 @@ pub enum BridgeMsg {
     SessionCleared {
         session_id: String,
         session_ref: String,
+    },
+    SessionTransferred {
+        old_session_id: String,
+        new_session: SessionInfo,
+    },
+    TransferFailed {
+        error: String,
     },
     EventsLagged,
     /// `question.respond` falhou: destrava o envio da pergunta (respostas mantidas) e mostra o erro no banner.
@@ -490,5 +504,53 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                 let _ = ui.send(BridgeMsg::Error(e.to_string())).await;
             }
         },
+        BridgeCmd::TransferSession { session_id, cli, model, effort, note } => {
+            let params = luna_protocol::api::SessionTransferParams {
+                session_id: session_id.clone(),
+                cli: cli.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                note,
+            };
+            match client.session_transfer(params).await {
+                Ok(resumed) => {
+                    let info = client
+                        .session_list_in(Some(&resumed.workspace_id))
+                        .await
+                        .ok()
+                        .and_then(|list| list.into_iter().find(|s| s.session_id == resumed.session_id))
+                        .unwrap_or_else(|| SessionInfo {
+                            session_id: resumed.session_id.clone(),
+                            workspace_id: resumed.workspace_id.clone(),
+                            cli: resumed.cli.clone(),
+                            cwd: resumed.cwd.clone(),
+                            worktree_path: resumed.worktree_path.clone(),
+                            session_ref: resumed.session_ref.clone(),
+                            state: luna_protocol::api::SessionState::Active,
+                            status: Some(luna_protocol::State::Working),
+                            position: 0,
+                            title: None,
+                            model,
+                            effort,
+                            permission_mode: "allow_all".into(),
+                            previous_session_id: resumed.previous_session_id.clone(),
+                            last_seq: 0,
+                            turn_active: true,
+                            pending_permission: None,
+                            pending_question: None,
+                        });
+                    let _ = client.events_subscribe(&resumed.session_id, 0).await;
+                    let _ = ui
+                        .send(BridgeMsg::SessionTransferred {
+                            old_session_id: session_id,
+                            new_session: info,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    let _ = ui.send(BridgeMsg::TransferFailed { error: e.to_string() }).await;
+                }
+            }
+        }
     }
 }

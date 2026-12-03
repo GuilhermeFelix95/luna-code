@@ -15,7 +15,8 @@ use luna_protocol::{
         PermissionRuleInfo, PermissionRuleListParams, PermissionRuleListResult, PermissionRuleResult, QuestionRespondParams,
         SessionCleared, SessionCreateParams, SessionCreated, SessionInfo, SessionListParams, SessionListResult, SessionPromptParams,
         SessionRenameParams, SessionResumeParams, SessionResumed, SessionSetModelParams, SessionSetPermissionModeParams,
-        SubscribeParams, WorkspaceCloseParams, WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceOpenParams,
+        SessionTransferParams, SubscribeParams, WorkspaceCloseParams, WorkspaceInfo, WorkspaceListParams, WorkspaceListResult,
+        WorkspaceOpenParams,
         WorkspaceResult, WorkspaceState, WorkspaceUpdateParams,
     },
     Decision, Event, Role, PROTOCOL_VERSION,
@@ -837,9 +838,20 @@ impl Core {
     }
 
     async fn plano_b_replace(&self, old: &Arc<Session>, cli: &str, cwd: &str) -> Result<SessionResumed, RpcFailure> {
+        self.replace_session_with(old, cli, cwd, old.model(), old.effort(), true)
+            .await
+    }
+
+    async fn replace_session_with(
+        &self,
+        old: &Arc<Session>,
+        cli: &str,
+        cwd: &str,
+        wanted_model: Option<String>,
+        wanted_effort: Option<String>,
+        allow_model_fallback: bool,
+    ) -> Result<SessionResumed, RpcFailure> {
         let perm = old.permission_mode();
-        let wanted_model = old.model();
-        let wanted_effort = old.effort();
         let opts = SessionOptions {
             model: wanted_model.clone(),
             effort: wanted_effort.clone(),
@@ -849,7 +861,11 @@ impl Core {
         let effective_cwd = old.worktree_path.as_deref().filter(|wt| Path::new(wt).is_dir()).unwrap_or(cwd);
         let (adapter, rx, session_ref, applied_model, applied_effort) = match self.spawn_and_start(cli, effective_cwd, &opts).await {
             Ok((a, rx, r)) => (a, rx, r, wanted_model, wanted_effort),
-            Err(err) if (wanted_model.is_some() || wanted_effort.is_some()) && err.code == error_code::ADAPTER_FAILED => {
+            Err(err)
+                if allow_model_fallback
+                    && (wanted_model.is_some() || wanted_effort.is_some())
+                    && err.code == error_code::ADAPTER_FAILED =>
+            {
                 // CLI recusou modelo/effort anterior: nasce no padrao da CLI sem falhar o plano B.
                 let fallback = SessionOptions { model: None, effort: None, permission_mode: Some(perm.clone()) };
                 let (a, rx, r) = self.spawn_and_start(cli, effective_cwd, &fallback).await?;
@@ -1081,6 +1097,44 @@ impl Core {
         Ok(SessionCleared { session_ref: new_ref })
     }
 
+    pub async fn transfer_session(&self, p: SessionTransferParams) -> Result<SessionResumed, RpcFailure> {
+        let old = self.get_open_session(&p.session_id)?;
+        if old.is_closed() {
+            return Err(RpcFailure::session_not_found(&p.session_id));
+        }
+        if old.is_turn_active() {
+            return Err(RpcFailure::new(
+                error_code::TURN_IN_PROGRESS,
+                format!("a sessao {} tem um turno em andamento", p.session_id),
+            ));
+        }
+        let snap = old.subscribe(0);
+        let effective_cwd = old
+            .worktree_path
+            .as_deref()
+            .filter(|wt| Path::new(wt).is_dir())
+            .unwrap_or(&old.cwd)
+            .to_string();
+        let handoff = build_handoff_prompt(
+            &old.cli,
+            &p.cli,
+            &effective_cwd,
+            old.title().as_deref(),
+            &snap.replay,
+            p.note.as_deref(),
+        );
+        let res = self
+            .replace_session_with(&old, &p.cli, &old.cwd, p.model, p.effort, false)
+            .await?;
+        old.deactivate().await;
+        self.prompt(SessionPromptParams {
+            session_id: res.session_id.clone(),
+            text: handoff,
+        })
+        .await?;
+        Ok(res)
+    }
+
     pub fn list_permission_rules(&self, p: PermissionRuleListParams) -> Result<PermissionRuleListResult, RpcFailure> {
         if !self.workspaces().by_id.contains_key(&p.workspace_id) {
             return Err(RpcFailure::workspace_not_found(&p.workspace_id));
@@ -1219,6 +1273,60 @@ fn created(s: &Session) -> SessionCreated {
         workspace_id: s.workspace_id(),
         worktree_path: s.worktree_path.clone(),
     }
+}
+
+fn build_handoff_prompt(
+    from_cli: &str,
+    to_cli: &str,
+    cwd: &str,
+    title: Option<&str>,
+    replay: &[crate::session::Logged],
+    note: Option<&str>,
+) -> String {
+    const MAX_HISTORY_CHARS: usize = 10_000;
+    let mut lines: Vec<String> = Vec::new();
+    for entry in replay {
+        match &entry.event {
+            Event::MessageFinal { role: Role::User, text, .. } if !text.trim().is_empty() => {
+                lines.push(format!("Usuário: {}", text.trim()));
+            }
+            Event::MessageFinal { role: Role::Assistant, text, .. } if !text.trim().is_empty() => {
+                lines.push(format!("Assistente: {}", text.trim()));
+            }
+            Event::ToolStarted { name, .. } => {
+                lines.push(format!("[Ferramenta usada: {name}]"));
+            }
+            _ => {}
+        }
+    }
+
+    // Mantém as mensagens mais recentes dentro do limite de caracteres.
+    let mut kept_rev: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for line in lines.into_iter().rev() {
+        let len = line.len() + 1;
+        if used + len > MAX_HISTORY_CHARS && !kept_rev.is_empty() {
+            break;
+        }
+        used += len;
+        kept_rev.push(line);
+    }
+    kept_rev.reverse();
+
+    let titulo = title.map(str::trim).filter(|t| !t.is_empty()).unwrap_or("sem título");
+    let instrucao = note
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Continue o trabalho a partir do contexto acima.");
+    let resumo = if kept_rev.is_empty() {
+        "(sem mensagens anteriores registradas)".to_string()
+    } else {
+        kept_rev.join("\n\n")
+    };
+
+    format!(
+        "[Handoff de conversa anterior ({from_cli} -> {to_cli})]\nDiretório: {cwd}\nTítulo: {titulo}\n\nResumo recente da conversa:\n{resumo}\n\nInstrução do usuário: {instrucao}"
+    )
 }
 
 fn resumed(s: &Session, previous_session_id: Option<String>) -> SessionResumed {
