@@ -13,7 +13,7 @@ use luna_protocol::{
         error_code, HelloParams, HelloResult, HistorySearchParams, HistorySearchResult, ModelInfo, ModelsListParams,
         ModelsListResult, PermissionRespondParams, PermissionRuleCreateParams, PermissionRuleDeleteParams,
         PermissionRuleInfo, PermissionRuleListParams, PermissionRuleListResult, PermissionRuleResult, QuestionRespondParams,
-        SessionCreateParams, SessionCreated, SessionInfo, SessionListParams, SessionListResult, SessionPromptParams,
+        SessionCleared, SessionCreateParams, SessionCreated, SessionInfo, SessionListParams, SessionListResult, SessionPromptParams,
         SessionRenameParams, SessionResumeParams, SessionResumed, SessionSetModelParams, SessionSetPermissionModeParams,
         SubscribeParams, WorkspaceCloseParams, WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceOpenParams,
         WorkspaceResult, WorkspaceState, WorkspaceUpdateParams,
@@ -649,8 +649,12 @@ impl Core {
             session.push(ev);
         }
 
+        let epoch = session.generation();
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
+                if session.generation() != epoch {
+                    break;
+                }
                 if let Event::PermissionRequested { ref id, ref tool, ref detail, .. } = ev
                     && session.permission_mode() == "ask"
                     && let Some(decision_str) = db.match_permission_rule(&session.workspace_id(), &session.cli, tool, detail)
@@ -1047,6 +1051,34 @@ impl Core {
         }
         self.emit_session("closed", session_id, &ws_id);
         Ok(())
+    }
+
+    pub async fn clear_session(&self, session_id: &str) -> Result<SessionCleared, RpcFailure> {
+        let s = self.get_active_session(session_id)?;
+        if s.is_turn_active() {
+            return Err(RpcFailure::new(
+                error_code::TURN_IN_PROGRESS,
+                format!("a sessao {session_id} tem um turno em andamento"),
+            ));
+        }
+        let opts = SessionOptions {
+            model: s.model(),
+            effort: s.effort(),
+            permission_mode: Some(s.permission_mode()),
+        };
+        let effective_cwd = s
+            .worktree_path
+            .as_deref()
+            .filter(|wt| Path::new(wt).is_dir())
+            .unwrap_or(&s.cwd);
+        let (adapter, rx, new_ref) = self.spawn_and_start(&s.cli, effective_cwd, &opts).await?;
+        self.db
+            .clear_session_history(session_id, &new_ref)
+            .map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
+        s.reset_cleared(adapter, new_ref.clone()).await;
+        Self::attach_pump(self.db.clone(), s.clone(), rx, false);
+        self.emit_session("cleared", &s.id, &s.workspace_id());
+        Ok(SessionCleared { session_ref: new_ref })
     }
 
     pub fn list_permission_rules(&self, p: PermissionRuleListParams) -> Result<PermissionRuleListResult, RpcFailure> {

@@ -83,6 +83,11 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 - Params: `{ session_id }` · Result: `{ ok: true }` · Erro `-32001`.
 - Encerra a CLI e **encerra a sessão**: ela sai de `session.list` e não é mais restaurada, mas o histórico gravado permanece (business-rules.md). Se a sessão usava worktree e ele estiver limpo (sem alterações pendentes), o daemon o remove; caso contrário, preserva. Os assinantes recebem a notificação `session.closed`.
 
+### `session.clear`
+- Params: `{ session_id }` · Result: `{ session_ref: string }`.
+- Limpa o histórico persistido (`session_event` e `message`) e o buffer em memória da sessão, encerra o processo atual da CLI e inicia um novo processo da mesma CLI na **mesma aba** (`session_id`, `workspace_id`, `title`, `model`, `effort`, `permission_mode` e `worktree_path` preservados), atualizando `cli_session_id` (`session_ref`). Emite `session.changed` (`kind: "cleared"`).
+- Erros: `-32001` (sessão desconhecida/inativa), `-32005` (turno em andamento), `-32003` (falha ao reiniciar CLI).
+
 ### `permission.respond`
 - Params: `{ session_id, id: string, decision }`, com `decision` ∈ `approve`, `approve_session`, `deny`, `cancel`. O `id` é o do evento `permission_requested`.
 - `AskUserQuestion` **não** passa por aqui: chega como `question_requested` e é respondido por `question.respond`. Um `id` de pergunta recebe `-32004`, e a decisão nunca vira `allow` para ela.

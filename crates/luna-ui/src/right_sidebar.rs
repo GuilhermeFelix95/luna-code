@@ -10,7 +10,7 @@ use crate::{
     tokens::{self, Palette},
     LunaApp,
 };
-use gpui::{div, prelude::*, px, rgba, AsyncApp, Context, Focusable, MouseButton, MouseDownEvent, SharedString, WeakEntity, Window};
+use gpui::{div, prelude::*, px, rgba, AsyncApp, Context, MouseButton, MouseDownEvent, SharedString, WeakEntity, Window};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
@@ -127,8 +127,7 @@ impl LunaApp {
                 RightTab::Git => self.refresh_git(cx),
                 RightTab::Terminal => {
                     self.ensure_terminal(cx);
-                    let h = self.term_input.read(cx).focus_handle(cx);
-                    window.focus(&h);
+                    window.focus(&self.term_focus);
                 }
             }
             self.right_tab = Some(tab);
@@ -150,10 +149,10 @@ impl LunaApp {
             while let Ok(ev) = rx.recv().await {
                 let ok = this.update(cx, |app, cx| {
                     match ev {
-                        TerminalEvent::Output(txt) => app.term_state.append_output(&txt),
+                        TerminalEvent::Output(bytes) => app.term_state.process_bytes(&bytes),
                         TerminalEvent::Exited => {
                             app.term_state.running = false;
-                            app.term_state.append_output("\n[processo encerrado]\n");
+                            app.term_state.process_bytes(b"\r\n[processo encerrado]\r\n");
                         }
                     }
                     cx.notify();
@@ -179,13 +178,6 @@ impl LunaApp {
         if let Some(rx) = self.term_state.start(&cwd) {
             self.spawn_terminal_reader(rx, cx);
         }
-    }
-
-    pub(crate) fn send_terminal_line(&mut self, line: String, cx: &mut Context<Self>) {
-        self.ensure_terminal(cx);
-        self.term_state.send_line(&line);
-        self.term_input.update(cx, |inp, cx| inp.set_text("", cx));
-        cx.notify();
     }
 
     /// `overlay`: painel sobreposto (janela estreita), com sombra; senão empurra o chat.
@@ -265,7 +257,7 @@ impl LunaApp {
         let body = match tab {
             RightTab::Files => self.render_files_body(p, cx),
             RightTab::Git => self.render_git_panel(p, cx),
-            RightTab::Terminal => self.render_terminal_body(p, cx),
+            RightTab::Terminal => self.render_terminal_body(width, p, cx),
         };
 
         let resize_handle = div()
@@ -386,14 +378,9 @@ impl LunaApp {
         div().flex_1().min_h_0().flex().flex_col().child(tree)
     }
 
-    fn render_terminal_body(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
-        let out_text = if let Some(err) = &self.term_state.error {
-            err.clone()
-        } else if self.term_state.output.is_empty() {
-            "Iniciando shell...".to_string()
-        } else {
-            self.term_state.output.clone()
-        };
+    fn render_terminal_body(&mut self, width: f32, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let cols = ((width - 20.0) / 7.2).floor().clamp(24.0, 200.0) as u16;
+        self.term_state.resize(cols, 28);
 
         let toolbar = div()
             .flex_none()
@@ -428,11 +415,9 @@ impl LunaApp {
                             .text_color(p.text_muted)
                             .cursor_pointer()
                             .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let cwd = this.terminal_cwd();
-                                if let Some(rx) = this.term_state.interrupt_restart(&cwd) {
-                                    this.spawn_terminal_reader(rx, cx);
-                                }
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.term_state.send_ctrl_c();
+                                window.focus(&this.term_focus);
                                 cx.notify();
                             }))
                             .child("Ctrl+C"),
@@ -449,44 +434,55 @@ impl LunaApp {
                             .text_color(p.text_muted)
                             .cursor_pointer()
                             .hover(move |s| s.border_color(p.border_hover).text_color(p.text_primary))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.term_state.clear();
+                                window.focus(&this.term_focus);
                                 cx.notify();
                             }))
                             .child("Limpar"),
                     ),
             );
 
-        let cwd_prompt = format!("{}>", self.terminal_cwd().display());
-        let output_box = div()
+        let mut screen_col = div()
             .id("right-term-scroll")
+            .track_focus(&self.term_focus)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .scrollbar_width(px(5.))
             .bg(p.bg_code_block)
-            .p_2p5()
+            .p_2()
             .cursor_text()
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.ensure_terminal(cx);
-                let h = this.term_input.read(cx).focus_handle(cx);
-                window.focus(&h);
-                cx.notify();
-            }))
+            .font_family(crate::git_view::FONTE_MONO)
+            .text_xs()
             .flex()
             .flex_col()
-            .gap_1()
-            .child(div().text_xs().text_color(p.text_muted).child(out_text))
-            .child(
-                div()
-                    .w_full()
-                    .min_h(px(22.))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().flex_none().text_xs().text_color(p.text_bold_accent).child(cwd_prompt))
-                    .child(div().flex_1().min_w_0().child(self.term_input.clone())),
-            );
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.ensure_terminal(cx);
+                window.focus(&this.term_focus);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                this.ensure_terminal(cx);
+                if let Some(bytes) = crate::terminal::key_to_pty_bytes(ev) {
+                    this.term_state.send_bytes(&bytes);
+                    cx.stop_propagation();
+                }
+            }));
+
+        if let Some(err) = &self.term_state.error {
+            screen_col = screen_col.child(div().text_color(p.status_error).child(err.clone()));
+        } else {
+            for line in self.term_state.render_lines(p) {
+                screen_col = screen_col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_color(p.text_primary)
+                        .child(line),
+                );
+            }
+        }
 
         div()
             .flex_1()
@@ -494,7 +490,7 @@ impl LunaApp {
             .flex()
             .flex_col()
             .child(toolbar)
-            .child(output_box)
+            .child(screen_col)
     }
 }
 

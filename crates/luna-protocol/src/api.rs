@@ -19,6 +19,7 @@ pub mod method {
     pub const SESSION_SET_PERMISSION_MODE: &str = "session.set_permission_mode";
     pub const SESSION_RENAME: &str = "session.rename";
     pub const SESSION_CLOSE: &str = "session.close";
+    pub const SESSION_CLEAR: &str = "session.clear";
     pub const PERMISSION_RESPOND: &str = "permission.respond";
     pub const QUESTION_RESPOND: &str = "question.respond";
     pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
@@ -222,6 +223,11 @@ pub struct SessionRenameParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionIdParams {
     pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionCleared {
+    pub session_ref: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

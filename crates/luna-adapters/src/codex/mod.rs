@@ -215,6 +215,16 @@ impl Adapter for CodexAdapter {
 
     async fn prompt(&mut self, text: &str) -> Result<()> {
         let thread_id = self.thread_id()?.to_string();
+        let trimmed = text.trim();
+        if trimmed == "/compact" || trimmed.starts_with("/compact ") {
+            let mut params = json!({ "threadId": thread_id });
+            let instr = trimmed.strip_prefix("/compact").unwrap_or("").trim();
+            if !instr.is_empty() {
+                params["instructions"] = json!(instr);
+            }
+            self.rpc.request("thread/compact/start", params, HANDSHAKE_TIMEOUT).await?;
+            return Ok(());
+        }
         let input = lock(&self.translator).user_input(text);
         let mut params = json!({
             "threadId": thread_id,

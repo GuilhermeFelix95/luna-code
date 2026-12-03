@@ -657,6 +657,19 @@ impl Db {
         Ok(changed > 0)
     }
 
+    pub fn clear_session_history(&self, session_id: &str, new_ref: &str) -> Result<(), String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM session_event WHERE session_id = ?1", params![session_id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM message WHERE session_id = ?1", params![session_id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("UPDATE session SET cli_session_id = ?2 WHERE id = ?1", params![session_id, new_ref])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn match_permission_rule(&self, workspace_id: &str, cli: &str, tool: &str, detail: &str) -> Option<String> {
         let rules = self.list_permission_rules(workspace_id, Some(cli)).ok()?;
         rules

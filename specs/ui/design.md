@@ -707,3 +707,19 @@ Fora dos itens 1–27, mas referenciados no texto:
 
 5. **Configurações abaixo de 560 px (P13):** o mockup troca o menu lateral por uma faixa horizontal; regra do app não definida.
 6. **Menu «/» com muitos itens (P9):** não há limite de quantidade definido.
+
+## Decisões de melhorias (2026-12-03)
+
+> Aprovadas pelo usuário em 2026-12-02/03 via entrevista `/grill-me`.
+
+1. **Seletor de perguntas (`AskUserQuestion`):** em perguntas de escolha única (`multi_select: false`), clicar em uma opção normal (exceto `Outro...`) seleciona e avança imediatamente para o próximo passo (ou envia direto se for a última pergunta). Mantém `Voltar` nos passos 2+ e mantém `Próxima`/`Confirmar` para múltipla escolha e `Outro...`.
+2. **Feixe de luz do card de comando (P10):** o feixe brilhante animado passa para o **chip pequeno** do comando no composer (quando selecionado via menu `/`), e a bolha grande no chat fica limpa (sem feixe).
+3. **Botão Interromper no composer:** vira um botão apenas de ícone (`■` em `status-error`, mesmo tamanho compacto do botão Enviar), posicionado na linha inferior ao lado do botão Enviar (`[Permitir tudo] [■] [→]`), visível apenas quando há turno ativo, com tooltip `"Interromper"` / `"Stop"`.
+4. **Terminal real (painel direito):** substitui `Stdio::piped()` por PTY real (`portable-pty`: ConPTY no Windows, PTY no Unix) com parser VT (`vt100`), digitação direta na tela do terminal (sem caixa de input separada), cores ANSI, `Ctrl+C` real, histórico `↑`/`↓`, `Tab`, programas interativos e redimensionamento automático de colunas/linhas.
+5. **Comandos `/` das CLIs (padrão Orca):**
+   - `/clear` e `/new` aparecem no menu `/` de todas as CLIs e chamam `session.clear` (limpam o chat da aba e reiniciam o processo da CLI preservando título, modelo, effort e permissão).
+   - `/exit` e `/quit` fecham a aba (`session.close`).
+   - `/model` abre o seletor de modelo (ou aplica o modelo informado como argumento).
+   - `/compact` é enviado pelo canal nativo de cada CLI (`thread/compact/start` no Codex; prompt `/compact` no Claude e ACP).
+   - Comandos exclusivos de TUI sem efeito no modo headless (`theme`, `vim`, `terminal-setup`, `statusline`, `config`) são filtrados do menu `/`.
+6. **Balão de contexto (P3 / composer):** clicar no anel de contexto abre um popover compacto ancorado acima dele (fecha ao clicar fora ou `Esc`), exibindo `"Contexto"` / `"Context"`, barra de progresso e `{usado} / {limite} · {pct}%` (ou `"Sem dados ainda"` / `"No data yet"`). O cálculo usa a ocupação real da última chamada (`message.usage` no Claude, `thread/tokenUsage/updated` no Codex, `usage` no ACP), evitando soma cumulativa do turno.

@@ -46,10 +46,16 @@ pub struct SessionView {
     pub commands: Vec<CommandInfo>,
     /// Já chegou pelo menos um `commands_available` nesta sessão (distingue "Carregando" de "Vazio").
     pub commands_recebidos: bool,
+    /// Fila FIFO de `AskUserQuestion` paralelas para não perder perguntas simultâneas.
+    pub pending_questions: std::collections::VecDeque<PendingQuestion>,
 }
 
 impl SessionView {
     pub fn from_info(info: SessionInfo) -> Self {
+        let mut pending_questions = std::collections::VecDeque::new();
+        if let Some(pq) = &info.pending_question {
+            pending_questions.push_back(pq.clone());
+        }
         Self {
             info,
             items: Vec::new(),
@@ -64,6 +70,7 @@ impl SessionView {
             send_now_pending: None,
             commands: Vec::new(),
             commands_recebidos: false,
+            pending_questions,
         }
     }
 
@@ -144,6 +151,30 @@ impl SessionView {
             self.commands = commands;
             self.commands_recebidos = true;
             return;
+        }
+        if let Event::QuestionRequested { id, questions } = &ev {
+            if !self.pending_questions.iter().any(|q| q.id == *id) {
+                self.pending_questions.push_back(PendingQuestion {
+                    id: id.clone(),
+                    questions: questions.clone(),
+                });
+            }
+            self.info.pending_question = self.pending_questions.front().cloned();
+            let seq_tag = seq.unwrap_or(0);
+            apply_event_to_items(&mut self.items, &mut self.info, seq_tag, ev);
+            return;
+        }
+        if let Event::QuestionResolved { id, .. } = &ev {
+            self.pending_questions.retain(|q| q.id != *id);
+            self.info.pending_question = self.pending_questions.front().cloned();
+            let seq_tag = seq.unwrap_or(0);
+            apply_event_to_items(&mut self.items, &mut self.info, seq_tag, ev);
+            return;
+        }
+        if matches!(ev, Event::TurnFinished { .. })
+            || matches!(ev, Event::Status { state: State::Error, .. })
+        {
+            self.pending_questions.clear();
         }
         let seq_tag = seq.unwrap_or(0);
         apply_event_to_items(&mut self.items, &mut self.info, seq_tag, ev);
@@ -288,7 +319,9 @@ fn apply_event_to_items(items: &mut Vec<ChatItem>, info: &mut SessionInfo, seq_t
             }
         }
         Event::QuestionRequested { id, questions } => {
-            info.pending_question = Some(PendingQuestion { id, questions });
+            if info.pending_question.is_none() {
+                info.pending_question = Some(PendingQuestion { id, questions });
+            }
         }
         Event::QuestionResolved { id, .. } => {
             if info.pending_question.as_ref().is_some_and(|q| q.id == id) {
@@ -460,6 +493,24 @@ impl AppState {
             if ws.info.active_session_id.as_deref() == Some(session_id) {
                 ws.info.active_session_id = ws.session_ids.first().cloned();
             }
+        }
+    }
+
+    pub fn clear_session(&mut self, session_id: &str, session_ref: &str) {
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.info.session_ref = session_ref.to_string();
+            s.info.turn_active = false;
+            s.info.status = Some(State::Idle);
+            s.info.pending_permission = None;
+            s.info.pending_question = None;
+            s.info.last_seq = 0;
+            s.items.clear();
+            s.previous_items.clear();
+            s.plan_b_notice = None;
+            s.context_used = 0;
+            s.queued_prompts.clear();
+            s.send_now_pending = None;
+            s.pending_questions.clear();
         }
     }
 

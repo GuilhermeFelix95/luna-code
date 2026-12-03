@@ -176,6 +176,33 @@ pub fn commit_and_sync(root: &Path, msg: &str) -> Result<String, String> {
     Ok("Commit criado e sincronizado.".into())
 }
 
+/// Lista as branches locais (`refs/heads`) ordenadas por nome.
+pub fn list_branches(root: &Path) -> Result<Vec<String>, String> {
+    let out = run_git(root, &["for-each-ref", "--sort=refname", "--format=%(refname:short)", "refs/heads"])?;
+    Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
+/// Troca para uma branch local existente.
+pub fn checkout_branch(root: &Path, branch: &str) -> Result<String, String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err("Nome da branch vazio".into());
+    }
+    run_git(root, &["checkout", branch]).map(|_| format!("Branch: {branch}"))
+}
+
+/// Cria e ativa uma nova branch a partir do HEAD atual.
+pub fn create_branch(root: &Path, branch: &str) -> Result<String, String> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err("Informe o nome da nova branch".into());
+    }
+    if branch.chars().any(char::is_whitespace) {
+        return Err("Nome da branch não pode conter espaços".into());
+    }
+    run_git(root, &["checkout", "-b", branch]).map(|_| format!("Branch criada: {branch}"))
+}
+
 /// Argumentos do push. Nunca contém força (`--force`, `-f`, `--force-with-lease`, refspec com `+`).
 pub fn push_args() -> &'static [&'static str] {
     &["push"]

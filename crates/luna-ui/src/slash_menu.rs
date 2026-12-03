@@ -117,6 +117,59 @@ pub fn linha_do_ativo(secoes: &[Secao], ativo: usize) -> Option<usize> {
     None
 }
 
+/// Comandos exclusivos de TUI sem efeito no modo headless (filtrados do menu `/`).
+const TUI_ONLY_COMMANDS: &[&str] = &["theme", "vim", "terminal-setup", "statusline", "config"];
+
+/// Indica se o comando deve aparecer no menu `/` da GUI.
+pub fn comando_suportado(c: &CommandInfo) -> bool {
+    if !matches!(c.source, CommandSource::Cli | CommandSource::Unknown) {
+        return true;
+    }
+    let nome = c.name.trim_start_matches('/').to_ascii_lowercase();
+    !TUI_ONLY_COMMANDS.contains(&nome.as_str())
+}
+
+/// Lista visível no menu `/`: filtra comandos só-TUI e garante `clear` em todas as CLIs.
+pub fn comandos_visiveis(commands: &[CommandInfo]) -> Vec<CommandInfo> {
+    let mut out: Vec<CommandInfo> = commands.iter().filter(|c| comando_suportado(c)).cloned().collect();
+    if !out.iter().any(|c| c.name.trim_start_matches('/').eq_ignore_ascii_case("clear")) {
+        out.insert(
+            0,
+            CommandInfo {
+                name: "clear".into(),
+                description: "Limpa a conversa e reinicia o contexto".into(),
+                hint: None,
+                source: CommandSource::Cli,
+            },
+        );
+    }
+    out
+}
+
+/// Ações locais interceptadas antes de enviar o prompt para a CLI (padrão Orca).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcaoLocal {
+    Clear,
+    CloseTab,
+    OpenModelPicker,
+    SetModel(String),
+}
+
+pub fn resolver_acao_local(texto: &str) -> Option<AcaoLocal> {
+    let t = texto.trim();
+    let rest = t.strip_prefix('/')?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let cmd = parts.next()?.to_ascii_lowercase();
+    let arg = parts.next().unwrap_or("").trim();
+    match cmd.as_str() {
+        "clear" | "new" => Some(AcaoLocal::Clear),
+        "exit" | "quit" => Some(AcaoLocal::CloseTab),
+        "model" if arg.is_empty() => Some(AcaoLocal::OpenModelPicker),
+        "model" => Some(AcaoLocal::SetModel(arg.to_string())),
+        _ => None,
+    }
+}
+
 /// Texto enviado à sessão: `/nome` com os argumentos depois. Sem card, é o texto normal.
 pub fn monta_prompt(card: Option<&str>, args: &str) -> String {
     match card {
@@ -352,5 +405,29 @@ mod tests {
         let s = secoes(&l, "");
         let cli: Vec<&str> = s[0].itens.iter().map(|&i| l[i].name.as_str()).collect();
         assert_eq!(cli, ["clear", "model", "Compact"]);
+    }
+
+    #[test]
+    fn filtra_comandos_tui_e_garante_clear() {
+        let bruto = vec![
+            cmd("theme", "Tema", CommandSource::Cli),
+            cmd("vim", "Modo vim", CommandSource::Cli),
+            cmd("review", "Revisa", CommandSource::Project),
+        ];
+        let vis = comandos_visiveis(&bruto);
+        let nomes: Vec<&str> = vis.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(nomes, ["clear", "review"]);
+    }
+
+    #[test]
+    fn resolve_acoes_locais_de_comandos() {
+        assert_eq!(resolver_acao_local("/clear"), Some(AcaoLocal::Clear));
+        assert_eq!(resolver_acao_local("/new "), Some(AcaoLocal::Clear));
+        assert_eq!(resolver_acao_local("/exit"), Some(AcaoLocal::CloseTab));
+        assert_eq!(resolver_acao_local("/quit"), Some(AcaoLocal::CloseTab));
+        assert_eq!(resolver_acao_local("/model"), Some(AcaoLocal::OpenModelPicker));
+        assert_eq!(resolver_acao_local("/model haiku"), Some(AcaoLocal::SetModel("haiku".into())));
+        assert_eq!(resolver_acao_local("/review src/"), None);
+        assert_eq!(resolver_acao_local("/compact foco"), None);
     }
 }

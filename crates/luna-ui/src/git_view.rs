@@ -11,7 +11,7 @@ use crate::{
     LunaApp,
 };
 use gpui::{
-    div, list, prelude::*, px, relative, AnyElement, AnyView, App, Context, FocusHandle, ListAlignment, ListOffset, ListState,
+    div, list, prelude::*, px, relative, AnyElement, AnyView, App, Context, FocusHandle, Focusable, ListAlignment, ListOffset, ListState,
     Render, SharedString, Stateful, Window,
 };
 
@@ -27,6 +27,12 @@ pub struct GitUi {
     pub foco_secoes: [FocusHandle; 3],
     /// Menu do botão de commit (Commit, Commit e Push, Commit e Sync) aberto.
     pub menu_commit: bool,
+    /// Seletor manual de branch aberto no cabeçalho do painel Git.
+    pub menu_branch: bool,
+    /// Branches locais carregadas ao abrir o seletor.
+    pub branches: Vec<String>,
+    /// Campo de filtro / nome de nova branch.
+    pub branch_input: gpui::Entity<crate::text_input::TextInput>,
 }
 
 impl GitUi {
@@ -36,6 +42,9 @@ impl GitUi {
             filas: Vec::new(),
             foco_secoes: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             menu_commit: false,
+            menu_branch: false,
+            branches: Vec::new(),
+            branch_input: cx.new(|cx| crate::text_input::TextInput::new(cx, "Filtrar ou nova branch...")),
         }
     }
 }
@@ -104,6 +113,9 @@ impl LunaApp {
     pub(crate) fn render_git_panel(&mut self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
         self.sincroniza_filas_git();
         let mut col = div().flex_1().min_h_0().flex().flex_col().child(self.render_git_cabecalho(p, cx));
+        if self.git_ui.menu_branch && self.git_state.is_repo {
+            col = col.child(self.render_branch_menu(p, cx));
+        }
         if !self.git_state.selecao.is_empty() {
             col = col.child(self.render_git_lote(p, cx));
         }
@@ -142,13 +154,42 @@ impl LunaApp {
             .gap_2()
             .child(
                 div()
+                    .id("git-branch-btn")
                     .flex_1()
                     .min_w_0()
-                    .uma_linha()
-                    .font_family(FONTE_MONO)
-                    .text_size(px(12.))
-                    .text_color(p.text_primary)
-                    .child(g.branch.clone()),
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(5.))
+                    .when(g.is_repo, |d| {
+                        d.cursor_pointer()
+                            .hover(move |s| s.bg(p.bg_surface_elevated))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let open = !this.git_ui.menu_branch;
+                                this.git_ui.menu_branch = open;
+                                if open {
+                                    if let Some(root) = this.git_state.root.clone() {
+                                        this.git_ui.branches = crate::git_ops::list_branches(&root).unwrap_or_default();
+                                    }
+                                    this.git_ui.branch_input.update(cx, |t, cx| t.set_text("", cx));
+                                    let h = this.git_ui.branch_input.read(cx).focus_handle(cx);
+                                    window.focus(&h);
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .uma_linha()
+                            .font_family(FONTE_MONO)
+                            .text_size(px(12.))
+                            .text_color(p.text_primary)
+                            .child(g.branch.clone()),
+                    )
+                    .when(g.is_repo, |d| d.child(div().text_size(px(10.)).text_color(p.text_subtle).child("▾"))),
             )
             .when_some(contador, |d, c| {
                 d.child(
@@ -290,6 +331,118 @@ impl LunaApp {
             Some(Fila::Cabecalho { secao, total }) => self.render_git_secao(secao, total, p, cx),
             Some(Fila::Arquivo(i)) => self.render_git_arquivo(i, p, cx),
             None => div().into_any_element(),
+        }
+    }
+
+    fn render_branch_menu(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let raw_q = self.git_ui.branch_input.read(cx).text();
+        let query = raw_q.trim().to_string();
+        let query_lower = query.to_lowercase();
+        let current = &self.git_state.branch;
+
+        let filtered: Vec<String> = self
+            .git_ui
+            .branches
+            .iter()
+            .filter(|b| query_lower.is_empty() || b.to_lowercase().contains(&query_lower))
+            .cloned()
+            .collect();
+        let can_create = !query.is_empty()
+            && !query.chars().any(char::is_whitespace)
+            && !self.git_ui.branches.iter().any(|b| b == &query);
+
+        let mut list_box = div().id("git-branch-list").max_h(px(170.)).overflow_y_scroll().flex().flex_col().gap_0p5();
+        for (idx, b) in filtered.iter().enumerate() {
+            let is_cur = b == current;
+            let b_click = b.clone();
+            list_box = list_box.child(
+                div()
+                    .id(("git-br", idx))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .font_family(FONTE_MONO)
+                    .when(is_cur, |d| d.bg(p.bg_surface_elevated).text_color(p.text_primary))
+                    .when(!is_cur, |d| d.text_color(p.text_muted).hover(move |s| s.bg(p.bg_surface_elevated).text_color(p.text_primary)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_or_create_branch(b_click.clone(), false, cx);
+                    }))
+                    .child(div().min_w_0().uma_linha().child(b.clone()))
+                    .when(is_cur, |d| d.child(div().text_color(p.status_idle).child("✓"))),
+            );
+        }
+
+        if filtered.is_empty() && !can_create {
+            list_box = list_box.child(texto_estado(self.tr("Nenhuma branch encontrada", "No matching branches"), p));
+        }
+
+        let q_create = query.clone();
+        div()
+            .flex_none()
+            .px_2p5()
+            .py_2()
+            .bg(p.bg_surface)
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .bg(p.bg_base)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .child(self.git_ui.branch_input.clone()),
+            )
+            .child(list_box)
+            .when(can_create, |d| {
+                let label = format!("{} '{}'", self.tr("Criar branch", "Create branch"), q_create);
+                d.child(
+                    div()
+                        .id("git-branch-create")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .bg(p.bg_surface_elevated)
+                        .border_1()
+                        .border_color(p.border_hover)
+                        .text_xs()
+                        .text_color(p.text_primary)
+                        .hover(move |s| s.bg(p.bg_surface))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.switch_or_create_branch(q_create.clone(), true, cx);
+                        }))
+                        .child(label),
+                )
+            })
+    }
+
+    pub(crate) fn switch_or_create_branch(&mut self, name: String, create: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.git_state.root.clone() else {
+            return;
+        };
+        let res = if create {
+            crate::git_ops::create_branch(&root, &name)
+        } else {
+            crate::git_ops::checkout_branch(&root, &name)
+        };
+        self.git_ui.menu_branch = false;
+        match res {
+            Ok(_) => self.refresh_git(cx),
+            Err(err) => {
+                self.state.borrow_mut().banner_error = Some(err);
+                cx.notify();
+            }
         }
     }
 }

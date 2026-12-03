@@ -36,7 +36,10 @@ impl LunaApp {
         self.state
             .borrow()
             .selected()
-            .map(|s| slash_menu::secoes(&s.commands, filtro(texto)))
+            .map(|s| {
+                let visiveis = slash_menu::comandos_visiveis(&s.commands);
+                slash_menu::secoes(&visiveis, filtro(texto))
+            })
             .unwrap_or_default()
     }
 
@@ -44,9 +47,10 @@ impl LunaApp {
     fn slash_nome_em(&self, texto: &str, ativo: usize) -> Option<String> {
         let st = self.state.borrow();
         let s = st.selected()?;
-        let secoes = slash_menu::secoes(&s.commands, filtro(texto));
+        let visiveis = slash_menu::comandos_visiveis(&s.commands);
+        let secoes = slash_menu::secoes(&visiveis, filtro(texto));
         let idx = slash_menu::comando_no_indice(&secoes, ativo)?;
-        Some(s.commands[idx].name.clone())
+        Some(visiveis[idx].name.clone())
     }
 
     /// Teclas do menu aberto, entregues pelo campo: ↑ e ↓ mudam o ativo; Enter e Tab escolhem.
@@ -121,7 +125,8 @@ impl LunaApp {
         let Some(s) = st.selected() else {
             return div();
         };
-        let secoes = slash_menu::secoes(&s.commands, filtro(texto));
+        let visiveis = slash_menu::comandos_visiveis(&s.commands);
+        let secoes = slash_menu::secoes(&visiveis, filtro(texto));
         let total = slash_menu::total_de_itens(&secoes);
         let ativo = self.slash.ativo_em(total);
 
@@ -159,7 +164,7 @@ impl LunaApp {
                 for &idx in &secao.itens {
                     lista = lista.child(self.item_slash(
                         flat,
-                        &s.commands[idx],
+                        &visiveis[idx],
                         secao.grupo,
                         flat == ativo,
                         p,
@@ -311,8 +316,18 @@ impl LunaApp {
         let remover = self
             .tr("Remover comando {nome}", "Remove command {nome}")
             .replace("{nome}", nome);
+        let cor = {
+            let st = self.state.borrow();
+            let cli = st
+                .selected_session_id()
+                .and_then(|id| st.sessions.get(id))
+                .map(|s| s.info.cli.as_str())
+                .unwrap_or("");
+            crate::tab_beam::beam_color(cli)
+        };
         div().flex().w_full().min_w_0().child(
             div()
+                .relative()
                 .flex()
                 .items_center()
                 .gap_1()
@@ -323,6 +338,13 @@ impl LunaApp {
                 .pr_1()
                 .rounded(px(6.))
                 .bg(p.bg_surface_elevated)
+                .child(crate::tab_beam::render_beam(
+                    self.beam_epoch,
+                    cor,
+                    true,
+                    px(6.),
+                    crate::tab_beam::CARD_BEAM,
+                ))
                 .child(
                     uma_linha(div().flex_none().max_w(px(260.)).font_family(FONTE_MONO).text_size(px(12.)).text_color(p.text_primary))
                         .child(format!("/{nome}")),

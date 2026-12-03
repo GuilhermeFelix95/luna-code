@@ -20,6 +20,7 @@ pub(crate) struct Logged {
 #[derive(Debug, Clone)]
 pub(crate) enum Broadcast {
     Event { seq: Option<u64>, event: Event },
+    Cleared,
     Closed,
 }
 
@@ -39,13 +40,16 @@ struct Inner {
     turn_active: bool,
     pending: Option<PendingPermission>,
     /// `AskUserQuestion` aguardando resposta (`question_requested` até `question_resolved` ou fim de turno).
-    pending_question: Option<PendingQuestion>,
+    /// Fila FIFO para suportar múltiplas chamadas paralelas de `AskUserQuestion`.
+    pending_questions: VecDeque<PendingQuestion>,
     /// Texto acumulado da mensagem em andamento (entregue ao assinar no meio do turno).
     in_progress: Option<(String, Role, String)>,
     /// Se `true`, persiste eventos finais no SQLite; se `false`, guarda apenas em `memory_log`.
     history_enabled: bool,
     /// Log em memoria usado quando o historico persistido esta desligado para o workspace.
     memory_log: VecDeque<Logged>,
+    /// Incrementado em `reset_cleared` para invalidar o `attach_pump` do processo anterior.
+    generation: u64,
 }
 
 /// O que um assinante recebe ao entrar: o historico pedido e o canal ao vivo, tirados no mesmo
@@ -103,10 +107,11 @@ impl Session {
                 status: State::Idle,
                 turn_active: false,
                 pending: None,
-                pending_question: None,
+                pending_questions: VecDeque::new(),
                 in_progress: None,
                 history_enabled,
                 memory_log: VecDeque::new(),
+                generation: 0,
             }),
             tx,
             max_log: max_log.max(1),
@@ -144,10 +149,11 @@ impl Session {
                 status: State::Idle,
                 turn_active: false,
                 pending: None,
-                pending_question: None,
+                pending_questions: VecDeque::new(),
                 in_progress: None,
                 history_enabled,
                 memory_log: VecDeque::new(),
+                generation: 0,
             }),
             tx,
             max_log: max_log.max(1),
@@ -231,7 +237,7 @@ impl Session {
         g.active = false;
         g.turn_active = false;
         g.pending = None;
-        g.pending_question = None;
+        g.pending_questions.clear();
         g.in_progress = None;
     }
 
@@ -243,7 +249,7 @@ impl Session {
         g.status = State::Idle;
         g.turn_active = false;
         g.pending = None;
-        g.pending_question = None;
+        g.pending_questions.clear();
         g.in_progress = None;
     }
 
@@ -256,10 +262,36 @@ impl Session {
             g.active = false;
             g.turn_active = false;
             g.pending = None;
-            g.pending_question = None;
+            g.pending_questions.clear();
             g.in_progress = None;
         }
         self.announce_closed();
+    }
+
+    /// Encerra o adaptador antigo sem anunciar fechamento da aba e reinicia com o novo processo.
+    pub async fn reset_cleared(&self, new_adapter: AnyAdapter, new_ref: String) {
+        {
+            // Invalida o `attach_pump` do processo antigo antes de fecha-lo para nao emitir `Status::Error`.
+            self.lock().generation += 1;
+        }
+        if let Some(mut old) = self.adapter.lock().await.replace(new_adapter) {
+            old.close().await;
+        }
+        let mut g = self.lock();
+        g.session_ref = new_ref;
+        g.active = true;
+        g.next_seq = 1;
+        g.status = State::Idle;
+        g.turn_active = false;
+        g.pending = None;
+        g.pending_questions.clear();
+        g.in_progress = None;
+        g.memory_log.clear();
+        let _ = self.tx.send(Broadcast::Cleared);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.lock().generation
     }
 
     pub async fn adapter(&self) -> tokio::sync::MutexGuard<'_, Option<AnyAdapter>> {
@@ -306,16 +338,16 @@ impl Session {
             }
             Event::Status { state, .. } => {
                 g.status = *state;
-                if *state == State::Error {
+                if matches!(*state, State::Idle | State::Error) {
                     g.turn_active = false;
                     g.in_progress = None;
-                    g.pending_question = None;
+                    g.pending_questions.clear();
                 }
             }
             Event::TurnFinished { .. } => {
                 g.turn_active = false;
                 g.pending = None;
-                g.pending_question = None;
+                g.pending_questions.clear();
                 g.in_progress = None;
             }
             Event::PermissionRequested { id, tool, detail, .. } => {
@@ -323,9 +355,13 @@ impl Session {
             }
             Event::PermissionResolved { .. } => g.pending = None,
             Event::QuestionRequested { id, questions } => {
-                g.pending_question = Some(PendingQuestion { id: id.clone(), questions: questions.clone() });
+                if !g.pending_questions.iter().any(|q| q.id == *id) {
+                    g.pending_questions.push_back(PendingQuestion { id: id.clone(), questions: questions.clone() });
+                }
             }
-            Event::QuestionResolved { .. } => g.pending_question = None,
+            Event::QuestionResolved { id, .. } => {
+                g.pending_questions.retain(|q| q.id != *id);
+            }
             _ => {}
         }
         let seq = g.next_seq;
@@ -376,7 +412,7 @@ impl Session {
             last_seq: g.next_seq - 1,
             turn_active: g.turn_active,
             pending_permission: g.pending.clone(),
-            pending_question: g.pending_question.clone(),
+            pending_question: g.pending_questions.front().cloned(),
         }
     }
 

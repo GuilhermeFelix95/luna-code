@@ -57,11 +57,25 @@ pub struct Translator {
     active_text_id: Option<String>,
     perms: HashMap<String, PendingPerm>,
     questions: HashMap<String, PendingQuestion>,
+    /// Ocupacao real de tokens da ultima mensagem `assistant` do turno atual (evita soma cumulativa de `result.usage`).
+    last_turn_usage: Option<u64>,
+    last_model_limit: Option<u64>,
+    /// Janelas efetivas configuradas pelo Claude Code em `~/.claude.json` (`tengu_glimmering_blanket.windows`).
+    model_windows: HashMap<String, u64>,
 }
 
 impl Translator {
     pub fn new() -> Self {
-        Self::default()
+        let model_windows = default_claude_json_path()
+            .as_deref()
+            .map(load_claude_model_windows)
+            .unwrap_or_default();
+        Self { model_windows, ..Self::default() }
+    }
+
+    #[cfg(test)]
+    fn with_model_windows(model_windows: HashMap<String, u64>) -> Self {
+        Self { model_windows, ..Self::default() }
     }
 
     /// Extrai modelos da resposta `control_response` (`subtype: "initialize"`) do Claude Code.
@@ -298,9 +312,14 @@ impl Translator {
                 }
             }
             "assistant" => {
+                if let Some(model) = v["message"]["model"].as_str()
+                    && let Some(&w) = self.model_windows.get(model)
+                {
+                    self.last_model_limit = Some(w);
+                }
                 let mid = s(&v["message"]["id"]);
                 let Some(blocks) = v["message"]["content"].as_array() else { return vec![raw(v)] };
-                blocks
+                let mut out: Vec<Event> = blocks
                     .iter()
                     .enumerate()
                     .filter_map(|(i, b)| match b["type"].as_str().unwrap_or("") {
@@ -314,7 +333,15 @@ impl Translator {
                         "tool_use" => Some(Event::ToolStarted { id: s(&b["id"]), name: s(&b["name"]), input: b["input"].clone() }),
                         _ => None,
                     })
-                    .collect()
+                    .collect();
+                if let Some(u) = usage_tokens(&v["message"]["usage"]) {
+                    self.last_turn_usage = Some(u);
+                    out.push(Event::ContextUsage {
+                        used: u,
+                        limit: self.last_model_limit.unwrap_or(0),
+                    });
+                }
+                out
             }
             "user" => v["message"]["content"]
                 .as_array()
@@ -341,7 +368,12 @@ impl Translator {
                         .unwrap_or_else(|| s(&v["subtype"]))
                 });
                 let mut out = vec![Event::TurnFinished { ok: !is_error, error }];
-                if let Some(usage_ev) = extract_claude_context_usage(v) {
+                if let Some(usage_ev) = extract_claude_context_usage(v, self.last_turn_usage.take(), &self.model_windows) {
+                    if let Event::ContextUsage { limit, .. } = &usage_ev
+                        && *limit > 0
+                    {
+                        self.last_model_limit = Some(*limit);
+                    }
                     out.push(usage_ev);
                 }
                 out.push(Event::Status { state: State::Idle, detail: None });
@@ -352,22 +384,62 @@ impl Translator {
     }
 }
 
-fn extract_claude_context_usage(v: &Value) -> Option<Event> {
-    let u = v.get("usage")?;
+fn usage_tokens(u: &Value) -> Option<u64> {
+    if !u.is_object() {
+        return None;
+    }
     let input = u["input_tokens"].as_u64().unwrap_or(0);
     let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
     let cache_create = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
     let output = u["output_tokens"].as_u64().unwrap_or(0);
-    let used = input + cache_read + cache_create + output;
-    if used == 0 {
-        return None;
-    }
+    let total = input + cache_read + cache_create + output;
+    (total > 0).then_some(total)
+}
+
+fn extract_claude_context_usage(
+    v: &Value,
+    last_msg_used: Option<u64>,
+    model_windows: &HashMap<String, u64>,
+) -> Option<Event> {
+    let used = last_msg_used.or_else(|| usage_tokens(&v["usage"]))?;
     let limit = v["modelUsage"]
         .as_object()
-        .and_then(|m| m.values().find_map(|entry| entry["contextWindow"].as_u64()))
-        .filter(|&w| w > 0)
+        .and_then(|m| {
+            m.iter()
+                .filter_map(|(model, entry)| {
+                    model_windows
+                        .get(model)
+                        .copied()
+                        .or_else(|| entry["contextWindow"].as_u64())
+                })
+                .filter(|&w| w > 0)
+                .max()
+        })
         .unwrap_or(200_000);
     Some(Event::ContextUsage { used, limit })
+}
+
+fn default_claude_json_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(std::path::PathBuf::from(home).join(".claude.json"))
+}
+
+fn load_claude_model_windows(path: &std::path::Path) -> HashMap<String, u64> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return HashMap::new();
+    };
+    let windows = v["cachedGrowthBookFeatures"]["tengu_glimmering_blanket"]["windows"]
+        .as_object()
+        .or_else(|| v["cachedFeatureFlags"]["tengu_glimmering_blanket"]["windows"].as_object());
+    let Some(map) = windows else {
+        return HashMap::new();
+    };
+    map.iter()
+        .filter_map(|(k, val)| val.as_u64().filter(|&w| w > 0).map(|w| (k.clone(), w)))
+        .collect()
 }
 
 fn s(v: &Value) -> String {
@@ -868,5 +940,52 @@ mod tests {
     fn outra_resposta_de_controle_nao_emite_comandos() {
         let v = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "req-1", "response": {} } });
         assert!(!Translator::new().on_value(&v).events.iter().any(|e| matches!(e, Event::CommandsAvailable { .. })));
+    }
+
+    #[test]
+    fn contexto_usa_ultima_mensagem_assistant_em_vez_da_soma_cumulativa_do_result() {
+        let mut t = Translator::new();
+        t.on_value(&json!({
+            "type": "assistant",
+            "message": {
+                "id": "m1",
+                "content": [{ "type": "text", "text": "ok" }],
+                "usage": { "input_tokens": 10_000, "cache_read_input_tokens": 70_000, "output_tokens": 500 }
+            }
+        }));
+        let out = t.on_value(&json!({
+            "type": "result",
+            "is_error": false,
+            "usage": { "input_tokens": 50_000, "cache_read_input_tokens": 250_000, "output_tokens": 2_000 },
+            "modelUsage": {
+                "claude-haiku-4-5": { "contextWindow": 200_000 },
+                "claude-sonnet-4-5[1m]": { "contextWindow": 1_000_000 }
+            }
+        }));
+        assert!(out.events.contains(&Event::ContextUsage { used: 80_500, limit: 1_000_000 }));
+    }
+
+    #[test]
+    fn contexto_respeita_janela_configurada_no_claude_json() {
+        let mut windows = HashMap::new();
+        windows.insert("claude-haiku-5-5".to_string(), 400_000);
+        let mut t = Translator::with_model_windows(windows);
+        let first = t.on_value(&json!({
+            "type": "assistant",
+            "message": {
+                "id": "m1",
+                "model": "claude-haiku-5-5",
+                "content": [{ "type": "text", "text": "ok" }],
+                "usage": { "input_tokens": 20_000, "cache_read_input_tokens": 40_000, "output_tokens": 0 }
+            }
+        }));
+        assert!(first.events.contains(&Event::ContextUsage { used: 60_000, limit: 400_000 }));
+
+        let res = t.on_value(&json!({
+            "type": "result",
+            "is_error": false,
+            "modelUsage": { "claude-haiku-5-5": { "contextWindow": 1_000_000 } }
+        }));
+        assert!(res.events.contains(&Event::ContextUsage { used: 60_000, limit: 400_000 }));
     }
 }
