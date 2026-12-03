@@ -722,6 +722,7 @@ mod tests {
             position: 0,
             active: true,
             active_session_id: active_sid.map(String::from),
+            history_enabled: true,
         }
     }
 
@@ -731,6 +732,7 @@ mod tests {
             workspace_id: "w1".into(),
             cli: "claude".into(),
             cwd: "C:/work/luna".into(),
+            worktree_path: None,
             session_ref: "ref1".into(),
             state: SessionState::Active,
             status: Some(State::Idle),

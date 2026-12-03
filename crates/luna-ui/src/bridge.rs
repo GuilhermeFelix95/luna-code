@@ -263,6 +263,7 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                         position: None,
                         active_session_id: None,
                         session_order: None,
+                        history_enabled: None,
                     })
                     .await;
                 match client.session_list_in(Some(&ws.workspace_id)).await {
@@ -288,6 +289,7 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                     position: None,
                     active_session_id: None,
                     session_order: None,
+                    history_enabled: None,
                 })
                 .await;
         }
@@ -307,6 +309,7 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                     position: None,
                     active_session_id: Some(Some(session_id)),
                     session_order: None,
+                    history_enabled: None,
                 })
                 .await;
         }
@@ -319,6 +322,7 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                     model: None,
                     effort: None,
                     permission_mode: None,
+                    worktree: false,
                 };
                 match client.session_create_with(params).await {
                     Ok(created) => {
@@ -333,6 +337,7 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                                 workspace_id: created.workspace_id,
                                 cli: created.cli,
                                 cwd: created.cwd,
+                                worktree_path: created.worktree_path,
                                 session_ref: created.session_ref,
                                 state: luna_protocol::api::SessionState::Active,
                                 status: Some(luna_protocol::State::Idle),
@@ -373,6 +378,7 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                                 workspace_id: resumed.workspace_id.clone(),
                                 cli: resumed.cli.clone(),
                                 cwd: resumed.cwd.clone(),
+                                worktree_path: resumed.worktree_path.clone(),
                                 session_ref: resumed.session_ref.clone(),
                                 state: luna_protocol::api::SessionState::Active,
                                 status: Some(luna_protocol::State::Idle),

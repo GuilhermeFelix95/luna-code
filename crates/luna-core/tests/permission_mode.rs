@@ -86,3 +86,49 @@ async fn permission_mode_explicito_ask_e_respeitado() {
     .await
     .expect("o teste passou do limite de tempo");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permission_rule_crud_e_auto_aprovacao_em_ask() {
+    timeout(LIMITE, async {
+        let (d, _g) = daemon_gravador();
+        let (c, mut n) = connect(&d).await;
+        let ws = c.workspace_open(&cwd()).await.unwrap();
+
+        let rule = c.permission_rule_create(&ws.workspace_id, "scripted", "edit:*", "approve").await.unwrap();
+        let list = c.permission_rule_list(&ws.workspace_id, Some("scripted")).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, rule.id);
+
+        let s = c
+            .call_raw("session.create", json!({ "cli": "scripted", "cwd": cwd(), "permission_mode": "ask" }))
+            .await
+            .unwrap();
+        let sid = s["session_id"].as_str().unwrap().to_string();
+        c.events_subscribe(&sid, 0).await.unwrap();
+        // `pede` em TestFactory emite PermissionRequested { id: "p1", tool: "edit", detail: "a.txt" }
+        c.session_prompt(&sid, "pede").await.unwrap();
+
+        // A regra `edit:*` aprova automaticamente: o turno termina sem deixar pending_permission.
+        let mut saw_finished = false;
+        let mut saw_perm_req = false;
+        while let Some(msg) = timeout(Duration::from_secs(2), n.recv()).await.ok().flatten() {
+            if msg.method == "event" {
+                let ty = msg.params["event"]["type"].as_str().unwrap_or("");
+                if ty == "permission_requested" {
+                    saw_perm_req = true;
+                }
+                if ty == "turn_finished" {
+                    saw_finished = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_finished);
+        assert!(!saw_perm_req, "regra do projeto deveria aprovar sem emitir permission_requested");
+
+        c.permission_rule_delete(&rule.id).await.unwrap();
+        assert!(c.permission_rule_list(&ws.workspace_id, None).await.unwrap().is_empty());
+    })
+    .await
+    .expect("o teste passou do limite de tempo");
+}

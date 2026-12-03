@@ -166,6 +166,7 @@ impl Client {
             model: None,
             effort: None,
             permission_mode: None,
+            worktree: false,
         })
         .await
     }
@@ -233,6 +234,41 @@ impl Client {
 
     pub async fn workspace_close(&self, workspace_id: &str) -> Result<(), CallError> {
         self.call::<_, OkResult>(method::WORKSPACE_CLOSE, &WorkspaceCloseParams { workspace_id: workspace_id.into() }).await.map(|_| ())
+    }
+
+    pub async fn history_search(&self, params: HistorySearchParams) -> Result<HistorySearchResult, CallError> {
+        self.call(method::HISTORY_SEARCH, &params).await
+    }
+
+    pub async fn permission_rule_list(&self, workspace_id: &str, cli: Option<&str>) -> Result<Vec<PermissionRuleInfo>, CallError> {
+        let p = PermissionRuleListParams { workspace_id: workspace_id.into(), cli: cli.map(str::to_string) };
+        Ok(self.call::<_, PermissionRuleListResult>(method::PERMISSION_RULE_LIST, &p).await?.rules)
+    }
+
+    pub async fn permission_rule_create(
+        &self,
+        workspace_id: &str,
+        cli: &str,
+        pattern: &str,
+        decision: &str,
+    ) -> Result<PermissionRuleInfo, CallError> {
+        let p = PermissionRuleCreateParams {
+            workspace_id: workspace_id.into(),
+            cli: cli.into(),
+            pattern: pattern.into(),
+            decision: decision.into(),
+        };
+        Ok(self.call::<_, PermissionRuleResult>(method::PERMISSION_RULE_CREATE, &p).await?.rule)
+    }
+
+    pub async fn permission_rule_delete(&self, id: &str) -> Result<(), CallError> {
+        self.call::<_, OkResult>(method::PERMISSION_RULE_DELETE, &PermissionRuleDeleteParams { id: id.into() })
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn state_subscribe(&self) -> Result<(), CallError> {
+        self.call::<_, OkResult>(method::STATE_SUBSCRIBE, &json!({})).await.map(|_| ())
     }
 
     pub async fn permission_respond(&self, session_id: &str, id: &str, decision: Decision) -> Result<(), CallError> {

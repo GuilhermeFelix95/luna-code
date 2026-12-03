@@ -1,14 +1,14 @@
 # Banco de dados (SQLite)
 
-Um arquivo por usuário, no diretório de dados do app. Quem acessa o banco é só o daemon (`luna-core`); a UI e o `luna run` usam o IPC. Estado: `workspace`, `session`, `session_event` e `setting` **implementados** no SQLite (`luna-core::db`); `message` e `message_fts` seguem em rascunho (fora da v1).
+Um arquivo por usuário, no diretório de dados do app. Quem acessa o banco é só o daemon (`luna-core`); a UI e o `luna run` usam o IPC. Estado: `workspace`, `session`, `session_event`, `message`, `message_fts` e `setting` **implementados** no SQLite (`luna-core::db`).
 
 | Tabela | Campos principais | Uso |
 |---|---|---|
-| `workspace` | id (`w1`...), path (único, absoluto e normalizado), name, state (`open`/`closed`), position, active_session_id (nulo), created_at, last_opened_at, closed_at (nulo) | Projeto aberto por pasta. Independe das sessões |
+| `workspace` | id (`w1`...), path (único, absoluto e normalizado), name, state (`open`/`closed`), position, active_session_id (nulo), history_enabled (padrão `true`), created_at, last_opened_at, closed_at (nulo) | Projeto aberto por pasta. Independe das sessões |
 | `session` | id (`s1`...), workspace_id, cli (`claude`/`codex`/`opencode`/`antigravity`), cli_session_id, cwd, worktree_path (nulo), title (nulo), model (nulo), effort (nulo), permission_mode (`ask`/`allow_all`, padrão `allow_all`), previous_session_id (nulo), position, created_at, closed_at (nulo) | Sessão (uma aba) e referência para retomar pela CLI |
 | `session_event` | session_id, seq (PK: session_id + seq), type, payload (JSON mascarado), created_at | Só os eventos **finais** do contrato (protocol.md, "Persistência e `seq`"): base do `events.subscribe` após reiniciar o daemon. `message_delta` e `raw` não são gravados |
-| `message` | id, session_id, papel, conteúdo mascarado, created_at | Histórico estruturado (rascunho), derivado de `session_event` (mensagens finais) |
-| `message_fts` | índice FTS5 sobre `message` | Base do `history.search` (fora da v1) |
+| `message` | rowid, session_id, message_id, role, content (mascarado), created_at | Histórico estruturado, derivado de `session_event` (`message_final` de `user` e `assistant`) |
+| `message_fts` | índice FTS5 sobre `message(content)` | Base do `history.search` |
 | `permission_rule` | id, workspace_id, cli, padrão, decisão | Regras salvas por projeto |
 | `setting` | chave, valor | Configurações. Chave `active_workspace_id`: workspace ativo (um só) |
 

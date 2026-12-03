@@ -10,13 +10,15 @@ use crate::{
 use luna_adapters::{Adapter, Error as AdapterError};
 use luna_protocol::{
     api::{
-        error_code, HelloParams, HelloResult, ModelInfo, ModelsListParams, ModelsListResult, PermissionRespondParams, QuestionRespondParams,
+        error_code, HelloParams, HelloResult, HistorySearchParams, HistorySearchResult, ModelInfo, ModelsListParams,
+        ModelsListResult, PermissionRespondParams, PermissionRuleCreateParams, PermissionRuleDeleteParams,
+        PermissionRuleInfo, PermissionRuleListParams, PermissionRuleListResult, PermissionRuleResult, QuestionRespondParams,
         SessionCreateParams, SessionCreated, SessionInfo, SessionListParams, SessionListResult, SessionPromptParams,
         SessionRenameParams, SessionResumeParams, SessionResumed, SessionSetModelParams, SessionSetPermissionModeParams,
         SubscribeParams, WorkspaceCloseParams, WorkspaceInfo, WorkspaceListParams, WorkspaceListResult, WorkspaceOpenParams,
         WorkspaceResult, WorkspaceState, WorkspaceUpdateParams,
     },
-    Event, Role, PROTOCOL_VERSION,
+    Decision, Event, Role, PROTOCOL_VERSION,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -27,7 +29,13 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{broadcast, mpsc, Notify};
+
+#[derive(Debug, Clone)]
+pub(crate) enum StateChange {
+    Workspace { kind: &'static str, workspace_id: String },
+    Session { kind: &'static str, session_id: String, workspace_id: String },
+}
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MODELS_CACHE_TTL_SECS: i64 = 6 * 3600;
@@ -63,6 +71,8 @@ pub struct Core {
     models_refreshing: Mutex<HashSet<String>>,
     next_ws_id: AtomicU64,
     next_session_id: AtomicU64,
+    next_rule_id: AtomicU64,
+    state_tx: broadcast::Sender<StateChange>,
     shutdown: Notify,
 }
 
@@ -203,12 +213,14 @@ impl Core {
                 continue;
             }
             let (_, last_seq) = db.event_bounds(&row.id).unwrap_or((1, 0));
-            let sess = Session::from_stored(row.clone(), last_seq, db.clone(), config.max_log_events, config.broadcast_capacity);
+            let history_enabled = ws_map.get(&row.workspace_id).is_none_or(|w| w.history_enabled);
+            let sess = Session::from_stored(row.clone(), last_seq, db.clone(), config.max_log_events, config.broadcast_capacity, history_enabled);
             sessions_map.insert(row.id, sess);
         }
 
         let cached_models = db.load_models_cache().unwrap_or_default();
 
+        let (state_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             factory: Arc::new(factory),
             config,
@@ -219,6 +231,8 @@ impl Core {
             models_refreshing: Mutex::default(),
             next_ws_id: AtomicU64::new(loaded.max_workspace_num + 1),
             next_session_id: AtomicU64::new(loaded.max_session_num + 1),
+            next_rule_id: AtomicU64::new(loaded.max_rule_num + 1),
+            state_tx,
             shutdown: Notify::new(),
         })
     }
@@ -270,11 +284,12 @@ impl Core {
         let now = now_unix();
         let mut ws = self.workspaces();
         let existing_id = ws.by_id.values().find(|w| path_eq(&w.path, &path)).map(|w| w.id.clone());
-        let id = match existing_id {
+        let (id, newly_opened) = match existing_id {
             Some(id) => {
                 let next_pos = ws.by_id.values().filter(|w| w.state == WorkspaceState::Open && w.id != id).count() as u32;
                 let row = ws.by_id.get_mut(&id).unwrap();
-                if row.state == WorkspaceState::Closed {
+                let reopened = row.state == WorkspaceState::Closed;
+                if reopened {
                     row.state = WorkspaceState::Open;
                     row.closed_at = None;
                     row.position = next_pos;
@@ -282,7 +297,7 @@ impl Core {
                 row.last_opened_at = now;
                 let snap = row.clone();
                 self.db.upsert_workspace(&snap).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
-                id
+                (id, reopened)
             }
             None => {
                 let id = format!("w{}", self.next_ws_id.fetch_add(1, Ordering::SeqCst));
@@ -294,22 +309,38 @@ impl Core {
                     state: WorkspaceState::Open,
                     position: pos,
                     active_session_id: None,
+                    history_enabled: true,
                     created_at: now,
                     last_opened_at: now,
                     closed_at: None,
                 };
                 self.db.upsert_workspace(&row).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
                 ws.by_id.insert(id.clone(), row);
-                id
+                (id, true)
             }
         };
+        let active_changed = ws.active_id.as_deref() != Some(id.as_str());
         ws.active_id = Some(id.clone());
         self.db.set_active_workspace_id(Some(&id)).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
-        Ok(ws.by_id[&id].to_info(ws.active_id.as_deref()))
+        let info = ws.by_id[&id].to_info(ws.active_id.as_deref());
+        drop(ws);
+        if newly_opened {
+            self.emit_workspace("opened", &id);
+        } else if active_changed {
+            self.emit_workspace("updated", &id);
+        }
+        Ok(info)
     }
 
     pub fn open_workspace(&self, p: WorkspaceOpenParams) -> Result<WorkspaceResult, RpcFailure> {
         Ok(WorkspaceResult { workspace: self.open_workspace_internal(&p.path)? })
+    }
+
+    pub fn search_history(&self, p: HistorySearchParams) -> Result<HistorySearchResult, RpcFailure> {
+        if p.query.trim().is_empty() {
+            return Err(RpcFailure::invalid_params("query nao pode ser vazia"));
+        }
+        self.db.search_history(&p).map_err(|e| RpcFailure::adapter_failed(e, vec![]))
     }
 
     pub fn list_workspaces(&self, p: WorkspaceListParams) -> WorkspaceListResult {
@@ -327,7 +358,12 @@ impl Core {
     }
 
     pub fn update_workspace(&self, p: WorkspaceUpdateParams) -> Result<WorkspaceResult, RpcFailure> {
-        if p.active.is_none() && p.position.is_none() && p.active_session_id.is_none() && p.session_order.is_none() {
+        if p.active.is_none()
+            && p.position.is_none()
+            && p.active_session_id.is_none()
+            && p.session_order.is_none()
+            && p.history_enabled.is_none()
+        {
             return Err(RpcFailure::invalid_params("workspace.update exige ao menos um campo alem de workspace_id"));
         }
         if p.active == Some(false) {
@@ -403,6 +439,16 @@ impl Core {
         {
             row.active_session_id = sel;
         }
+        if let Some(enabled) = p.history_enabled {
+            if let Some(row) = ws.by_id.get_mut(&p.workspace_id) {
+                row.history_enabled = enabled;
+            }
+            for s in self.sessions().values() {
+                if s.workspace_id() == p.workspace_id {
+                    s.set_history_enabled(enabled);
+                }
+            }
+        }
         if p.active == Some(true) {
             ws.active_id = Some(p.workspace_id.clone());
             self.db.set_active_workspace_id(Some(&p.workspace_id)).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
@@ -410,7 +456,10 @@ impl Core {
 
         let snap = ws.by_id.get(&p.workspace_id).unwrap().clone();
         self.db.upsert_workspace(&snap).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
-        Ok(WorkspaceResult { workspace: snap.to_info(ws.active_id.as_deref()) })
+        let info = snap.to_info(ws.active_id.as_deref());
+        drop(ws);
+        self.emit_workspace("updated", &p.workspace_id);
+        Ok(WorkspaceResult { workspace: info })
     }
 
     pub async fn close_workspace(&self, p: WorkspaceCloseParams) -> Result<(), RpcFailure> {
@@ -460,6 +509,7 @@ impl Core {
         for s in to_deactivate {
             s.deactivate().await;
         }
+        self.emit_workspace("closed", &p.workspace_id);
         Ok(())
     }
 
@@ -532,6 +582,10 @@ impl Core {
 
     // ---------- Sessoes ----------
 
+    fn workspace_history_enabled(&self, workspace_id: &str) -> bool {
+        self.workspaces().by_id.get(workspace_id).is_none_or(|w| w.history_enabled)
+    }
+
     fn resolve_workspace_for_session(&self, cwd: &str, workspace_id: Option<&str>) -> Result<String, RpcFailure> {
         if let Some(wid) = workspace_id {
             let ws = self.workspaces();
@@ -571,7 +625,7 @@ impl Core {
         }
     }
 
-    fn attach_pump(session: Arc<Session>, mut rx: mpsc::Receiver<Event>, skip_session_started: bool) {
+    fn attach_pump(db: Arc<Db>, session: Arc<Session>, mut rx: mpsc::Receiver<Event>, skip_session_started: bool) {
         let mut early = vec![];
         while let Ok(ev) = rx.try_recv() {
             early.push(ev);
@@ -597,6 +651,22 @@ impl Core {
 
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
+                if let Event::PermissionRequested { ref id, ref tool, ref detail, .. } = ev
+                    && session.permission_mode() == "ask"
+                    && let Some(decision_str) = db.match_permission_rule(&session.workspace_id(), &session.cli, tool, detail)
+                {
+                    let decision = if decision_str == "deny" { Decision::Deny } else { Decision::Approve };
+                    let ok = {
+                        let mut g = session.adapter().await;
+                        match g.as_mut() {
+                            Some(a) => a.respond_permission(id, decision).await.is_ok(),
+                            None => false,
+                        }
+                    };
+                    if ok {
+                        continue;
+                    }
+                }
                 session.push(ev);
             }
         });
@@ -612,14 +682,28 @@ impl Core {
             None => "allow_all".to_string(),
         };
         let workspace_id = self.resolve_workspace_for_session(&cwd, p.workspace_id.as_deref())?;
+        let id = format!("s{}", self.next_session_id.fetch_add(1, Ordering::SeqCst));
+        let worktree_path = if p.worktree {
+            crate::worktree::create_session_worktree(Path::new(&cwd), &id)
+        } else {
+            None
+        };
+        let effective_cwd = worktree_path.as_deref().unwrap_or(&cwd);
         let opts = SessionOptions {
             model: p.model.clone(),
             effort: p.effort.clone(),
             permission_mode: Some(permission_mode.clone()),
         };
-        let (adapter, rx, session_ref) = self.spawn_and_start(&p.cli, &cwd, &opts).await?;
+        let (adapter, rx, session_ref) = match self.spawn_and_start(&p.cli, effective_cwd, &opts).await {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(ref wt) = worktree_path {
+                    crate::worktree::remove_if_clean(wt);
+                }
+                return Err(e);
+            }
+        };
 
-        let id = format!("s{}", self.next_session_id.fetch_add(1, Ordering::SeqCst));
         let position = self.next_position_in_workspace(&workspace_id);
         let row = SessionRow {
             id: id.clone(),
@@ -627,7 +711,7 @@ impl Core {
             cli: p.cli.clone(),
             cli_session_id: session_ref.clone(),
             cwd: cwd.clone(),
-            worktree_path: None,
+            worktree_path,
             title: None,
             model: p.model,
             effort: p.effort,
@@ -638,8 +722,9 @@ impl Core {
             closed_at: None,
         };
         self.db.insert_session(&row).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
-        let session = Session::new_active(row, adapter, self.db.clone(), self.config.max_log_events, self.config.broadcast_capacity);
-        Self::attach_pump(session.clone(), rx, false);
+        let history_enabled = self.workspace_history_enabled(&workspace_id);
+        let session = Session::new_active(row, adapter, self.db.clone(), self.config.max_log_events, self.config.broadcast_capacity, history_enabled);
+        Self::attach_pump(self.db.clone(), session.clone(), rx, false);
         self.sessions().insert(id.clone(), session.clone());
         {
             let mut ws = self.workspaces();
@@ -650,6 +735,7 @@ impl Core {
                 let _ = self.db.upsert_workspace(w);
             }
         }
+        self.emit_session("created", &session.id, &workspace_id);
         Ok(created(&session))
     }
 
@@ -672,7 +758,8 @@ impl Core {
                 effort: s.effort(),
                 permission_mode: Some(s.permission_mode()),
             };
-            let path = Path::new(&cwd);
+            let effective_cwd = s.worktree_path.as_deref().filter(|wt| Path::new(wt).is_dir()).unwrap_or(&cwd);
+            let path = Path::new(effective_cwd);
             let (mut adapter, mut rx) = match self.factory.create_with_options(&p.cli, path, &opts) {
                 Ok(pair) => pair,
                 Err(FactoryError::Unsupported(m)) => return Err(RpcFailure::new(error_code::CLI_UNSUPPORTED, m)),
@@ -685,7 +772,8 @@ impl Core {
                 Ok(new_ref) => {
                     self.db.update_session_ref(&s.id, &new_ref).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
                     s.activate(adapter, new_ref).await;
-                    Self::attach_pump(s.clone(), rx, true);
+                    Self::attach_pump(self.db.clone(), s.clone(), rx, true);
+                    self.emit_session("resumed", &s.id, &s.workspace_id());
                     return Ok(resumed(&s, None));
                 }
                 Err(AdapterError::Unsupported(_) | AdapterError::ResumeRejected(_)) => {
@@ -721,7 +809,7 @@ impl Core {
         let position = self.next_position_in_workspace(&workspace_id);
         let row = SessionRow {
             id: id.clone(),
-            workspace_id,
+            workspace_id: workspace_id.clone(),
             cli: p.cli,
             cli_session_id: session_ref,
             cwd,
@@ -736,9 +824,11 @@ impl Core {
             closed_at: None,
         };
         self.db.insert_session(&row).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
-        let session = Session::new_active(row, adapter, self.db.clone(), self.config.max_log_events, self.config.broadcast_capacity);
-        Self::attach_pump(session.clone(), rx, false);
+        let history_enabled = self.workspace_history_enabled(&workspace_id);
+        let session = Session::new_active(row, adapter, self.db.clone(), self.config.max_log_events, self.config.broadcast_capacity, history_enabled);
+        Self::attach_pump(self.db.clone(), session.clone(), rx, false);
         self.sessions().insert(id, session.clone());
+        self.emit_session("resumed", &session.id, &workspace_id);
         Ok(resumed(&session, None))
     }
 
@@ -752,12 +842,13 @@ impl Core {
             permission_mode: Some(perm.clone()),
         };
 
-        let (adapter, rx, session_ref, applied_model, applied_effort) = match self.spawn_and_start(cli, cwd, &opts).await {
+        let effective_cwd = old.worktree_path.as_deref().filter(|wt| Path::new(wt).is_dir()).unwrap_or(cwd);
+        let (adapter, rx, session_ref, applied_model, applied_effort) = match self.spawn_and_start(cli, effective_cwd, &opts).await {
             Ok((a, rx, r)) => (a, rx, r, wanted_model, wanted_effort),
             Err(err) if (wanted_model.is_some() || wanted_effort.is_some()) && err.code == error_code::ADAPTER_FAILED => {
                 // CLI recusou modelo/effort anterior: nasce no padrao da CLI sem falhar o plano B.
                 let fallback = SessionOptions { model: None, effort: None, permission_mode: Some(perm.clone()) };
-                let (a, rx, r) = self.spawn_and_start(cli, cwd, &fallback).await?;
+                let (a, rx, r) = self.spawn_and_start(cli, effective_cwd, &fallback).await?;
                 (a, rx, r, None, None)
             }
             Err(err) => return Err(err),
@@ -772,7 +863,7 @@ impl Core {
             cli: cli.to_string(),
             cli_session_id: session_ref,
             cwd: cwd.to_string(),
-            worktree_path: None,
+            worktree_path: old.worktree_path.clone(),
             title: old.title(),
             model: applied_model,
             effort: applied_effort,
@@ -795,9 +886,11 @@ impl Core {
         };
         self.db.apply_plano_b(&old.id, now, &row, replace_active).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
         old.mark_closed();
-        let new_session = Session::new_active(row, adapter, self.db.clone(), self.config.max_log_events, self.config.broadcast_capacity);
-        Self::attach_pump(new_session.clone(), rx, false);
+        let history_enabled = self.workspace_history_enabled(&ws_id);
+        let new_session = Session::new_active(row, adapter, self.db.clone(), self.config.max_log_events, self.config.broadcast_capacity, history_enabled);
+        Self::attach_pump(self.db.clone(), new_session.clone(), rx, false);
         self.sessions().insert(new_id, new_session.clone());
+        self.emit_session("resumed", &new_session.id, &ws_id);
         Ok(resumed(&new_session, Some(old.id.clone())))
     }
 
@@ -886,6 +979,7 @@ impl Core {
             .update_session_model(&s.id, Some(&p.model), p.effort.as_deref())
             .map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
         s.set_model_effort(Some(p.model), p.effort);
+        self.emit_session("updated", &s.id, &s.workspace_id());
         Ok(())
     }
 
@@ -907,6 +1001,7 @@ impl Core {
                     .map_err(|e| RpcFailure::adapter_failed(e.to_string(), vec![]))?;
             }
         }
+        self.emit_session("updated", &s.id, &s.workspace_id());
         Ok(())
     }
 
@@ -920,6 +1015,7 @@ impl Core {
             .update_session_title(&s.id, Some(trimmed))
             .map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
         s.set_title(Some(trimmed.to_string()));
+        self.emit_session("updated", &s.id, &s.workspace_id());
         Ok(())
     }
 
@@ -929,6 +1025,9 @@ impl Core {
         self.db.close_session(session_id, now_unix()).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
         s.mark_closed();
         s.deactivate().await;
+        if let Some(ref wt) = s.worktree_path {
+            crate::worktree::remove_if_clean(wt);
+        }
         {
             let mut ws = self.workspaces();
             if let Some(w) = ws.by_id.get_mut(&ws_id)
@@ -945,6 +1044,51 @@ impl Core {
             .any(|other| !other.is_closed() && other.previous_session_id().as_deref() == Some(session_id));
         if !referenced {
             self.sessions().remove(session_id);
+        }
+        self.emit_session("closed", session_id, &ws_id);
+        Ok(())
+    }
+
+    pub fn list_permission_rules(&self, p: PermissionRuleListParams) -> Result<PermissionRuleListResult, RpcFailure> {
+        if !self.workspaces().by_id.contains_key(&p.workspace_id) {
+            return Err(RpcFailure::workspace_not_found(&p.workspace_id));
+        }
+        let rules = self
+            .db
+            .list_permission_rules(&p.workspace_id, p.cli.as_deref())
+            .map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
+        Ok(PermissionRuleListResult { rules })
+    }
+
+    pub fn create_permission_rule(&self, p: PermissionRuleCreateParams) -> Result<PermissionRuleResult, RpcFailure> {
+        if !self.workspaces().by_id.contains_key(&p.workspace_id) {
+            return Err(RpcFailure::workspace_not_found(&p.workspace_id));
+        }
+        if p.cli.trim().is_empty() {
+            return Err(RpcFailure::invalid_params("cli nao pode ser vazia"));
+        }
+        let pattern = p.pattern.trim().to_string();
+        if pattern.is_empty() {
+            return Err(RpcFailure::invalid_params("pattern nao pode ser vazio"));
+        }
+        if !matches!(p.decision.as_str(), "approve" | "deny") {
+            return Err(RpcFailure::invalid_params("decision deve ser 'approve' ou 'deny'"));
+        }
+        let rule = PermissionRuleInfo {
+            id: format!("r{}", self.next_rule_id.fetch_add(1, Ordering::SeqCst)),
+            workspace_id: p.workspace_id,
+            cli: p.cli,
+            pattern,
+            decision: p.decision,
+        };
+        self.db.insert_permission_rule(&rule).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
+        Ok(PermissionRuleResult { rule })
+    }
+
+    pub fn delete_permission_rule(&self, p: PermissionRuleDeleteParams) -> Result<(), RpcFailure> {
+        let removed = self.db.delete_permission_rule(&p.id).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
+        if !removed {
+            return Err(RpcFailure::new(error_code::PERMISSION_NOT_FOUND, format!("regra desconhecida: {}", p.id)));
         }
         Ok(())
     }
@@ -1001,6 +1145,22 @@ impl Core {
     }
 
     /// Pede o encerramento do daemon (o servidor para de aceitar conexoes e fecha as sessoes).
+    pub(crate) fn subscribe_state(&self) -> broadcast::Receiver<StateChange> {
+        self.state_tx.subscribe()
+    }
+
+    fn emit_workspace(&self, kind: &'static str, workspace_id: &str) {
+        let _ = self.state_tx.send(StateChange::Workspace { kind, workspace_id: workspace_id.to_string() });
+    }
+
+    fn emit_session(&self, kind: &'static str, session_id: &str, workspace_id: &str) {
+        let _ = self.state_tx.send(StateChange::Session {
+            kind,
+            session_id: session_id.to_string(),
+            workspace_id: workspace_id.to_string(),
+        });
+    }
+
     pub fn request_shutdown(&self) {
         self.shutdown.notify_one();
     }
@@ -1025,6 +1185,7 @@ fn created(s: &Session) -> SessionCreated {
         cli: s.cli.clone(),
         cwd: s.cwd.clone(),
         workspace_id: s.workspace_id(),
+        worktree_path: s.worktree_path.clone(),
     }
 }
 
@@ -1035,6 +1196,7 @@ fn resumed(s: &Session, previous_session_id: Option<String>) -> SessionResumed {
         cli: s.cli.clone(),
         cwd: s.cwd.clone(),
         workspace_id: s.workspace_id(),
+        worktree_path: s.worktree_path.clone(),
         previous_session_id,
     }
 }
@@ -1069,7 +1231,7 @@ mod tests {
         let script = Script { session_ref: "ses_ordem".into(), turns: vec![turno] };
         let core = Core::with_config(Roteiro(script), CoreConfig::default());
         let cwd = std::env::temp_dir().display().to_string();
-        let params = SessionCreateParams { cli: "scripted".into(), cwd, workspace_id: None, model: None, effort: None, permission_mode: None };
+        let params = SessionCreateParams { cli: "scripted".into(), cwd, workspace_id: None, model: None, effort: None, permission_mode: None, worktree: false };
         let sid = core.create_session(params).await.unwrap().session_id;
         core.prompt(SessionPromptParams { session_id: sid.clone(), text: "pergunta".into() }).await.unwrap();
 
@@ -1106,6 +1268,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            worktree: false,
         };
         let sid = core.create_session(params).await.unwrap().session_id;
         core.prompt(SessionPromptParams { session_id: sid.clone(), text: "oi".into() }).await.unwrap();
@@ -1135,6 +1298,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            worktree: false,
         };
         let sid = core.create_session(params).await.unwrap().session_id;
 

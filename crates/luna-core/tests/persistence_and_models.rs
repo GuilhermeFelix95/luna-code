@@ -8,7 +8,7 @@ use luna_adapters::{AnyAdapter, Error, Script, ScriptedAdapter, Step, Turn};
 use luna_core::{AdapterFactory, BoxFuture, Core, CoreConfig, FactoryError, SessionOptions};
 use luna_ipc::{client::CallError, Listener};
 use luna_protocol::{
-    api::{error_code, ModelInfo, SessionCreateParams, SessionState, WorkspaceUpdateParams},
+    api::{error_code, HistorySearchParams, ModelInfo, SessionCreateParams, SessionState, WorkspaceUpdateParams},
     Event, Role,
 };
 use std::{
@@ -225,6 +225,7 @@ async fn workspaces_abertura_ordem_e_fechamento() {
             model: None,
             effort: None,
             permission_mode: None,
+            worktree: false,
         })
         .await
         .unwrap();
@@ -236,6 +237,7 @@ async fn workspaces_abertura_ordem_e_fechamento() {
             model: None,
             effort: None,
             permission_mode: None,
+            worktree: false,
         })
         .await
         .unwrap();
@@ -248,6 +250,7 @@ async fn workspaces_abertura_ordem_e_fechamento() {
             position: Some(1),
             active_session_id: Some(Some(s2.session_id.clone())),
             session_order: Some(vec![s2.session_id.clone(), s1.session_id.clone()]),
+            history_enabled: None,
         })
         .await
         .unwrap();
@@ -262,6 +265,7 @@ async fn workspaces_abertura_ordem_e_fechamento() {
             position: None,
             active_session_id: Some(None),
             session_order: None,
+            history_enabled: None,
         })
         .await
         .unwrap();
@@ -300,6 +304,7 @@ async fn persistencia_sqlite_reinicio_retomada_nativa_e_plano_b() {
             model: Some("m-padrao".into()),
             effort: Some("high".into()),
             permission_mode: Some("ask".into()),
+            worktree: false,
         })
         .await
         .unwrap();
@@ -405,4 +410,181 @@ async fn models_cache_persiste_no_sqlite_entre_reinicios() {
     c2.shutdown().await.unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(5), d2.task).await;
     let _ = std::fs::remove_dir_all(db_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workspace_history_disabled_usa_apenas_memoria() {
+    let dir = temp_dir_named("hist-disabled");
+    let db_dir = temp_dir_named("hist-disabled-db");
+    let db_file = db_dir.join("luna.db");
+
+    let d1 = start_with_factory(CustomFactory::new(), Some(db_file.clone()));
+    let (c1, _) = connect(&d1).await;
+    let ws = c1.workspace_open(&dir.display().to_string()).await.unwrap();
+    assert!(ws.history_enabled);
+
+    // Desliga o historico do projeto antes de criar sessao e enviar prompt.
+    let updated = c1
+        .workspace_update(WorkspaceUpdateParams {
+            workspace_id: ws.workspace_id.clone(),
+            active: None,
+            position: None,
+            active_session_id: None,
+            session_order: None,
+            history_enabled: Some(false),
+        })
+        .await
+        .unwrap();
+    assert!(!updated.history_enabled);
+
+    let s1 = c1.session_create("scripted", &dir.display().to_string()).await.unwrap();
+    c1.session_prompt(&s1.session_id, "segredo local").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Enquanto vivo, o replay em memoria entrega os eventos normalmente.
+    let sub1 = c1.events_subscribe(&s1.session_id, 0).await.unwrap();
+    assert!(sub1.replaying >= 2, "esperava eventos no replay em memoria");
+    c1.shutdown().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), d1.task).await;
+
+    // Ao reiniciar o daemon, nada foi gravado no SQLite.
+    let d2 = start_with_factory(CustomFactory::new(), Some(db_file));
+    let (c2, _) = connect(&d2).await;
+    let ws2 = c2.workspace_list(false).await.unwrap().workspaces.remove(0);
+    assert!(!ws2.history_enabled);
+    let sub2 = c2.events_subscribe(&s1.session_id, 0).await.unwrap();
+    assert_eq!(sub2.replaying, 0);
+    c2.shutdown().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), d2.task).await;
+    let _ = (std::fs::remove_dir_all(dir), std::fs::remove_dir_all(db_dir));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_search_fts5_e_mascaramento() {
+    let dir1 = temp_dir_named("hist-search-1");
+    let dir2 = temp_dir_named("hist-search-2");
+    let db_dir = temp_dir_named("hist-search-db");
+    let db_file = db_dir.join("luna.db");
+
+    let d1 = start_with_factory(CustomFactory::new(), Some(db_file.clone()));
+    let (c1, _) = connect(&d1).await;
+    let w1 = c1.workspace_open(&dir1.display().to_string()).await.unwrap();
+    let w2 = c1.workspace_open(&dir2.display().to_string()).await.unwrap();
+
+    let s1 = c1.session_create("scripted", &dir1.display().to_string()).await.unwrap();
+    let s2 = c1.session_create("scripted", &dir2.display().to_string()).await.unwrap();
+    c1.session_rename(&s1.session_id, "Refatorar autenticacao").await.unwrap();
+
+    // Segredo conhecido deve ser mascarado antes de entrar em `message` / `message_fts`.
+    c1.session_prompt(&s1.session_id, "validar token sk-ant-api03-secret1234567890abcd").await.unwrap();
+    c1.session_prompt(&s2.session_id, "ajustar layout sidebar").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Query vazia gera -32602.
+    let empty_err = c1
+        .history_search(HistorySearchParams { query: "   ".into(), workspace_id: None, cli: None, limit: None, offset: None })
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_err, CallError::Rpc(ref e) if e.code == error_code::INVALID_PARAMS));
+
+    // Busca por palavra do prompt no w1.
+    let res = c1
+        .history_search(HistorySearchParams {
+            query: "validar token".into(),
+            workspace_id: Some(w1.workspace_id.clone()),
+            cli: None,
+            limit: None,
+            offset: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.total, 1);
+    assert_eq!(res.hits[0].session_id, s1.session_id);
+    assert_eq!(res.hits[0].session_title.as_deref(), Some("Refatorar autenticacao"));
+    assert!(!res.hits[0].snippet.contains("secret1234567890abcd"));
+
+    // Segredo bruto nao e encontrado.
+    let secret_res = c1
+        .history_search(HistorySearchParams {
+            query: "secret1234567890abcd".into(),
+            workspace_id: None,
+            cli: None,
+            limit: None,
+            offset: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(secret_res.total, 0);
+
+    // Fechar w2 nao apaga seu historico de busca.
+    c1.workspace_close(&w2.workspace_id).await.unwrap();
+    let w2_res = c1
+        .history_search(HistorySearchParams { query: "sidebar".into(), workspace_id: None, cli: None, limit: None, offset: None })
+        .await
+        .unwrap();
+    assert_eq!(w2_res.total, 1);
+    assert_eq!(w2_res.hits[0].workspace_id, w2.workspace_id);
+
+    c1.shutdown().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), d1.task).await;
+    let _ = (std::fs::remove_dir_all(dir1), std::fs::remove_dir_all(dir2), std::fs::remove_dir_all(db_dir));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_worktree_git_e_fallback() {
+    let non_git = temp_dir_named("wt-non-git");
+    let git_dir = temp_dir_named("wt-git-repo");
+
+    // Inicializa repositorio Git com um commit para permitir `git worktree add`.
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&git_dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} falhou: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(git_dir.join("README.md"), "hi\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let d = start_with_factory(CustomFactory::new(), None);
+    let (c, _) = connect(&d).await;
+
+    // Sem Git: fallback silencioso para `cwd`, `worktree_path = None`.
+    let s_no_git = c
+        .session_create_with(SessionCreateParams {
+            cli: "scripted".into(),
+            cwd: non_git.display().to_string(),
+            workspace_id: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            worktree: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(s_no_git.worktree_path, None);
+
+    // Com Git: cria worktree em `.luna/worktrees/<session_id>` e remove ao fechar se limpo.
+    let s_git = c
+        .session_create_with(SessionCreateParams {
+            cli: "scripted".into(),
+            cwd: git_dir.display().to_string(),
+            workspace_id: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            worktree: true,
+        })
+        .await
+        .unwrap();
+    let wt = s_git.worktree_path.as_ref().expect("esperava worktree_path criado");
+    assert!(Path::new(wt).is_dir());
+
+    c.session_close(&s_git.session_id).await.unwrap();
+    assert!(!Path::new(wt).exists(), "worktree limpo deveria ser removido no session.close");
+
+    c.shutdown().await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), d.task).await;
+    let _ = (std::fs::remove_dir_all(non_git), std::fs::remove_dir_all(git_dir));
 }

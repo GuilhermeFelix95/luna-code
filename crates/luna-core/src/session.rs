@@ -7,6 +7,7 @@ use luna_protocol::{
     api::{PendingPermission, PendingQuestion, SessionInfo, SessionState},
     Event, Role, State,
 };
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
@@ -41,6 +42,10 @@ struct Inner {
     pending_question: Option<PendingQuestion>,
     /// Texto acumulado da mensagem em andamento (entregue ao assinar no meio do turno).
     in_progress: Option<(String, Role, String)>,
+    /// Se `true`, persiste eventos finais no SQLite; se `false`, guarda apenas em `memory_log`.
+    history_enabled: bool,
+    /// Log em memoria usado quando o historico persistido esta desligado para o workspace.
+    memory_log: VecDeque<Logged>,
 }
 
 /// O que um assinante recebe ao entrar: o historico pedido e o canal ao vivo, tirados no mesmo
@@ -58,6 +63,7 @@ pub(crate) struct Session {
     pub id: String,
     pub cli: String,
     pub cwd: String,
+    pub worktree_path: Option<String>,
     adapter: AsyncMutex<Option<AnyAdapter>>,
     db: Arc<Db>,
     inner: Mutex<Inner>,
@@ -66,12 +72,20 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub fn new_active(row: SessionRow, adapter: AnyAdapter, db: Arc<Db>, max_log: usize, capacity: usize) -> Arc<Self> {
+    pub fn new_active(
+        row: SessionRow,
+        adapter: AnyAdapter,
+        db: Arc<Db>,
+        max_log: usize,
+        capacity: usize,
+        history_enabled: bool,
+    ) -> Arc<Self> {
         let (tx, _) = broadcast::channel(capacity);
         Arc::new(Self {
             id: row.id,
             cli: row.cli,
             cwd: row.cwd,
+            worktree_path: row.worktree_path,
             adapter: AsyncMutex::new(Some(adapter)),
             db,
             inner: Mutex::new(Inner {
@@ -91,18 +105,28 @@ impl Session {
                 pending: None,
                 pending_question: None,
                 in_progress: None,
+                history_enabled,
+                memory_log: VecDeque::new(),
             }),
             tx,
             max_log: max_log.max(1),
         })
     }
 
-    pub fn from_stored(row: SessionRow, last_seq: u64, db: Arc<Db>, max_log: usize, capacity: usize) -> Arc<Self> {
+    pub fn from_stored(
+        row: SessionRow,
+        last_seq: u64,
+        db: Arc<Db>,
+        max_log: usize,
+        capacity: usize,
+        history_enabled: bool,
+    ) -> Arc<Self> {
         let (tx, _) = broadcast::channel(capacity);
         Arc::new(Self {
             id: row.id,
             cli: row.cli,
             cwd: row.cwd,
+            worktree_path: row.worktree_path,
             adapter: AsyncMutex::new(None),
             db,
             inner: Mutex::new(Inner {
@@ -122,10 +146,16 @@ impl Session {
                 pending: None,
                 pending_question: None,
                 in_progress: None,
+                history_enabled,
+                memory_log: VecDeque::new(),
             }),
             tx,
             max_log: max_log.max(1),
         })
+    }
+
+    pub fn set_history_enabled(&self, enabled: bool) {
+        self.lock().history_enabled = enabled;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -300,8 +330,15 @@ impl Session {
         }
         let seq = g.next_seq;
         g.next_seq += 1;
-        // Persiste no SQLite antes de entregar aos assinantes (specs/api/ipc-methods.md).
-        let _ = db.append_event(session_id, seq, &event, max_log);
+        if g.history_enabled {
+            // Persiste no SQLite antes de entregar aos assinantes (specs/api/ipc-methods.md).
+            let _ = db.append_event(session_id, seq, &event, max_log);
+        } else {
+            if g.memory_log.len() >= max_log {
+                g.memory_log.pop_front();
+            }
+            g.memory_log.push_back(Logged { seq, event: event.clone() });
+        }
         let _ = tx.send(Broadcast::Event { seq: Some(seq), event });
     }
 
@@ -326,6 +363,7 @@ impl Session {
             workspace_id: g.workspace_id.clone(),
             cli: self.cli.clone(),
             cwd: self.cwd.clone(),
+            worktree_path: self.worktree_path.clone(),
             session_ref: g.session_ref.clone(),
             state: if g.active { SessionState::Active } else { SessionState::Inactive },
             status: if g.active { Some(g.status) } else { None },
@@ -344,8 +382,29 @@ impl Session {
 
     pub fn subscribe(&self, from: u64) -> Snapshot {
         let g = self.lock();
-        let (stored, first_seq, last_seq) = self.db.load_events(&self.id, from).unwrap_or((vec![], g.next_seq, g.next_seq - 1));
-        let replay = stored.into_iter().map(|e| Logged { seq: e.seq, event: e.event }).collect();
+        let (stored, db_first, db_last) = self.db.load_events(&self.id, from).unwrap_or((vec![], g.next_seq, g.next_seq - 1));
+        let mut replay: Vec<Logged> = stored.into_iter().map(|e| Logged { seq: e.seq, event: e.event }).collect();
+        let mem_first = g.memory_log.front().map(|e| e.seq);
+        let mem_last = g.memory_log.back().map(|e| e.seq);
+        for entry in &g.memory_log {
+            if entry.seq > from {
+                replay.push(entry.clone());
+            }
+        }
+        replay.sort_by_key(|e| e.seq);
+        replay.dedup_by_key(|e| e.seq);
+        let first_seq = match (db_last > 0, mem_first) {
+            (true, Some(mf)) => db_first.min(mf),
+            (true, None) => db_first,
+            (false, Some(mf)) => mf,
+            (false, None) => g.next_seq,
+        };
+        let last_seq = match (db_last > 0, mem_last) {
+            (true, Some(ml)) => db_last.max(ml),
+            (true, None) => db_last,
+            (false, Some(ml)) => ml,
+            (false, None) => g.next_seq - 1,
+        };
         let pending_delta = g.in_progress.as_ref().map(|(id, role, text)| Event::MessageDelta {
             id: id.clone(),
             role: *role,
@@ -392,7 +451,7 @@ mod tests {
             created_at: 0,
             closed_at: None,
         };
-        Session::new_active(row, a.into(), db, max_log, 64)
+        Session::new_active(row, a.into(), db, max_log, 64, true)
     }
 
     fn texto(n: u32) -> Event {

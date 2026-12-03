@@ -26,16 +26,16 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 - Responde, fecha todas as sessões (matando as CLIs filhas), entrega `session.closed` aos assinantes (até 5 s), fecha as conexões, libera o endpoint e encerra o processo.
 
 ### `session.create`
-- Params: `{ cli: string, cwd: string, workspace_id?: string, model?: string, effort?: string, permission_mode?: string }`. `cli` ∈ `claude`, `codex`, `opencode`, `antigravity` (a lista cresce com os adaptadores; `gemini` foi substituída por `antigravity` e passa a dar `-32002`). `cwd` deve ser um caminho absoluto de uma pasta existente.
+- Params: `{ cli: string, cwd: string, workspace_id?: string, model?: string, effort?: string, permission_mode?: string, worktree?: bool }`. `cli` ∈ `claude`, `codex`, `opencode`, `antigravity` (a lista cresce com os adaptadores; `gemini` foi substituída por `antigravity` e passa a dar `-32002`). `cwd` deve ser um caminho absoluto de uma pasta existente. `worktree: true` cria um worktree Git em `<repo>/.luna/worktrees/<session_id>` (branch `luna/<session_id>`); se `cwd` não for repositório Git, roda normalmente em `cwd` com `worktree_path: null`.
 - `workspace_id`: workspace ao qual a sessão pertence; deve estar `open`. Se ausente, o daemon usa o workspace cujo caminho é `cwd`, abrindo-o (como `workspace.open`) se necessário.
 - `model`/`effort` (ids de `models.list`): aplicados já na criação (ACP: `session/set_config_option` logo após `session/new`). Ausentes = padrão da CLI. Valor fora das opções que a CLI anuncia dá erro explícito, não é ignorado em silêncio.
 - `permission_mode` ∈ `ask` (perguntar na GUI) ou `allow_all` ("Permitir tudo"). **Ausente, o daemon usa o padrão `allow_all` ("Permitir tudo")** (no plano B de `session.resume`, a sessão nova reaplica o modo da sessão substituída). O modo vale **por sessão** e é gravado nela (database/schema.md).
-- Result: `{ session_id: string, session_ref: string, cli: string, cwd: string, workspace_id: string }`
+- Result: `{ session_id: string, session_ref: string, cli: string, cwd: string, workspace_id: string, worktree_path: string | null }`
 - `session_id` é do daemon (`s1`, `s2`...) e é **persistente**: sobrevive a reinícios do daemon (o contador continua do maior id gravado). `session_ref` é a referência da sessão **na CLI**, guardada para retomar depois.
 - Erros: `-32602` (cwd inválido), `-32002` (CLI desconhecida), `-32008` (CLI não instalada), `-32012` (CLI não autenticada), `-32009` (workspace desconhecido ou fechado), `-32003` (a CLI iniciou, mas o handshake ou a operação falhou; `data.stderr` traz as últimas linhas do stderr dela).
 
 ### `session.resume`
-- Params: `{ cli: string, cwd: string, session_ref: string }` · Result: `{ session_id, session_ref, cli, cwd, workspace_id, previous_session_id: string | null }` (`previous_session_id` é `null` quando a conversa foi retomada; ver plano B abaixo).
+- Params: `{ cli: string, cwd: string, session_ref: string }` · Result: `{ session_id, session_ref, cli, cwd, workspace_id, worktree_path: string | null, previous_session_id: string | null }` (`previous_session_id` é `null` quando a conversa foi retomada; ver plano B abaixo).
 - **Idempotente:** se já houver uma sessão ativa com o mesmo `cli` e `session_ref`, devolve a existente em vez de criar outra.
 - Se existir uma sessão `inactive` gravada com o mesmo `cli` e `session_ref`, ela é **reativada com o mesmo `session_id`**, `workspace_id` e posição (não nasce outra). É assim que o cliente restaura as sessões depois de reiniciar o daemon (business-rules.md).
 - **Retomada nativa:** o daemon pede à CLI que retome pelo `session_ref` (mesmo contexto, mesma aba, mesmo `session_id`) e, se conseguir, acrescenta `session_resumed` ao fim do log da sessão. `session_started` não se repete.
@@ -47,7 +47,7 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 ### `session.list`
 - Params: `{ workspace_id?: string }` (filtra; ausente = todas as sessões não encerradas por `session.close`)
 - Result: `{ sessions: [SessionInfo] }`, em que
-  `SessionInfo = { session_id, workspace_id, cli, cwd, session_ref, state, status, position: u32, title: string | null, model: string | null, effort: string | null, permission_mode: "ask" | "allow_all", previous_session_id: string | null, last_seq: u64, turn_active: bool, pending_permission: { id, tool, detail } | null, pending_question: { id, questions: [Question] } | null }`
+  `SessionInfo = { session_id, workspace_id, cli, cwd, worktree_path: string | null, session_ref, state, status, position: u32, title: string | null, model: string | null, effort: string | null, permission_mode: "ask" | "allow_all", previous_session_id: string | null, last_seq: u64, turn_active: bool, pending_permission: { id, tool, detail } | null, pending_question: { id, questions: [Question] } | null }`
   - `pending_permission` / `pending_question`: pedido de permissão ou pergunta `AskUserQuestion` aguardando resposta (`null` = nenhum). `questions` tem o formato de `question_requested` (protocol.md, seção 2). Limpo por `question_resolved`, `permission_resolved`, fim de turno, `status` `error` (só `pending_question`), `session.close` e `workspace.close`.
   - `state`: `"active"` (CLI viva) ou `"inactive"` (gravada no banco, sem processo: após reiniciar o daemon, após `workspace.close` ou após falha de `session.resume`). Sessão `inactive` só aceita `session.resume`, `session.close`, `events.subscribe` (histórico gravado) e `session.list`; as demais operações dão `-32001`.
   - `status`: último `status` emitido: `working`, `waiting_permission`, `idle` ou `error`. Em sessão `inactive`, `null`.
@@ -81,7 +81,7 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 
 ### `session.close`
 - Params: `{ session_id }` · Result: `{ ok: true }` · Erro `-32001`.
-- Encerra a CLI e **encerra a sessão**: ela sai de `session.list` e não é mais restaurada, mas o histórico gravado permanece (business-rules.md). Os assinantes recebem a notificação `session.closed`.
+- Encerra a CLI e **encerra a sessão**: ela sai de `session.list` e não é mais restaurada, mas o histórico gravado permanece (business-rules.md). Se a sessão usava worktree e ele estiver limpo (sem alterações pendentes), o daemon o remove; caso contrário, preserva. Os assinantes recebem a notificação `session.closed`.
 
 ### `permission.respond`
 - Params: `{ session_id, id: string, decision }`, com `decision` ∈ `approve`, `approve_session`, `deny`, `cancel`. O `id` é o do evento `permission_requested`.
@@ -107,6 +107,19 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 - Responder duas vezes à mesma pergunta: a segunda recebe `-32004`.
 - **`luna run` (CLI headless):** responde `dismissed` a todo `question_requested`, em qualquer `--permission` (`approve`, `deny`, `ask`), e segue o turno. Não aborta o run. As demais permissões seguem a política (`ask` pergunta no terminal).
 
+### `permission_rule.list`
+- Params: `{ workspace_id: string, cli?: string }` · Result: `{ rules: [PermissionRuleInfo] }`, em que `PermissionRuleInfo = { id: string, workspace_id: string, cli: string, pattern: string, decision: "approve" | "deny" }`.
+- Erro `-32009` se o workspace não existir.
+
+### `permission_rule.create`
+- Params: `{ workspace_id: string, cli: string, pattern: string, decision: "approve" | "deny" }` (`pattern` não vazio após aparar espaços).
+- Result: `{ rule: PermissionRuleInfo }`.
+- O `pattern` aceita nome exato de ferramenta (ex.: `edit`), curingas `*`/`?` (ex.: `mcp__*`) ou `ferramenta:detalhe` (ex.: `bash:git status*`). Quando uma sessão em `ask` recebe `permission_requested` compatível, o daemon aplica a decisão automaticamente sem emitir pedido pendente.
+- Erros: `-32009` (workspace desconhecido), `-32002` (CLI desconhecida), `-32602` (parâmetros inválidos).
+
+### `permission_rule.delete`
+- Params: `{ id: string }` · Result: `{ ok: true }`. Erro `-32004` se a regra não existir.
+
 ### `events.subscribe`
 - Params: `{ session_id: string, from?: u64 }` (`from` padrão 0: tudo o que o daemon guarda **no banco**, inclusive de sessão `inactive` e depois de reiniciar o daemon). `seq`, `from`, `first_seq` e `last_seq` referem-se ao log **persistido** (protocol.md, "Persistência e `seq`"). Aceita também a sessão substituída pelo plano B de `session.resume` (somente leitura).
 - Result: `{ replaying: u64, first_seq: u64, last_seq: u64, truncated: bool }`
@@ -117,6 +130,10 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 
 ### `events.unsubscribe`
 - Params: `{ session_id }` · Result: `{ ok: true }` (também quando não havia assinatura).
+
+### `state.subscribe`
+- Params: `{}` · Result: `{ ok: true }`.
+- Inscreve a conexão atual para receber notificações globais `workspace.changed` e `session.changed` (sincronização multi-cliente).
 
 ### `models.list`
 - Params: `{ cli: string, cwd?: string, refresh?: bool }` (`refresh: true` ignora o cache do daemon e consulta a CLI de novo). O cache é **só por CLI**: `cwd` não entra na chave (uma lista em cache vale para qualquer `cwd`). `cwd`, se enviado, é um caminho absoluto de uma pasta existente (`-32602` caso contrário) e é a pasta da sessão de sondagem. **Sem `cwd`**, o daemon usa uma **pasta temporária neutra** (criada por ele, fora de qualquer workspace e removida depois).
@@ -129,7 +146,7 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 
 ### `workspace.open`
 - Params: `{ path: string }` (caminho absoluto de uma pasta existente) · Result: `{ workspace: WorkspaceInfo }`
-- `WorkspaceInfo = { workspace_id: string, path: string, name: string, state: "open" | "closed", position: u32, active: bool, active_session_id: string | null }`. `workspace_id` é persistente (`w1`, `w2`...); `name` é o nome da pasta.
+- `WorkspaceInfo = { workspace_id: string, path: string, name: string, state: "open" | "closed", position: u32, active: bool, active_session_id: string | null, history_enabled: bool }`. `workspace_id` é persistente (`w1`, `w2`...); `name` é o nome da pasta.
 - **Idempotente por pasta** (caminho comparado normalizado): se já houver workspace para a pasta, devolve-o; se estava `closed`, reabre-o com o histórico e as sessões que tinha (como `inactive`), no fim da ordem. Abrir também **torna o workspace ativo**.
 - Erros: `-32602` (caminho inválido ou não é pasta).
 
@@ -137,13 +154,18 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 - Params: `{ include_closed?: bool }` (padrão `false`) · Result: `{ workspaces: [WorkspaceInfo], active_workspace_id: string | null }`. Abertos por `position`; depois, se pedidos, os fechados por último uso.
 
 ### `workspace.update`
-- Params: `{ workspace_id, active?: true, position?: u32, active_session_id?: string | null, session_order?: [string] }`, com ao menos um campo além de `workspace_id`.
-- Grava a organização que a UI restaura: `active: true` torna este o workspace ativo (o anterior deixa de ser); `position` reordena entre os abertos; `active_session_id` é a aba selecionada nele (sessão dele ou `null`); `session_order` é a lista completa dos `session_id` das abas, em ordem (exatamente as sessões não encerradas do workspace).
+- Params: `{ workspace_id, active?: true, position?: u32, active_session_id?: string | null, session_order?: [string], history_enabled?: bool }`, com ao menos um campo além de `workspace_id`.
+- Grava a organização que a UI restaura: `active: true` torna este o workspace ativo (o anterior deixa de ser); `position` reordena entre os abertos; `active_session_id` é a aba selecionada nele (sessão dele ou `null`); `session_order` é a lista completa dos `session_id` das abas, em ordem (exatamente as sessões não encerradas do workspace); `history_enabled` liga ou desliga a gravação de novos eventos no SQLite para as sessões do projeto (não apaga eventos já gravados; quando desligado, o replay fica apenas em memória).
 - Result: `{ workspace: WorkspaceInfo }` · Erros: `-32009`, `-32001` (sessão desconhecida em `active_session_id` ou `session_order`), `-32602`.
 
 ### `workspace.close`
 - Params: `{ workspace_id }` · Result: `{ ok: true }` · Erro `-32009`.
 - Ação **explícita** do usuário e o único jeito de um workspace deixar de estar aberto. Encerra as CLIs das sessões ativas dele (cada assinante recebe `session.closed`; as sessões ficam `inactive` no banco), marca `state: "closed"` e **preserva o histórico**. Se era o ativo, passa a ser o aberto anterior na ordem (ou `null`).
+
+### `history.search`
+- Params: `{ query: string, workspace_id?: string, cli?: string, limit?: u32, offset?: u32 }`. `query` não vazio após aparar espaços (`-32602` caso contrário). `limit` padrão `20` (máximo `100`).
+- Result: `{ hits: [HistoryHit], total: u64 }`, em que `HistoryHit = { session_id, workspace_id, cli, session_title: string | null, message_id, role, snippet: string, created_at: i64 }`.
+- Busca via FTS5 sobre `message` (`message_final` de `user` e `assistant`, já mascaradas), em workspaces abertos ou fechados (filtrável por `workspace_id` e `cli`). A rotação de `session_event` não apaga `message`.
 
 ## Notificações (daemon → cliente, sem `id`)
 
@@ -152,6 +174,8 @@ Primeira chamada de todo cliente: confere a versão do contrato.
 | `event` | `{ session_id, seq: u64 or null, event }` | Cada evento do contrato (protocol.md, seção 2). `seq` é `null` nos eventos só em memória (`message_delta`, `raw`) |
 | `session.closed` | `{ session_id }` | A CLI da sessão foi encerrada (`session.close`, `workspace.close` ou `daemon.shutdown`). Após `workspace.close` e `daemon.shutdown` a sessão continua gravada como `inactive` |
 | `events.lagged` | `{ session_id, last_seq }` | O cliente consumiu devagar demais e perdeu eventos. A assinatura termina; o cliente reassina com `from = último seq recebido` |
+| `workspace.changed` | `{ kind, workspace_id }` | Workspace aberto (`opened`), atualizado (`updated`) ou fechado (`closed`), para sincronizar outros clientes conectados após `daemon.hello` |
+| `session.changed` | `{ kind, session_id, workspace_id }` | Sessão criada (`created`), retomada (`resumed`), atualizada (`updated`: modelo, permissão, título) ou encerrada (`closed`), para sincronizar outros clientes após `daemon.hello` |
 
 ## Garantias de ordem e consistência
 - Os eventos **persistidos** de uma sessão têm `seq` crescente **sem lacunas**, a partir de 1. O `seq` 1 é sempre `session_started` (uma vez por sessão; a retomada acrescenta `session_resumed` no fim do log). O `seq` **continua após reiniciar o daemon** (próximo = maior `seq` gravado + 1). A rotação só remove eventos do início, então a sequência restante é contígua. `message_delta` e `raw` não têm `seq` (`null`).
@@ -202,8 +226,7 @@ Formato: `{ "jsonrpc": "2.0", "id": 3, "error": { "code": -32001, "message": "se
 ```
 
 ## Fora da v1
-- `history.search`: fora da v1, mas a base existe: os `message_final` persistidos (`session_event`) alimentam as tabelas `message`/`message_fts` (database/schema.md). Falta definir o contrato do método.
-- Notificação de mudança de workspace/sessão para outros clientes conectados.
+- Regras avançadas de UI para edição de `permission_rule` e UI de busca global (contratos de IPC já disponíveis no daemon).
 
 ## Revisão pendente de implementação
 **Implementado no backend e no protocolo** (`luna-protocol`, `luna-adapters`, `luna-ipc`, `luna-core`, `luna-cli`): remoção de `gemini` (dá `-32002`), preset `antigravity` (`agy acp`), erros `-32008`, `-32009`, `-32011` e `-32012`, `models.list` (com `cwd` opcional, sondagem descartada e cache só por CLI), `session.set_model` (com descarte de effort não suportado), `session.set_permission_mode` (padrão `allow_all`), `session.rename` + auto-título, `workspace.*`, persistência SQLite (`workspace`, `session`, `session_event` só eventos finais + mascaramento + rotação, `setting`), eventos voláteis com `seq: null`, `session_resumed` e plano B automático em `session.resume` (com fallback para modelo/effort padrão).

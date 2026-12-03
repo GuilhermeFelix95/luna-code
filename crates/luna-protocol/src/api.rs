@@ -28,6 +28,11 @@ pub mod method {
     pub const WORKSPACE_LIST: &str = "workspace.list";
     pub const WORKSPACE_UPDATE: &str = "workspace.update";
     pub const WORKSPACE_CLOSE: &str = "workspace.close";
+    pub const HISTORY_SEARCH: &str = "history.search";
+    pub const PERMISSION_RULE_LIST: &str = "permission_rule.list";
+    pub const PERMISSION_RULE_CREATE: &str = "permission_rule.create";
+    pub const PERMISSION_RULE_DELETE: &str = "permission_rule.delete";
+    pub const STATE_SUBSCRIBE: &str = "state.subscribe";
 }
 
 /// Nomes das notificacoes (daemon -> cliente, sem `id`).
@@ -35,6 +40,8 @@ pub mod notification {
     pub const EVENT: &str = "event";
     pub const SESSION_CLOSED: &str = "session.closed";
     pub const EVENTS_LAGGED: &str = "events.lagged";
+    pub const WORKSPACE_CHANGED: &str = "workspace.changed";
+    pub const SESSION_CHANGED: &str = "session.changed";
 }
 
 /// Codigos de erro JSON-RPC (padrao e do Luna).
@@ -94,6 +101,8 @@ pub struct SessionCreateParams {
     /// `"ask"` ou `"allow_all"` (padrao: `"allow_all"`).
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,6 +119,8 @@ pub struct SessionCreated {
     pub cli: String,
     pub cwd: String,
     pub workspace_id: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,6 +130,8 @@ pub struct SessionResumed {
     pub cli: String,
     pub cwd: String,
     pub workspace_id: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
     pub previous_session_id: Option<String>,
 }
 
@@ -155,6 +168,8 @@ pub struct SessionInfo {
     pub workspace_id: String,
     pub cli: String,
     pub cwd: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
     pub session_ref: String,
     pub state: SessionState,
     /// Ultimo `status` emitido pela sessao (`null` em sessao `inactive`).
@@ -290,6 +305,10 @@ pub enum WorkspaceState {
     Closed,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceInfo {
     pub workspace_id: String,
@@ -299,6 +318,8 @@ pub struct WorkspaceInfo {
     pub position: u32,
     pub active: bool,
     pub active_session_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub history_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -334,11 +355,83 @@ pub struct WorkspaceUpdateParams {
     pub active_session_id: Option<Option<String>>,
     #[serde(default)]
     pub session_order: Option<Vec<String>>,
+    #[serde(default)]
+    pub history_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceCloseParams {
     pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistorySearchParams {
+    pub query: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub cli: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryHit {
+    pub session_id: String,
+    pub workspace_id: String,
+    pub cli: String,
+    pub session_title: Option<String>,
+    pub message_id: String,
+    pub role: crate::Role,
+    pub snippet: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistorySearchResult {
+    pub hits: Vec<HistoryHit>,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRuleInfo {
+    pub id: String,
+    pub workspace_id: String,
+    pub cli: String,
+    pub pattern: String,
+    pub decision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRuleListParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub cli: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRuleListResult {
+    pub rules: Vec<PermissionRuleInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRuleCreateParams {
+    pub workspace_id: String,
+    pub cli: String,
+    pub pattern: String,
+    pub decision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRuleResult {
+    pub rule: PermissionRuleInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRuleDeleteParams {
+    pub id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -373,6 +466,19 @@ pub struct EventsLaggedNotification {
     pub last_seq: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceChangedNotification {
+    pub kind: String,
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionChangedNotification {
+    pub kind: String,
+    pub session_id: String,
+    pub workspace_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,10 +494,10 @@ mod tests {
     fn todos_os_tipos_fazem_ida_e_volta() {
         volta(HelloParams { client_name: "x".into(), client_version: "1".into(), protocol_version: 1 });
         volta(HelloResult { protocol_version: 1, daemon_version: "0.1".into(), pid: 7, sessions: 2 });
-        volta(SessionCreateParams { cli: "opencode".into(), cwd: "C:\\p".into(), workspace_id: Some("w1".into()), model: None, effort: None, permission_mode: Some("allow_all".into()) });
+        volta(SessionCreateParams { cli: "opencode".into(), cwd: "C:\\p".into(), workspace_id: Some("w1".into()), model: None, effort: None, permission_mode: Some("allow_all".into()), worktree: true });
         volta(SessionResumeParams { cli: "opencode".into(), cwd: "/p".into(), session_ref: "ses".into() });
-        volta(SessionCreated { session_id: "s1".into(), session_ref: "ses".into(), cli: "antigravity".into(), cwd: "/p".into(), workspace_id: "w1".into() });
-        volta(SessionResumed { session_id: "s2".into(), session_ref: "ses2".into(), cli: "antigravity".into(), cwd: "/p".into(), workspace_id: "w1".into(), previous_session_id: Some("s1".into()) });
+        volta(SessionCreated { session_id: "s1".into(), session_ref: "ses".into(), cli: "antigravity".into(), cwd: "/p".into(), workspace_id: "w1".into(), worktree_path: Some("/p/.luna/worktrees/s1".into()) });
+        volta(SessionResumed { session_id: "s2".into(), session_ref: "ses2".into(), cli: "antigravity".into(), cwd: "/p".into(), workspace_id: "w1".into(), worktree_path: None, previous_session_id: Some("s1".into()) });
         volta(SessionListParams { workspace_id: Some("w1".into()) });
         volta(SessionListResult {
             sessions: vec![SessionInfo {
@@ -399,6 +505,7 @@ mod tests {
                 workspace_id: "w1".into(),
                 cli: "opencode".into(),
                 cwd: "/p".into(),
+                worktree_path: None,
                 session_ref: "ses".into(),
                 state: SessionState::Active,
                 status: Some(State::WaitingPermission),
@@ -443,6 +550,7 @@ mod tests {
                 position: 0,
                 active: true,
                 active_session_id: Some("s1".into()),
+                history_enabled: true,
             }],
             active_workspace_id: Some("w1".into()),
         });
