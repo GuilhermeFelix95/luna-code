@@ -2655,6 +2655,7 @@ impl LunaApp {
             .bg(p.bg_surface_elevated)
             .border_1()
             .border_color(p.border_hover)
+            .occlude()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(pop_col)
     }
