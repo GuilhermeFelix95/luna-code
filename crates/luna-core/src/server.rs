@@ -2,7 +2,7 @@
 //! entrega as respostas e as notificacoes. Requisicoes da mesma conexao rodam de forma concorrente.
 
 use crate::{
-    core::MODELS_CACHE_TTL_SECS,
+    core::{StateChange, MODELS_CACHE_TTL_SECS},
     error::RpcFailure,
     session::{Broadcast, Snapshot},
     Core,
@@ -10,10 +10,12 @@ use crate::{
 use luna_ipc::{framing, Connection, Listener};
 use luna_protocol::{
     api::{
-        error_code, method, notification, EventNotification, EventsLaggedNotification, HelloParams, ModelsListParams, OkResult,
-        PermissionRespondParams, QuestionRespondParams, SessionClosedNotification, SessionCreateParams, SessionIdParams, SessionListParams, SessionPromptParams,
-        SessionRenameParams, SessionResumeParams, SessionSetModelParams, SessionSetPermissionModeParams, SubscribeParams, SubscribeResult,
-        WorkspaceCloseParams, WorkspaceListParams, WorkspaceOpenParams, WorkspaceUpdateParams,
+        error_code, method, notification, EventNotification, EventsLaggedNotification, HelloParams, HistorySearchParams,
+        ModelsListParams, OkResult, PermissionRespondParams, PermissionRuleCreateParams, PermissionRuleDeleteParams,
+        PermissionRuleListParams, QuestionRespondParams, SessionChangedNotification, SessionClosedNotification,
+        SessionCreateParams, SessionIdParams, SessionListParams, SessionPromptParams, SessionRenameParams,
+        SessionResumeParams, SessionSetModelParams, SessionSetPermissionModeParams, SubscribeParams, SubscribeResult,
+        WorkspaceChangedNotification, WorkspaceCloseParams, WorkspaceListParams, WorkspaceOpenParams, WorkspaceUpdateParams,
     },
     jsonrpc::{classify, Incoming},
     Event,
@@ -88,6 +90,7 @@ struct CallOutcome {
     value: Value,
     shutdown: bool,
     release: Option<oneshot::Sender<()>>,
+    start_state: bool,
 }
 
 async fn send(writer: &Writer, msg: &Value) -> io::Result<()> {
@@ -107,6 +110,7 @@ async fn handle_connection(core: Arc<Core>, conn: Connection, mut stop: watch::R
     let mut reader = BufReader::new(read);
     let writer: Writer = Arc::new(Mutex::new(write));
     let subscriptions: Subscriptions = Arc::default();
+    let state_task: Arc<StdMutex<Option<JoinHandle<()>>>> = Arc::default();
     let mut tasks: JoinSet<()> = JoinSet::new();
 
     loop {
@@ -135,12 +139,19 @@ async fn handle_connection(core: Arc<Core>, conn: Connection, mut stop: watch::R
                 let core = core.clone();
                 let writer = writer.clone();
                 let subscriptions = subscriptions.clone();
+                let state_task = state_task.clone();
                 tasks.spawn(async move {
-                    let (reply, shutdown, release) = match call(&core, &writer, &subscriptions, &method, params).await {
-                        Ok(out) => (response(id, Ok(out.value)), out.shutdown, out.release),
-                        Err(e) => (response(id, Err(e)), false, None),
+                    let (reply, shutdown, release, start_state) = match call(&core, &writer, &subscriptions, &method, params).await {
+                        Ok(out) => (response(id, Ok(out.value)), out.shutdown, out.release, out.start_state),
+                        Err(e) => (response(id, Err(e)), false, None, false),
                     };
                     let _ = send(&writer, &reply).await;
+                    if start_state {
+                        let mut g = state_task.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.is_none() {
+                            *g = Some(spawn_state_forwarder(core.clone(), writer.clone()));
+                        }
+                    }
                     if let Some(go) = release {
                         let _ = go.send(());
                     }
@@ -163,6 +174,9 @@ async fn handle_connection(core: Arc<Core>, conn: Connection, mut stop: watch::R
         }
     }
     tasks.abort_all();
+    if let Some(h) = state_task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        h.abort();
+    }
     let drained: Vec<JoinHandle<()>> = subscriptions.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, s)| s.handle).collect();
     if *stop.borrow() {
         // Encerramento do daemon: as sessoes ja foram fechadas e cada encaminhador esta entregando
@@ -191,9 +205,14 @@ fn json_of<T: Serialize>(v: T) -> Result<Value, RpcFailure> {
 /// Executa um metodo. Devolve o resultado, se o daemon deve encerrar e eventual sinal de `subscribe`.
 async fn call(core: &Arc<Core>, writer: &Writer, subscriptions: &Subscriptions, name: &str, params: Value) -> Result<CallOutcome, RpcFailure> {
     let mut release = None;
+    let mut start_state = false;
     let value = match name {
         method::HELLO => json_of(core.hello(parse::<HelloParams>(params)?)?)?,
-        method::SHUTDOWN => return Ok(CallOutcome { value: json_of(OkResult::yes())?, shutdown: true, release: None }),
+        method::STATE_SUBSCRIBE => {
+            start_state = true;
+            json_of(OkResult::yes())?
+        }
+        method::SHUTDOWN => return Ok(CallOutcome { value: json_of(OkResult::yes())?, shutdown: true, release: None, start_state: false }),
         method::SESSION_CREATE => json_of(core.create_session(parse::<SessionCreateParams>(params)?).await?)?,
         method::SESSION_RESUME => json_of(core.resume_session(parse::<SessionResumeParams>(params)?).await?)?,
         method::SESSION_LIST => json_of(core.list_sessions(parse::<SessionListParams>(params)?))?,
@@ -249,6 +268,13 @@ async fn call(core: &Arc<Core>, writer: &Writer, subscriptions: &Subscriptions, 
             core.close_workspace(parse::<WorkspaceCloseParams>(params)?).await?;
             json_of(OkResult::yes())?
         }
+        method::HISTORY_SEARCH => json_of(core.search_history(parse::<HistorySearchParams>(params)?)?)?,
+        method::PERMISSION_RULE_LIST => json_of(core.list_permission_rules(parse::<PermissionRuleListParams>(params)?)?)?,
+        method::PERMISSION_RULE_CREATE => json_of(core.create_permission_rule(parse::<PermissionRuleCreateParams>(params)?)?)?,
+        method::PERMISSION_RULE_DELETE => {
+            core.delete_permission_rule(parse::<PermissionRuleDeleteParams>(params)?)?;
+            json_of(OkResult::yes())?
+        }
         method::EVENTS_SUBSCRIBE => {
             let (res, go) = subscribe(core, writer, subscriptions, parse::<SubscribeParams>(params)?)?;
             release = Some(go);
@@ -263,7 +289,39 @@ async fn call(core: &Arc<Core>, writer: &Writer, subscriptions: &Subscriptions, 
         }
         other => return Err(RpcFailure::new(error_code::METHOD_NOT_FOUND, format!("metodo desconhecido: {other}"))),
     };
-    Ok(CallOutcome { value, shutdown: false, release })
+    Ok(CallOutcome { value, shutdown: false, release, start_state })
+}
+
+fn spawn_state_forwarder(core: Arc<Core>, writer: Writer) -> JoinHandle<()> {
+    let mut rx = core.subscribe_state();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(StateChange::Workspace { kind, workspace_id }) => {
+                    let note = json!({
+                        "jsonrpc": "2.0",
+                        "method": notification::WORKSPACE_CHANGED,
+                        "params": WorkspaceChangedNotification { kind: kind.to_string(), workspace_id }
+                    });
+                    if send(&writer, &note).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(StateChange::Session { kind, session_id, workspace_id }) => {
+                    let note = json!({
+                        "jsonrpc": "2.0",
+                        "method": notification::SESSION_CHANGED,
+                        "params": SessionChangedNotification { kind: kind.to_string(), session_id, workspace_id }
+                    });
+                    if send(&writer, &note).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
 }
 
 fn subscribe(

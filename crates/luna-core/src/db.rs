@@ -3,8 +3,10 @@
 
 use crate::mask::mask_json;
 use luna_protocol::{
-    api::{ModelInfo, WorkspaceInfo, WorkspaceState},
-    Event,
+    api::{
+        HistoryHit, HistorySearchParams, HistorySearchResult, ModelInfo, PermissionRuleInfo, WorkspaceInfo, WorkspaceState,
+    },
+    Event, Role,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
@@ -21,6 +23,7 @@ pub(crate) struct WorkspaceRow {
     pub state: WorkspaceState,
     pub position: u32,
     pub active_session_id: Option<String>,
+    pub history_enabled: bool,
     pub created_at: i64,
     pub last_opened_at: i64,
     pub closed_at: Option<i64>,
@@ -36,6 +39,7 @@ impl WorkspaceRow {
             position: self.position,
             active: self.state == WorkspaceState::Open && active_id == Some(self.id.as_str()),
             active_session_id: self.active_session_id.clone(),
+            history_enabled: self.history_enabled,
         }
     }
 }
@@ -70,6 +74,7 @@ pub(crate) struct LoadedState {
     pub sessions: Vec<SessionRow>,
     pub max_workspace_num: u64,
     pub max_session_num: u64,
+    pub max_rule_num: u64,
 }
 
 pub(crate) struct Db {
@@ -86,7 +91,7 @@ fn parse_num_id(prefix: char, id: &str) -> u64 {
 
 impl Db {
     pub fn open(path: Option<&Path>) -> Result<Self, String> {
-        let conn = match path {
+        let mut conn = match path {
             Some(p) => {
                 if let Some(parent) = p.parent()
                     && !parent.as_os_str().is_empty()
@@ -110,6 +115,7 @@ impl Db {
                 state TEXT NOT NULL,
                 position INTEGER NOT NULL,
                 active_session_id TEXT,
+                history_enabled INTEGER NOT NULL DEFAULT 1,
                 created_at INTEGER NOT NULL,
                 last_opened_at INTEGER NOT NULL,
                 closed_at INTEGER
@@ -154,9 +160,32 @@ impl Db {
                 models_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS message (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(session_id, message_id)
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
+                content,
+                content='message',
+                content_rowid='id',
+                tokenize='unicode61'
+            );
+            CREATE TRIGGER IF NOT EXISTS message_ai AFTER INSERT ON message BEGIN
+                INSERT INTO message_fts(rowid, content) VALUES (new.id, new.content);
+            END;
+            CREATE TRIGGER IF NOT EXISTS message_ad AFTER DELETE ON message BEGIN
+                INSERT INTO message_fts(message_fts, rowid, content) VALUES ('delete', old.id, old.content);
+            END;
             ",
         )
         .map_err(|e| format!("falha ao inicializar esquema SQLite: {e}"))?;
+        ensure_column(&conn, "workspace", "history_enabled", "INTEGER NOT NULL DEFAULT 1")?;
+        backfill_messages(&mut conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -168,7 +197,7 @@ impl Db {
         let conn = self.lock();
         let mut ws_stmt = conn
             .prepare(
-                "SELECT id, path, name, state, position, active_session_id, created_at, last_opened_at, closed_at
+                "SELECT id, path, name, state, position, active_session_id, history_enabled, created_at, last_opened_at, closed_at
                  FROM workspace ORDER BY position ASC, created_at ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -183,9 +212,10 @@ impl Db {
                     state,
                     position: row.get::<_, i64>(4)? as u32,
                     active_session_id: row.get(5)?,
-                    created_at: row.get(6)?,
-                    last_opened_at: row.get(7)?,
-                    closed_at: row.get(8)?,
+                    history_enabled: row.get::<_, i64>(6)? != 0,
+                    created_at: row.get(7)?,
+                    last_opened_at: row.get(8)?,
+                    closed_at: row.get(9)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -229,7 +259,15 @@ impl Db {
 
         let max_workspace_num = workspaces.iter().map(|w| parse_num_id('w', &w.id)).max().unwrap_or(0);
         let max_session_num = all_sessions.iter().map(|s| parse_num_id('s', &s.id)).max().unwrap_or(0);
-        Ok(LoadedState { workspaces, active_workspace_id, sessions: all_sessions, max_workspace_num, max_session_num })
+        let mut rule_stmt = conn.prepare("SELECT id FROM permission_rule").map_err(|e| e.to_string())?;
+        let max_rule_num = rule_stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .map(|id| parse_num_id('r', &id))
+            .max()
+            .unwrap_or(0);
+        Ok(LoadedState { workspaces, active_workspace_id, sessions: all_sessions, max_workspace_num, max_session_num, max_rule_num })
     }
 
     pub fn set_active_workspace_id(&self, id: Option<&str>) -> Result<(), String> {
@@ -254,14 +292,15 @@ impl Db {
             WorkspaceState::Closed => "closed",
         };
         conn.execute(
-            "INSERT INTO workspace (id, path, name, state, position, active_session_id, created_at, last_opened_at, closed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO workspace (id, path, name, state, position, active_session_id, history_enabled, created_at, last_opened_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 path = excluded.path,
                 name = excluded.name,
                 state = excluded.state,
                 position = excluded.position,
                 active_session_id = excluded.active_session_id,
+                history_enabled = excluded.history_enabled,
                 last_opened_at = excluded.last_opened_at,
                 closed_at = excluded.closed_at",
             params![
@@ -271,6 +310,7 @@ impl Db {
                 state,
                 w.position as i64,
                 w.active_session_id,
+                i64::from(w.history_enabled),
                 w.created_at,
                 w.last_opened_at,
                 w.closed_at
@@ -408,6 +448,19 @@ impl Db {
             params![session_id, seq as i64, ty, payload, now],
         )
         .map_err(|e| e.to_string())?;
+        if ty == "message_final"
+            && let (Some(msg_id), Some(role), Some(text)) =
+                (val["id"].as_str(), val["role"].as_str(), val["text"].as_str())
+            && matches!(role, "user" | "assistant")
+            && !text.is_empty()
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO message (session_id, message_id, role, content, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![session_id, msg_id, role, text, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         let max_log = max_log.max(1) as u64;
         if seq > max_log {
             let cutoff = (seq - max_log) as i64;
@@ -501,4 +554,213 @@ impl Db {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn search_history(&self, p: &HistorySearchParams) -> Result<HistorySearchResult, String> {
+        let fts_query = build_fts_query(&p.query);
+        if fts_query.is_empty() {
+            return Ok(HistorySearchResult { hits: vec![], total: 0 });
+        }
+        let limit = p.limit.unwrap_or(20).clamp(1, 100) as i64;
+        let offset = p.offset.unwrap_or(0) as i64;
+        let conn = self.lock();
+
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM message_fts
+                 JOIN message m ON m.id = message_fts.rowid
+                 JOIN session s ON s.id = m.session_id
+                 WHERE message_fts MATCH ?1
+                   AND (?2 IS NULL OR s.workspace_id = ?2)
+                   AND (?3 IS NULL OR s.cli = ?3)",
+                params![fts_query, p.workspace_id, p.cli],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.session_id, s.workspace_id, s.cli, s.title, m.message_id, m.role,
+                        snippet(message_fts, 0, '', '', '...', 12), m.created_at
+                 FROM message_fts
+                 JOIN message m ON m.id = message_fts.rowid
+                 JOIN session s ON s.id = m.session_id
+                 WHERE message_fts MATCH ?1
+                   AND (?2 IS NULL OR s.workspace_id = ?2)
+                   AND (?3 IS NULL OR s.cli = ?3)
+                 ORDER BY bm25(message_fts), m.created_at DESC
+                 LIMIT ?4 OFFSET ?5",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let hits = stmt
+            .query_map(params![fts_query, p.workspace_id, p.cli, limit, offset], |r| {
+                let role_str: String = r.get(5)?;
+                let role = if role_str == "user" { Role::User } else { Role::Assistant };
+                Ok(HistoryHit {
+                    session_id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    cli: r.get(2)?,
+                    session_title: r.get(3)?,
+                    message_id: r.get(4)?,
+                    role,
+                    snippet: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        Ok(HistorySearchResult { hits, total: total.max(0) as u64 })
+    }
+
+    pub fn list_permission_rules(&self, workspace_id: &str, cli: Option<&str>) -> Result<Vec<PermissionRuleInfo>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, workspace_id, cli, pattern, decision
+                 FROM permission_rule
+                 WHERE workspace_id = ?1 AND (?2 IS NULL OR cli = ?2)
+                 ORDER BY rowid ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![workspace_id, cli], |r| {
+                Ok(PermissionRuleInfo {
+                    id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    cli: r.get(2)?,
+                    pattern: r.get(3)?,
+                    decision: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+
+    pub fn insert_permission_rule(&self, r: &PermissionRuleInfo) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO permission_rule (id, workspace_id, cli, pattern, decision) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![r.id, r.workspace_id, r.cli, r.pattern, r.decision],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_permission_rule(&self, id: &str) -> Result<bool, String> {
+        let conn = self.lock();
+        let changed = conn.execute("DELETE FROM permission_rule WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub fn match_permission_rule(&self, workspace_id: &str, cli: &str, tool: &str, detail: &str) -> Option<String> {
+        let rules = self.list_permission_rules(workspace_id, Some(cli)).ok()?;
+        rules
+            .into_iter()
+            .rev()
+            .find(|r| rule_matches(&r.pattern, tool, detail))
+            .map(|r| r.decision)
+    }
+}
+
+fn rule_matches(pattern: &str, tool: &str, detail: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some((tool_pat, detail_pat)) = pattern.split_once(':') {
+        glob_match(tool_pat, tool) && glob_match(detail_pat, detail)
+    } else {
+        glob_match(pattern, tool)
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut match_ti) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn build_fts_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn backfill_messages(conn: &mut Connection) -> Result<(), String> {
+    let has_messages: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM message)", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if has_messages {
+        return Ok(());
+    }
+    let rows: Vec<(String, String, i64)> = {
+        let mut stmt = conn
+            .prepare("SELECT session_id, payload, created_at FROM session_event WHERE type = 'message_final' ORDER BY seq ASC")
+            .map_err(|e| e.to_string())?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for (session_id, payload, created_at) in rows {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload)
+            && let (Some(msg_id), Some(role), Some(text)) =
+                (val["id"].as_str(), val["role"].as_str(), val["text"].as_str())
+            && matches!(role, "user" | "assistant")
+            && !text.is_empty()
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO message (session_id, message_id, role, content, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![session_id, msg_id, role, text, created_at],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<(), String> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).map_err(|e| e.to_string())?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    if !cols.iter().any(|c| c == column) {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }

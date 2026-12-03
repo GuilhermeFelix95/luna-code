@@ -14,6 +14,7 @@ mod factory;
 mod mask;
 mod server;
 mod session;
+mod worktree;
 
 pub use crate::core::{Core, CoreConfig};
 pub use error::RpcFailure;

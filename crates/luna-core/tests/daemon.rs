@@ -532,3 +532,44 @@ async fn shutdown_fecha_as_sessoes_avisa_e_libera_o_endpoint() {
         }
     };
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notificacoes_multi_cliente_workspace_e_sessao() {
+    let d = start_daemon().await;
+    let (a, _na) = connect(&d).await;
+    let (b, mut nb) = connect(&d).await;
+    b.state_subscribe().await.unwrap();
+
+    let ws = a.workspace_open(&cwd()).await.unwrap();
+    let s = a.session_create("scripted", &cwd()).await.unwrap();
+    a.session_rename(&s.session_id, "Nova aba").await.unwrap();
+    a.session_close(&s.session_id).await.unwrap();
+    a.workspace_close(&ws.workspace_id).await.unwrap();
+    drop(b);
+
+    let mut saw_ws_open = false;
+    let mut saw_sess_create = false;
+    let mut saw_sess_update = false;
+    let mut saw_sess_close = false;
+    let mut saw_ws_close = false;
+    while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(500), nb.recv()).await {
+        match msg.method.as_str() {
+            "workspace.changed" => match msg.params["kind"].as_str() {
+                Some("opened") if msg.params["workspace_id"] == ws.workspace_id => saw_ws_open = true,
+                Some("closed") if msg.params["workspace_id"] == ws.workspace_id => saw_ws_close = true,
+                _ => {}
+            },
+            "session.changed" => match msg.params["kind"].as_str() {
+                Some("created") if msg.params["session_id"] == s.session_id => saw_sess_create = true,
+                Some("updated") if msg.params["session_id"] == s.session_id => saw_sess_update = true,
+                Some("closed") if msg.params["session_id"] == s.session_id => saw_sess_close = true,
+                _ => {}
+            },
+            _ => {}
+        }
+        if saw_ws_open && saw_sess_create && saw_sess_update && saw_sess_close && saw_ws_close {
+            break;
+        }
+    }
+    assert!(saw_ws_open && saw_sess_create && saw_sess_update && saw_sess_close && saw_ws_close);
+}
