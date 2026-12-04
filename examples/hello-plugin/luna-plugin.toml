@@ -1,0 +1,30 @@
+id = "hello-plugin"
+name = "Hello Luna"
+version = "0.1.0"
+description = "Plugin de exemplo para a comunidade: mostra notificações quando um turno termina e tem uma ação de teste."
+author = "Luna Community"
+platforms = ["windows", "macos", "linux"]
+
+[[startup]]
+command = ["python", "plugin.py", "startup"]
+
+[[events]]
+on = "session.turn_completed"
+command = ["python", "plugin.py", "turn"]
+
+[[actions]]
+id = "ping"
+title = "Testar notificação"
+description = "Envia um toast de teste para a interface da Luna"
+command = ["python", "plugin.py", "ping"]
+
+[[panes]]
+id = "shell-interativo"
+title = "Hello Luna (Terminal)"
+description = "Abre uma sessão interativa de exemplo no Terminal da Luna"
+command = ["python", "plugin.py", "interactive"]
+
+[[commands]]
+name = "hello"
+description = "Executa o plugin Hello Luna pelo chat"
+action = "ping"

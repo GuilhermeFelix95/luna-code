@@ -30,6 +30,7 @@ mod models;
 mod notify;
 mod notify_app;
 mod notify_settings;
+mod plugins_settings;
 mod prefs;
 mod question_card;
 mod quotas;
@@ -108,6 +109,7 @@ enum SettingsSection {
     Languages,
     Notifications,
     ComputerUse,
+    Plugins,
     Updates,
 }
 
@@ -118,6 +120,7 @@ enum Popover {
     Effort,
     Context,
     Quotas,
+    Plugins,
     Transfer,
 }
 
@@ -196,6 +199,12 @@ struct LunaApp {
     update_status: UpdateStatus,
     cli_updates: Vec<CliUpdateInfo>,
     cli_checking: bool,
+    plugins: Vec<luna_protocol::plugins::PluginInfo>,
+    plugin_logs: Vec<luna_protocol::plugins::PluginLogEntry>,
+    plugin_source_input: Entity<TextInput>,
+    plugin_busy: bool,
+    plugin_status: Option<(bool, String)>,
+    plugin_toast: Option<(String, String, String, std::time::Instant)>,
 }
 
 impl LunaApp {
@@ -242,6 +251,7 @@ impl LunaApp {
             t.set_text_color(text_col, cx);
             t
         });
+        let plugin_source_input = cx.new(|cx| TextInput::new(cx, "owner/repo, URL git ou caminho local..."));
         let transfer_note_input = cx.new(|cx| {
             let mut t = TextInput::new(cx, "Instrução opcional para o próximo agente...");
             t.set_text_color(text_col, cx);
@@ -391,10 +401,50 @@ impl LunaApp {
             update_status: UpdateStatus::Idle,
             cli_updates: Vec::new(),
             cli_checking: false,
+            plugins: Vec::new(),
+            plugin_logs: Vec::new(),
+            plugin_source_input,
+            plugin_busy: false,
+            plugin_status: None,
+            plugin_toast: None,
         };
         app.check_for_updates(cx);
         app.check_cli_updates(cx);
         app
+    }
+
+    pub(crate) fn active_workspace_path(&self) -> Option<String> {
+        self.state.borrow().active_workspace().map(|w| w.info.path.clone())
+    }
+
+    fn handle_plugin_output(&mut self, notif: luna_protocol::plugins::PluginOutputNotification, cx: &mut Context<Self>) {
+        if let Some(ref toast) = notif.output.toast {
+            let title = if toast.title.is_empty() { notif.plugin_name.clone() } else { toast.title.clone() };
+            if self.prefs.notify_toast {
+                let _ = notify::toast::mostra(&title, &toast.body);
+            }
+            self.plugin_toast = Some((title, toast.body.clone(), toast.level.clone(), std::time::Instant::now()));
+        }
+        if let Some(ref vis) = notif.output.visual {
+            let dir = std::env::temp_dir().join("luna-plugin-visuals");
+            let _ = std::fs::create_dir_all(&dir);
+            let ext = if vis.kind.eq_ignore_ascii_case("markdown") { "md" } else { "html" };
+            let file = dir.join(format!("{}.{ext}", notif.plugin_id));
+            if std::fs::write(&file, &vis.content).is_ok() {
+                visuals::open_in_browser(&file);
+            }
+        }
+        if let Some(ref term_cmd) = notif.output.open_terminal
+            && let Some((program, args)) = term_cmd.command.split_first()
+        {
+            let cwd = term_cmd
+                .cwd
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| self.terminal_cwd());
+            self.open_plugin_in_terminal(&cwd, program, args, &[], cx);
+        }
+        cx.notify();
     }
 
     fn check_for_updates(&mut self, cx: &mut Context<Self>) {
@@ -705,6 +755,16 @@ impl LunaApp {
             }
             return;
         }
+        if let Some(plugin_cmd) = self.match_plugin_slash_command(&texto) {
+            let ws_path = self.active_workspace_path();
+            let _ = self.cmd.send(BridgeCmd::RunPluginCommand {
+                id: plugin_cmd.0,
+                command_name: plugin_cmd.1,
+                workspace_path: ws_path,
+                args: plugin_cmd.2,
+            });
+            return;
+        }
         self.send_prompt(texto, cx);
     }
 
@@ -904,6 +964,8 @@ impl LunaApp {
                 if let Some(wid) = active_wid {
                     self.resume_workspace_sessions(&wid);
                 }
+                let _ = self.cmd.send(BridgeCmd::ListPlugins);
+                let _ = self.cmd.send(BridgeCmd::LoadPluginLogs { id: None });
                 self.sync_right_workspace(cx);
                 self.sync_list_len(true);
                 cx.notify();
@@ -1085,6 +1147,80 @@ impl LunaApp {
                 cx.notify();
             }
             BridgeMsg::EventsLagged => {}
+            BridgeMsg::PluginsLoaded(list) => {
+                self.plugins = list;
+                cx.notify();
+            }
+            BridgeMsg::PluginInstalled(res) => {
+                self.plugin_busy = false;
+                match res {
+                    Ok(info) => {
+                        self.plugin_source_input.update(cx, |t, cx| t.set_text("", cx));
+                        self.plugin_status = Some((
+                            true,
+                            format!(
+                                "{} {} ({})",
+                                self.tr("Plugin instalado:", "Plugin installed:"),
+                                info.name,
+                                info.version
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        self.plugin_status = Some((false, err));
+                    }
+                }
+                cx.notify();
+            }
+            BridgeMsg::PluginRemoved { id, result } => {
+                self.plugin_status = Some(match result {
+                    Ok(()) => (true, format!("{} {id}", self.tr("Plugin removido:", "Plugin removed:"))),
+                    Err(e) => (false, e),
+                });
+                cx.notify();
+            }
+            BridgeMsg::PluginActionFinished(res) => {
+                match res {
+                    Ok(r) => {
+                        let msg = r
+                            .output
+                            .as_ref()
+                            .and_then(|o| o.message.clone().or_else(|| o.log.clone()))
+                            .unwrap_or_else(|| {
+                                if r.success {
+                                    format!("{} {}", r.plugin_id, r.action_id)
+                                } else {
+                                    r.stderr.trim().to_string()
+                                }
+                            });
+                        self.plugin_status = Some((r.success, msg));
+                    }
+                    Err(e) => self.plugin_status = Some((false, e)),
+                }
+                cx.notify();
+            }
+            BridgeMsg::PluginPaneReady(res) => {
+                match res {
+                    Ok(launch) => {
+                        self.open_plugin_in_terminal(
+                            std::path::Path::new(&launch.cwd),
+                            &launch.program,
+                            &launch.args,
+                            &launch.envs,
+                            cx,
+                        );
+                    }
+                    Err(e) => self.plugin_status = Some((false, e)),
+                }
+                cx.notify();
+            }
+            BridgeMsg::PluginLogsLoaded(logs) => {
+                self.plugin_logs = logs;
+                cx.notify();
+            }
+            BridgeMsg::PluginOutput(notif) => {
+                self.handle_plugin_output(notif, cx);
+            }
             BridgeMsg::ComputerControl { active } => {
                 let rgb = self
                     .state
@@ -2646,6 +2782,28 @@ impl LunaApp {
             .when(!can_transfer, |d| d.opacity(0.45))
             .child(self.tr("Transferir", "Transfer"));
 
+        let plugins_btn = div()
+            .id("btn-plugins-menu")
+            .px_2p5()
+            .py_1()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if self.popover == Popover::Plugins { p.border_hover } else { p.border_subtle })
+            .bg(if self.popover == Popover::Plugins { p.bg_surface_elevated } else { p.bg_surface })
+            .text_xs()
+            .text_color(if self.popover == Popover::Plugins { p.text_primary } else { p.text_muted })
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.bg_surface_elevated).text_color(p.text_primary))
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.popover = if this.popover == Popover::Plugins { Popover::None } else { Popover::Plugins };
+                if this.popover == Popover::Plugins {
+                    let _ = this.cmd.send(BridgeCmd::ListPlugins);
+                }
+                cx.notify();
+            }))
+            .child("Plugins");
+
         let header = div()
             .flex()
             .items_center()
@@ -2676,6 +2834,7 @@ impl LunaApp {
                                 .child(self.tr("Permitir tudo", "Allow all")),
                         )
                     })
+                    .child(plugins_btn)
                     .child(transfer_btn)
                     .child(add_btn),
             );
@@ -2700,11 +2859,208 @@ impl LunaApp {
                     .child(err),
             );
         }
+        if let Some((title, body, level, at)) = self.plugin_toast.clone()
+            && at.elapsed() < std::time::Duration::from_secs(6)
+        {
+            let border = if level == "error" {
+                p.status_error
+            } else if level == "warning" {
+                p.perm_border
+            } else {
+                p.border_hover
+            };
+            main = main.child(
+                div()
+                    .id("plugin-toast-banner")
+                    .px_4()
+                    .py_1p5()
+                    .bg(p.bg_surface_elevated)
+                    .border_b_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.plugin_toast = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_primary)
+                            .child(if body.is_empty() { title } else { format!("{title} — {body}") }),
+                    )
+                    .child(div().text_xs().text_color(p.text_muted).child("✕")),
+            );
+        }
         main = main.child(stream).child(dock);
         if self.popover == Popover::Transfer {
             main = main.child(self.render_transfer_popover(p, cx));
+        } else if self.popover == Popover::Plugins {
+            main = main.child(self.render_plugins_popover(p, cx));
         }
         main
+    }
+
+    fn match_plugin_slash_command(&self, texto: &str) -> Option<(String, String, Option<String>)> {
+        let trimmed = texto.trim();
+        let after_slash = trimmed.strip_prefix('/')?;
+        let mut parts = after_slash.splitn(2, char::is_whitespace);
+        let cmd_name = parts.next()?.trim();
+        if cmd_name.is_empty() {
+            return None;
+        }
+        let rest = parts.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        for plugin in &self.plugins {
+            if !plugin.enabled || !plugin.compatible {
+                continue;
+            }
+            for cmd in &plugin.commands {
+                if cmd.name.trim_start_matches('/').eq_ignore_ascii_case(cmd_name) {
+                    return Some((plugin.id.clone(), cmd_name.to_string(), rest));
+                }
+            }
+        }
+        None
+    }
+
+    fn render_plugins_popover(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let ws_path = self.active_workspace_path();
+        let mut pop = div()
+            .id("pop-plugins")
+            .absolute()
+            .top(px(48.))
+            .right(px(12.))
+            .w(px(300.))
+            .max_h(px(380.))
+            .overflow_y_scroll()
+            .p_3()
+            .rounded(px(10.))
+            .bg(p.bg_surface_elevated)
+            .border_1()
+            .border_color(p.border_hover)
+            .shadow(vec![sombra_card()])
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(p.text_primary).child("Plugins"))
+                    .child(
+                        div()
+                            .id("pop-plugins-manage")
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(p.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.popover = Popover::None;
+                                this.settings_section = SettingsSection::Plugins;
+                                this.modal = Modal::Settings;
+                                let _ = this.cmd.send(BridgeCmd::ListPlugins);
+                                cx.notify();
+                            }))
+                            .child(self.tr("Gerenciar...", "Manage...")),
+                    ),
+            );
+
+        let active_plugins: Vec<_> = self
+            .plugins
+            .iter()
+            .filter(|pl| pl.enabled && pl.compatible && (!pl.panes.is_empty() || !pl.actions.is_empty()))
+            .collect();
+
+        if active_plugins.is_empty() {
+            pop = pop.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(self.tr(
+                        "Nenhum plugin ativo com ações ou painéis.",
+                        "No active plugins with actions or panes.",
+                    )),
+            );
+        } else {
+            for (p_idx, plugin) in active_plugins.into_iter().enumerate() {
+                pop = pop.child(
+                    div()
+                        .pt_1()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(plugin.name.clone()),
+                );
+                for (pn_idx, pane) in plugin.panes.iter().enumerate() {
+                    let pid = plugin.id.clone();
+                    let pane_id = pane.id.clone();
+                    let ws = ws_path.clone();
+                    pop = pop.child(
+                        div()
+                            .id(("pop-pane", p_idx * 100 + pn_idx))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .bg(p.bg_base)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(p.border_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.popover = Popover::None;
+                                let _ = this.cmd.send(BridgeCmd::OpenPluginPane {
+                                    id: pid.clone(),
+                                    pane_id: pane_id.clone(),
+                                    workspace_path: ws.clone(),
+                                    args: None,
+                                });
+                                cx.notify();
+                            }))
+                            .child(div().text_xs().text_color(p.text_primary).child(pane.title.clone()))
+                            .child(div().text_xs().text_color(p.text_muted).child("Terminal")),
+                    );
+                }
+                for (a_idx, action) in plugin.actions.iter().enumerate() {
+                    let pid = plugin.id.clone();
+                    let aid = action.id.clone();
+                    let ws = ws_path.clone();
+                    pop = pop.child(
+                        div()
+                            .id(("pop-act", p_idx * 100 + a_idx))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .bg(p.bg_base)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(p.border_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.popover = Popover::None;
+                                let _ = this.cmd.send(BridgeCmd::RunPluginAction {
+                                    id: pid.clone(),
+                                    action_id: aid.clone(),
+                                    workspace_path: ws.clone(),
+                                });
+                                cx.notify();
+                            }))
+                            .child(div().text_xs().text_color(p.text_primary).child(action.title.clone()))
+                            .child(div().text_xs().text_color(p.text_muted).child(self.tr("Ação", "Action"))),
+                    );
+                }
+            }
+        }
+        pop
     }
 
     fn confirm_transfer(&mut self, cx: &mut Context<Self>) {
@@ -4846,6 +5202,7 @@ impl LunaApp {
                 let is_langs = self.settings_section == SettingsSection::Languages;
                 let is_notify = self.settings_section == SettingsSection::Notifications;
                 let is_comp = self.settings_section == SettingsSection::ComputerUse;
+                let is_plugins = self.settings_section == SettingsSection::Plugins;
                 let is_updates = self.settings_section == SettingsSection::Updates;
                 let has_update = matches!(self.update_status, UpdateStatus::Available(_))
                     || self.cli_updates.iter().any(|c| c.update_available);
@@ -4943,6 +5300,24 @@ impl LunaApp {
                     )
                     .child(
                         div()
+                            .id("nav-plugins")
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(is_plugins, |d| d.bg(p.bg_surface_elevated).text_color(p.text_primary))
+                            .when(!is_plugins, |d| d.text_color(p.text_muted).hover(move |s| s.bg(p.bg_surface)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_section = SettingsSection::Plugins;
+                                let _ = this.cmd.send(BridgeCmd::ListPlugins);
+                                let _ = this.cmd.send(BridgeCmd::LoadPluginLogs { id: None });
+                                cx.notify();
+                            }))
+                            .child("Plugins"),
+                    )
+                    .child(
+                        div()
                             .id("nav-updates")
                             .flex()
                             .items_center()
@@ -4970,6 +5345,8 @@ impl LunaApp {
                     self.tr("Notificações", "Notifications")
                 } else if is_comp {
                     "Computer Use"
+                } else if is_plugins {
+                    "Plugins"
                 } else {
                     self.tr("Atualizações", "Updates")
                 };
@@ -5120,6 +5497,8 @@ impl LunaApp {
                     self.painel_notificacoes(p, cx)
                 } else if is_comp {
                     self.painel_computer_use(p, cx)
+                } else if is_plugins {
+                    self.painel_plugins(p, cx)
                 } else {
                     self.painel_atualizacoes(p, cx)
                 };

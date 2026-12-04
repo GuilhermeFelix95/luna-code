@@ -6,6 +6,7 @@
 pub mod api;
 pub mod events;
 pub mod jsonrpc;
+pub mod plugins;
 
 /// Versao do contrato de eventos. Mudancas incompativeis incrementam este numero.
 pub const PROTOCOL_VERSION: u32 = 2;

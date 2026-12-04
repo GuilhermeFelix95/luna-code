@@ -7,6 +7,7 @@ use crate::{connect, framing, Connection, Endpoint};
 use luna_protocol::{
     api::{self, method, notification, *},
     jsonrpc::{classify, id_key, Incoming},
+    plugins::PluginOutputNotification,
     Decision,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -86,6 +87,7 @@ pub enum ServerMessage {
     SessionClosed(SessionClosedNotification),
     EventsLagged(EventsLaggedNotification),
     ComputerControl(ComputerControlNotification),
+    PluginOutput(PluginOutputNotification),
     /// Notificacao desconhecida (de um daemon mais novo): ignore.
     Unknown(Notification),
 }
@@ -100,6 +102,7 @@ impl Notification {
             notification::SESSION_CLOSED => de(&self.params).map(ServerMessage::SessionClosed),
             notification::EVENTS_LAGGED => de(&self.params).map(ServerMessage::EventsLagged),
             notification::COMPUTER_CONTROL => de(&self.params).map(ServerMessage::ComputerControl),
+            notification::PLUGIN_OUTPUT => de(&self.params).map(ServerMessage::PluginOutput),
             _ => None,
         };
         parsed.unwrap_or(ServerMessage::Unknown(self))

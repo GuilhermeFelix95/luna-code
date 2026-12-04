@@ -11,6 +11,8 @@
 
 mod computer;
 mod connect;
+mod control;
+mod plugins;
 mod run;
 
 use luna_core::{Core, CoreConfig, DefaultFactory};
@@ -18,7 +20,7 @@ use luna_ipc::Listener;
 use std::{path::PathBuf, process::ExitCode};
 
 fn usage() -> ExitCode {
-    eprintln!("uso:\n  luna daemon\n  luna status\n  luna shutdown\n  luna run --cli <opencode|antigravity|claude|codex> [--cwd DIR] [--permission approve|deny|ask] [--raw] [--keep] \"prompt\"\n  luna computer <comando> [opcoes] [--json]\n  luna mcp\n  luna --version");
+    eprintln!("uso:\n  luna daemon\n  luna status\n  luna shutdown\n  luna run --cli <opencode|antigravity|claude|codex> [--cwd DIR] [--permission approve|deny|ask] [--raw] [--keep] \"prompt\"\n  luna computer <comando> [opcoes] [--json]\n  luna plugin <list|install|remove|enable|disable|run|pane|logs|reload>\n  luna notify <titulo> [corpo] [--level info|warning|error]\n  luna visual <html|markdown> <titulo> <conteudo-ou-arquivo>\n  luna terminal open <comando...> [--cwd DIR] [--title TITULO]\n  luna workspace <list|open>\n  luna mcp\n  luna --version");
     ExitCode::from(2)
 }
 
@@ -35,6 +37,11 @@ async fn main() -> ExitCode {
         Some("shutdown") => shutdown().await,
         Some("run") => run::run(args.collect()).await,
         Some("computer") => computer::run(args.collect()).await,
+        Some("plugin") => plugins::run(args.collect()).await,
+        Some("notify") => control::run_notify(args.collect()).await,
+        Some("visual") => control::run_visual(args.collect()).await,
+        Some("terminal") => control::run_terminal(args.collect()).await,
+        Some("workspace") => control::run_workspace(args.collect()).await,
         Some("mcp") => computer::mcp::run().await,
         _ => return usage(),
     };

@@ -5,7 +5,14 @@ use crate::{
     db::{now_unix, Db, SessionRow, WorkspaceRow},
     error::RpcFailure,
     factory::{AdapterFactory, FactoryError, SessionOptions},
+    plugins::PluginManager,
     session::{Session, Snapshot},
+};
+use luna_protocol::plugins::{
+    PluginControlEmitParams, PluginEventPayload, PluginIdParams, PluginInfo, PluginInstallParams,
+    PluginLogEntry, PluginLogsParams, PluginOpenPaneParams, PluginOutputNotification,
+    PluginPaneLaunch, PluginRunActionParams, PluginRunActionResult, PluginRunCommandParams,
+    PluginSetEnabledParams,
 };
 use luna_adapters::{Adapter, Error as AdapterError};
 use luna_protocol::{
@@ -37,6 +44,7 @@ pub(crate) enum StateChange {
     Workspace { kind: &'static str, workspace_id: String },
     Session { kind: &'static str, session_id: String, workspace_id: String },
     ComputerControl { active: bool },
+    PluginOutput(Box<PluginOutputNotification>),
 }
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,11 +58,13 @@ pub struct CoreConfig {
     pub broadcast_capacity: usize,
     /// Caminho do banco SQLite. `None` usa `:memory:` (padrao em testes isolados).
     pub db_path: Option<PathBuf>,
+    /// Diretorio raiz dos plugins (`None` usa `~/.luna` ou `LUNA_PLUGINS_HOME`).
+    pub plugins_home: Option<PathBuf>,
 }
 
 impl Default for CoreConfig {
     fn default() -> Self {
-        Self { max_log_events: 50_000, broadcast_capacity: 4096, db_path: None }
+        Self { max_log_events: 50_000, broadcast_capacity: 4096, db_path: None, plugins_home: None }
     }
 }
 
@@ -77,6 +87,7 @@ pub struct Core {
     computer_active_count: Arc<std::sync::atomic::AtomicUsize>,
     computer_idle_seq: Arc<AtomicU64>,
     computer_overlay_on: Arc<std::sync::atomic::AtomicBool>,
+    plugins: PluginManager,
     next_ws_id: AtomicU64,
     next_session_id: AtomicU64,
     next_rule_id: AtomicU64,
@@ -245,7 +256,11 @@ impl Core {
         let cached_models = db.load_models_cache().unwrap_or_default();
 
         let (state_tx, _) = broadcast::channel(256);
-        Arc::new(Self {
+        let plugins = match config.plugins_home.clone() {
+            Some(home) => PluginManager::new(home),
+            None => PluginManager::default(),
+        };
+        let core = Arc::new(Self {
             factory: Arc::new(factory),
             config,
             db,
@@ -257,12 +272,21 @@ impl Core {
             computer_active_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             computer_idle_seq: Arc::new(AtomicU64::new(0)),
             computer_overlay_on: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            plugins: plugins.clone(),
             next_ws_id: AtomicU64::new(loaded.max_workspace_num + 1),
             next_session_id: AtomicU64::new(loaded.max_session_num + 1),
             next_rule_id: AtomicU64::new(loaded.max_rule_num + 1),
-            state_tx,
+            state_tx: state_tx.clone(),
             shutdown: Notify::new(),
-        })
+        });
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || {
+                for notif in plugins.run_startup_hooks() {
+                    let _ = state_tx.send(StateChange::PluginOutput(Box::new(notif)));
+                }
+            });
+        }
+        core
     }
 
     fn workspaces(&self) -> std::sync::MutexGuard<'_, WorkspaceStore> {
@@ -361,7 +385,17 @@ impl Core {
     }
 
     pub fn open_workspace(&self, p: WorkspaceOpenParams) -> Result<WorkspaceResult, RpcFailure> {
-        Ok(WorkspaceResult { workspace: self.open_workspace_internal(&p.path)? })
+        let ws = self.open_workspace_internal(&p.path)?;
+        self.emit_plugin_event(PluginEventPayload {
+            event: "workspace.opened".to_string(),
+            action_id: None,
+            workspace_path: Some(ws.path.clone()),
+            session_id: None,
+            agent: None,
+            detail: Some(ws.workspace_id.clone()),
+            args: None,
+        });
+        Ok(WorkspaceResult { workspace: ws })
     }
 
     pub fn search_history(&self, p: HistorySearchParams) -> Result<HistorySearchResult, RpcFailure> {
@@ -653,7 +687,10 @@ impl Core {
         }
     }
 
-    fn attach_pump(db: Arc<Db>, session: Arc<Session>, mut rx: mpsc::Receiver<Event>, skip_session_started: bool) {
+    fn attach_pump(&self, session: Arc<Session>, mut rx: mpsc::Receiver<Event>, skip_session_started: bool) {
+        let db = self.db.clone();
+        let plugins = self.plugins.clone();
+        let state_tx = self.state_tx.clone();
         let mut early = vec![];
         while let Ok(ev) = rx.try_recv() {
             early.push(ev);
@@ -699,7 +736,37 @@ impl Core {
                         continue;
                     }
                 }
+                let plugin_payload = match &ev {
+                    Event::TurnFinished { .. } => Some(PluginEventPayload {
+                        event: "session.turn_completed".to_string(),
+                        action_id: None,
+                        workspace_path: Some(session.cwd.clone()),
+                        session_id: Some(session.id.clone()),
+                        agent: Some(session.cli.clone()),
+                        detail: None,
+                        args: None,
+                    }),
+                    Event::PermissionRequested { tool, detail, .. } => Some(PluginEventPayload {
+                        event: "session.permission_requested".to_string(),
+                        action_id: None,
+                        workspace_path: Some(session.cwd.clone()),
+                        session_id: Some(session.id.clone()),
+                        agent: Some(session.cli.clone()),
+                        detail: Some(format!("{tool}: {detail}")),
+                        args: None,
+                    }),
+                    _ => None,
+                };
                 session.push(ev);
+                if let Some(payload) = plugin_payload {
+                    let plugins_ref = plugins.clone();
+                    let tx_ref = state_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        for notif in plugins_ref.emit_event(&payload) {
+                            let _ = tx_ref.send(StateChange::PluginOutput(Box::new(notif)));
+                        }
+                    });
+                }
             }
         });
     }
@@ -741,7 +808,7 @@ impl Core {
         let row = SessionRow {
             id: id.clone(),
             workspace_id: workspace_id.clone(),
-            cli: p.cli.clone(),
+            cli: p.cli,
             cli_session_id: session_ref.clone(),
             cwd: cwd.clone(),
             worktree_path,
@@ -757,7 +824,16 @@ impl Core {
         self.db.insert_session(&row).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
         let history_enabled = self.workspace_history_enabled(&workspace_id);
         let session = Session::new_active(row, adapter, self.db.clone(), self.config.max_log_events, self.config.broadcast_capacity, history_enabled);
-        Self::attach_pump(self.db.clone(), session.clone(), rx, false);
+        self.attach_pump(session.clone(), rx, false);
+        self.emit_plugin_event(PluginEventPayload {
+            event: "session.resumed".to_string(),
+            action_id: None,
+            workspace_path: Some(session.cwd.clone()),
+            session_id: Some(id.clone()),
+            agent: Some(session.cli.clone()),
+            detail: None,
+            args: None,
+        });
         self.sessions().insert(id.clone(), session.clone());
         {
             let mut ws = self.workspaces();
@@ -806,7 +882,7 @@ impl Core {
                 Ok(new_ref) => {
                     self.db.update_session_ref(&s.id, &new_ref).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
                     s.activate(adapter, new_ref).await;
-                    Self::attach_pump(self.db.clone(), s.clone(), rx, true);
+                    self.attach_pump(s.clone(), rx, true);
                     self.emit_session("resumed", &s.id, &s.workspace_id());
                     return Ok(resumed(&s, None));
                 }
@@ -865,7 +941,16 @@ impl Core {
         self.db.insert_session(&row).map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
         let history_enabled = self.workspace_history_enabled(&workspace_id);
         let session = Session::new_active(row, adapter, self.db.clone(), self.config.max_log_events, self.config.broadcast_capacity, history_enabled);
-        Self::attach_pump(self.db.clone(), session.clone(), rx, false);
+        self.attach_pump(session.clone(), rx, false);
+        self.emit_plugin_event(PluginEventPayload {
+            event: "session.resumed".to_string(),
+            action_id: None,
+            workspace_path: Some(session.cwd.clone()),
+            session_id: Some(id.clone()),
+            agent: Some(session.cli.clone()),
+            detail: None,
+            args: None,
+        });
         self.sessions().insert(id, session.clone());
         self.emit_session("resumed", &session.id, &workspace_id);
         Ok(resumed(&session, None))
@@ -948,7 +1033,7 @@ impl Core {
         old.mark_closed();
         let history_enabled = self.workspace_history_enabled(&ws_id);
         let new_session = Session::new_active(row, adapter, self.db.clone(), self.config.max_log_events, self.config.broadcast_capacity, history_enabled);
-        Self::attach_pump(self.db.clone(), new_session.clone(), rx, false);
+        self.attach_pump(new_session.clone(), rx, false);
         self.sessions().insert(new_id, new_session.clone());
         self.emit_session("resumed", &new_session.id, &ws_id);
         Ok(resumed(&new_session, Some(old.id.clone())))
@@ -1133,7 +1218,7 @@ impl Core {
             .clear_session_history(session_id, &new_ref)
             .map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
         s.reset_cleared(adapter, new_ref.clone()).await;
-        Self::attach_pump(self.db.clone(), s.clone(), rx, false);
+        self.attach_pump(s.clone(), rx, false);
         self.emit_session("cleared", &s.id, &s.workspace_id());
         Ok(SessionCleared { session_ref: new_ref })
     }
@@ -1200,7 +1285,7 @@ impl Core {
             self.config.broadcast_capacity,
             history_enabled,
         );
-        Self::attach_pump(self.db.clone(), new_session.clone(), rx, false);
+        self.attach_pump(new_session.clone(), rx, false);
         self.sessions().insert(new_id.clone(), new_session.clone());
         {
             let mut ws = self.workspaces();
@@ -1373,6 +1458,125 @@ impl Core {
             session_id: session_id.to_string(),
             workspace_id: workspace_id.to_string(),
         });
+    }
+
+    fn emit_plugin_event(&self, payload: PluginEventPayload) {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let plugins = self.plugins.clone();
+            let state_tx = self.state_tx.clone();
+            rt.spawn_blocking(move || {
+                for notif in plugins.emit_event(&payload) {
+                    let _ = state_tx.send(StateChange::PluginOutput(Box::new(notif)));
+                }
+            });
+        }
+    }
+
+    pub fn list_plugins(&self) -> Vec<PluginInfo> {
+        self.plugins.list()
+    }
+
+    pub fn reload_plugins(&self) -> Vec<PluginInfo> {
+        self.plugins.reload()
+    }
+
+    pub async fn install_plugin(&self, p: PluginInstallParams) -> Result<PluginInfo, RpcFailure> {
+        let plugins = self.plugins.clone();
+        tokio::task::spawn_blocking(move || plugins.install(&p.source))
+            .await
+            .map_err(|e| RpcFailure::adapter_failed(format!("falha na tarefa de plugin: {e}"), vec![]))?
+            .map_err(RpcFailure::invalid_params)
+    }
+
+    pub fn remove_plugin(&self, p: PluginIdParams) -> Result<(), RpcFailure> {
+        self.plugins.remove(&p.id).map_err(RpcFailure::invalid_params)
+    }
+
+    pub fn set_plugin_enabled(&self, p: PluginSetEnabledParams) -> Result<PluginInfo, RpcFailure> {
+        self.plugins.set_enabled(&p.id, p.enabled).map_err(RpcFailure::invalid_params)
+    }
+
+    pub async fn run_plugin_action(&self, p: PluginRunActionParams) -> Result<PluginRunActionResult, RpcFailure> {
+        let plugins = self.plugins.clone();
+        let state_tx = self.state_tx.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let result = plugins.run_action_with_args(
+                &p.id,
+                &p.action_id,
+                p.workspace_path.as_deref(),
+                p.args.as_deref(),
+            )?;
+            if let Some(ref output) = result.output {
+                let plugin_name = plugins
+                    .list()
+                    .into_iter()
+                    .find(|info| info.id == result.plugin_id)
+                    .map(|info| info.name)
+                    .unwrap_or_else(|| result.plugin_id.clone());
+                let _ = state_tx.send(StateChange::PluginOutput(Box::new(PluginOutputNotification {
+                    plugin_id: result.plugin_id.clone(),
+                    plugin_name,
+                    trigger: format!("action:{}", result.action_id),
+                    output: output.clone(),
+                })));
+            }
+            Ok::<_, String>(result)
+        })
+        .await
+        .map_err(|e| RpcFailure::adapter_failed(format!("falha na tarefa de plugin: {e}"), vec![]))?
+        .map_err(RpcFailure::invalid_params)?;
+        Ok(res)
+    }
+
+    pub fn open_plugin_pane(&self, p: PluginOpenPaneParams) -> Result<PluginPaneLaunch, RpcFailure> {
+        self.plugins
+            .resolve_pane_launch(&p.id, &p.pane_id, p.workspace_path.as_deref(), p.args.as_deref())
+            .map_err(RpcFailure::invalid_params)
+    }
+
+    pub async fn run_plugin_command(&self, p: PluginRunCommandParams) -> Result<PluginRunActionResult, RpcFailure> {
+        let plugins = self.plugins.clone();
+        let state_tx = self.state_tx.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let result = plugins.run_slash_command(
+                &p.id,
+                &p.command_name,
+                p.workspace_path.as_deref(),
+                p.args.as_deref(),
+            )?;
+            if let Some(ref output) = result.output {
+                let plugin_name = plugins
+                    .list()
+                    .into_iter()
+                    .find(|info| info.id == result.plugin_id)
+                    .map(|info| info.name)
+                    .unwrap_or_else(|| result.plugin_id.clone());
+                let _ = state_tx.send(StateChange::PluginOutput(Box::new(PluginOutputNotification {
+                    plugin_id: result.plugin_id.clone(),
+                    plugin_name,
+                    trigger: format!("command:{}", result.action_id),
+                    output: output.clone(),
+                })));
+            }
+            Ok::<_, String>(result)
+        })
+        .await
+        .map_err(|e| RpcFailure::adapter_failed(format!("falha na tarefa de plugin: {e}"), vec![]))?
+        .map_err(RpcFailure::invalid_params)?;
+        Ok(res)
+    }
+
+    pub fn emit_plugin_control(&self, p: PluginControlEmitParams) {
+        let _ = self.state_tx.send(StateChange::PluginOutput(Box::new(PluginOutputNotification {
+            plugin_id: p.plugin_id,
+            plugin_name: p.plugin_name,
+            trigger: p.trigger,
+            output: p.output,
+        })));
+    }
+
+    pub fn list_plugin_logs(&self, p: PluginLogsParams) -> Vec<PluginLogEntry> {
+        self.plugins.logs(p.id.as_deref())
     }
 
     pub fn request_shutdown(&self) {

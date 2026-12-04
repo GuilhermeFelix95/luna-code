@@ -36,6 +36,16 @@ pub mod method {
     pub const PERMISSION_RULE_DELETE: &str = "permission_rule.delete";
     pub const STATE_SUBSCRIBE: &str = "state.subscribe";
     pub const COMPUTER_EXEC: &str = "computer.exec";
+    pub const PLUGIN_LIST: &str = "plugin.list";
+    pub const PLUGIN_INSTALL: &str = "plugin.install";
+    pub const PLUGIN_REMOVE: &str = "plugin.remove";
+    pub const PLUGIN_SET_ENABLED: &str = "plugin.set_enabled";
+    pub const PLUGIN_RUN_ACTION: &str = "plugin.run_action";
+    pub const PLUGIN_OPEN_PANE: &str = "plugin.open_pane";
+    pub const PLUGIN_RUN_COMMAND: &str = "plugin.run_command";
+    pub const PLUGIN_CONTROL_EMIT: &str = "plugin.control_emit";
+    pub const PLUGIN_LOGS: &str = "plugin.logs";
+    pub const PLUGIN_RELOAD: &str = "plugin.reload";
 }
 
 /// Nomes das notificacoes (daemon -> cliente, sem `id`).
@@ -46,6 +56,7 @@ pub mod notification {
     pub const WORKSPACE_CHANGED: &str = "workspace.changed";
     pub const SESSION_CHANGED: &str = "session.changed";
     pub const COMPUTER_CONTROL: &str = "computer.control";
+    pub const PLUGIN_OUTPUT: &str = "plugin.output";
 }
 
 /// Codigos de erro JSON-RPC (padrao e do Luna).

@@ -18,6 +18,11 @@ use luna_protocol::{
         SubscribeResult,
         WorkspaceChangedNotification, WorkspaceCloseParams, WorkspaceListParams, WorkspaceOpenParams, WorkspaceUpdateParams,
     },
+    plugins::{
+        PluginControlEmitParams, PluginIdParams, PluginInstallParams, PluginLogsParams,
+        PluginOpenPaneParams, PluginRunActionParams, PluginRunCommandParams,
+        PluginSetEnabledParams,
+    },
     jsonrpc::{classify, Incoming},
     Event,
 };
@@ -244,6 +249,22 @@ async fn call(core: &Arc<Core>, writer: &Writer, subscriptions: &Subscriptions, 
         method::SESSION_CLEAR => json_of(core.clear_session(&parse::<SessionIdParams>(params)?.session_id).await?)?,
         method::SESSION_TRANSFER => json_of(core.transfer_session(parse::<SessionTransferParams>(params)?).await?)?,
         method::COMPUTER_EXEC => json_of(core.exec_computer(parse::<ComputerExecParams>(params)?).await?)?,
+        method::PLUGIN_LIST => json_of(core.list_plugins())?,
+        method::PLUGIN_RELOAD => json_of(core.reload_plugins())?,
+        method::PLUGIN_INSTALL => json_of(core.install_plugin(parse::<PluginInstallParams>(params)?).await?)?,
+        method::PLUGIN_REMOVE => {
+            core.remove_plugin(parse::<PluginIdParams>(params)?)?;
+            json_of(OkResult::yes())?
+        }
+        method::PLUGIN_SET_ENABLED => json_of(core.set_plugin_enabled(parse::<PluginSetEnabledParams>(params)?)?)?,
+        method::PLUGIN_RUN_ACTION => json_of(core.run_plugin_action(parse::<PluginRunActionParams>(params)?).await?)?,
+        method::PLUGIN_OPEN_PANE => json_of(core.open_plugin_pane(parse::<PluginOpenPaneParams>(params)?)?)?,
+        method::PLUGIN_RUN_COMMAND => json_of(core.run_plugin_command(parse::<PluginRunCommandParams>(params)?).await?)?,
+        method::PLUGIN_CONTROL_EMIT => {
+            core.emit_plugin_control(parse::<PluginControlEmitParams>(params)?);
+            json_of(OkResult::yes())?
+        }
+        method::PLUGIN_LOGS => json_of(core.list_plugin_logs(parse::<PluginLogsParams>(params).unwrap_or_default()))?,
         method::PERMISSION_RESPOND => {
             core.respond_permission(parse::<PermissionRespondParams>(params)?).await?;
             json_of(OkResult::yes())?
@@ -326,6 +347,16 @@ fn spawn_state_forwarder(core: Arc<Core>, writer: Writer) -> JoinHandle<()> {
                         "jsonrpc": "2.0",
                         "method": notification::COMPUTER_CONTROL,
                         "params": luna_protocol::api::ComputerControlNotification { active }
+                    });
+                    if send(&writer, &note).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(StateChange::PluginOutput(payload)) => {
+                    let note = json!({
+                        "jsonrpc": "2.0",
+                        "method": notification::PLUGIN_OUTPUT,
+                        "params": payload
                     });
                     if send(&writer, &note).await.is_err() {
                         break;
