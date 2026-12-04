@@ -1,0 +1,12 @@
+# Changelog
+
+Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
+
+## [0.1.0] - 2026-12-04
+
+### Recursos principais
+- **Multi-CLI no mesmo workspace**: suporte nativo a Claude Code, Codex, OpenCode e Antigravity com sessões persistentes e daemon IPC (`luna` + `luna-app`).
+- **Transferência entre agentes**: botão fixo `Transferir` para migrar contexto, modelo e esforço para outra CLI mantendo a sessão anterior aberta.
+- **Painéis integrados**: explorador de arquivos com editor embutido, painel Git (diff, stage/unstage, commit, sync, branches, discard) e terminal integrado (PTY).
+- **Luna Computer Use (Windows)**: controle completo por UI Automation + `SendInput` + screenshots (`luna computer` e servidor MCP `luna mcp`), desativado por padrão (ativável nas Configurações ou sob demanda via `/luna-computer`), com comando `batch`, fallback rápido via `ShellExecuteExW` e borda animada click-through na tela durante o controle.
+- **Produtividade na UI**: botão `Copiar` nas mensagens do chat, atalhos de busca (`Ctrl+K`), barra lateral (`Ctrl+B`), notificações nativas com som e temas claro/escuro em PT-BR/EN.

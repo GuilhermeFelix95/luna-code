@@ -1,6 +1,7 @@
 # Build
 target/
 **/target/
+dist/
 
 # Segredos e arquivos locais
 .env
