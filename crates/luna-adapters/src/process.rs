@@ -26,16 +26,23 @@ fn extra_cli_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(windows)]
     {
-        if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        if let Some(local) = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData").join("Local")))
+        {
             dirs.push(local.join("Programs").join("OpenAI").join("Codex").join("bin"));
             dirs.push(local.join("agy").join("bin"));
             dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
             dirs.push(local.join("Programs").join("nodejs"));
         }
-        if let Some(roaming) = env::var_os("APPDATA").map(PathBuf::from) {
+        if let Some(roaming) = env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("AppData").join("Roaming")))
+        {
             dirs.push(roaming.join("npm"));
         }
         if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+            dirs.push(home.join(".codex").join("packages").join("standalone").join("current").join("bin"));
             dirs.push(home.join(".local").join("bin"));
             dirs.push(home.join(".cargo").join("bin"));
         }
