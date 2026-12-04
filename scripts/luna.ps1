@@ -12,6 +12,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 
+# Isola a instancia de desenvolvimento (endpoint, banco e preferencias) da versao instalada.
+$env:LUNA_DEV = '1'
+if (-not $env:LUNA_ENDPOINT_SUFFIX) {
+    $env:LUNA_ENDPOINT_SUFFIX = 'dev'
+}
+
 # Se o primeiro argumento for um subcomando da CLI (`computer`, `mcp`, `status`, etc.),
 # encaminha direto para `luna.exe` sem tentar abrir a janela da GUI.
 $cliSubcommands = @('computer', 'mcp', 'status', 'shutdown', 'daemon', 'run', '--version', '-V', '--help', '-h')
@@ -30,10 +36,12 @@ if ($args.Count -gt 0 -and ($cliSubcommands -contains [string]$args[0])) {
 $profileDir = if ($Release) { 'release' } else { 'debug' }
 $app = Join-Path $repo "target\$profileDir\luna-app.exe"
 
-$running = Get-Process -Name 'luna-app', 'luna' -ErrorAction SilentlyContinue
+$running = Get-Process -Name 'luna-app', 'luna' -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -and $_.Path.StartsWith($repo, [System.StringComparison]::OrdinalIgnoreCase)
+}
 if ($running) {
     if (-not $Force) {
-        Write-Host 'Luna ja esta em execucao (luna-app/luna). Feche o app ou rode: luna -Force' -ForegroundColor Yellow
+        Write-Host 'Luna [DEV] ja esta em execucao neste repositorio. Feche o app ou rode: luna -Force' -ForegroundColor Yellow
         exit 1
     }
     # O Windows trava o executavel em uso, e um daemon antigo pode ter outra versao de protocolo.

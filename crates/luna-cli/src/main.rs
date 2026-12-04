@@ -57,6 +57,9 @@ fn db_path() -> Option<PathBuf> {
     }?;
     let name = match std::env::var("LUNA_ENDPOINT_SUFFIX") {
         Ok(s) if !s.is_empty() => format!("luna-{s}.db"),
+        _ if cfg!(debug_assertions) || std::env::var("LUNA_DEV").ok().as_deref() == Some("1") => {
+            "luna-dev.db".to_string()
+        }
         _ => "luna.db".to_string(),
     };
     Some(base.join("luna").join(name))

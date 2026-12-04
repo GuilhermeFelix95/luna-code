@@ -2118,7 +2118,22 @@ impl LunaApp {
                             .items_center()
                             .gap_2()
                             .child(icon("icons/luna.svg", px(16.), p.text_primary))
-                            .child(div().text_sm().text_color(p.text_primary).child("Luna Code")),
+                            .child(div().text_sm().text_color(p.text_primary).child("Luna Code"))
+                            .when(is_dev_mode(), |d| {
+                                d.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(p.allow_all_bg)
+                                        .border_1()
+                                        .border_color(p.perm_border)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(p.allow_all_text)
+                                        .child("DEV"),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -5080,6 +5095,10 @@ impl LunaApp {
     }
 }
 
+fn is_dev_mode() -> bool {
+    cfg!(debug_assertions) || std::env::var("LUNA_DEV").ok().as_deref() == Some("1")
+}
+
 fn main() {
     // AUMID e atalho do Menu Iniciar (P13): no Windows, em thread de fundo; fora dele não faz nada.
     notify::inicia_registro();
@@ -5110,7 +5129,7 @@ fn main() {
                 // Altura mínima não definida em `ui/design.md`: 0 mantém o comportamento anterior (sem mínimo).
                 window_min_size: Some(size(px(tokens::WINDOW_MIN_WIDTH), px(0.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Luna Code".into()),
+                    title: Some(if is_dev_mode() { "Luna Code [DEV]" } else { "Luna Code" }.into()),
                     ..Default::default()
                 }),
                 ..Default::default()

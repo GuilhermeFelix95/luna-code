@@ -395,7 +395,12 @@ fn prefs_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-    base.map(|d| d.join("luna-code").join("prefs.json"))
+    let dir_name = if cfg!(debug_assertions) || std::env::var("LUNA_DEV").ok().as_deref() == Some("1") {
+        "luna-code-dev"
+    } else {
+        "luna-code"
+    };
+    base.map(|d| d.join(dir_name).join("prefs.json"))
 }
 
 fn print_help() {

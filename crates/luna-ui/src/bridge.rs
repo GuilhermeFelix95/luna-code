@@ -150,6 +150,9 @@ pub fn spawn_bridge(ui_tx: async_channel::Sender<BridgeMsg>) -> mpsc::UnboundedS
 fn endpoint() -> io::Result<Endpoint> {
     match std::env::var("LUNA_ENDPOINT_SUFFIX") {
         Ok(s) if !s.is_empty() => Endpoint::with_suffix(&s),
+        _ if cfg!(debug_assertions) || std::env::var("LUNA_DEV").ok().as_deref() == Some("1") => {
+            Endpoint::with_suffix("dev")
+        }
         _ => Endpoint::current_user(),
     }
 }
