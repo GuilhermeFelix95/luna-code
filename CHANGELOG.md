@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [0.1.1] - 2026-12-04
+
+### Melhorias e correções
+- **Ícone do instalador Windows**: `LunaCode-Setup` agora usa o ícone oficial da Luna (`luna.ico`).
+- **Isolamento Dev vs Release**: builds de desenvolvimento usam pipe `dev`, banco `luna-dev.db`, preferências `luna-code-dev/prefs.json` e exibem o badge/título `DEV` para rodar lado a lado com a versão instalada.
+- **CI multiplataforma**: corrigidos avisos do `clippy` nos stubs não-Windows do `computer use`.
+
 ## [0.1.0] - 2026-12-04
 
 ### Recursos principais
