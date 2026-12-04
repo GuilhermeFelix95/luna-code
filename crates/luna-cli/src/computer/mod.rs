@@ -1,8 +1,10 @@
 //! Subcomando `luna computer` e servidor MCP `luna mcp`.
 
 pub mod mcp;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub mod png;
 pub mod skill;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub mod types;
 #[cfg(windows)]
 pub mod win32;
@@ -14,6 +16,7 @@ use std::process::ExitCode;
 use types::{MouseBtn, ScrollDir};
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 mod win32 {
     use super::types::*;
     use std::path::Path;
