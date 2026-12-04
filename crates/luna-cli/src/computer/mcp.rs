@@ -1,14 +1,15 @@
 //! Servidor MCP stdio (JSON-RPC 2.0) expondo as ferramentas do `luna computer`.
 
-use super::exec_command;
+use super::{exec_command, is_computer_use_enabled};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
-pub fn run() -> Result<ExitCode, String> {
+pub async fn run() -> Result<ExitCode, String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut ipc_client: Option<luna_ipc::Client> = None;
 
     for line in stdin.lock().lines() {
         let line = line.map_err(|e| format!("ler stdin MCP: {e}"))?;
@@ -33,7 +34,7 @@ pub fn run() -> Result<ExitCode, String> {
             "tools/call" => {
                 let name = req["params"]["name"].as_str().unwrap_or("");
                 let args = &req["params"]["arguments"];
-                Some(call_tool(name, args))
+                Some(call_tool(&mut ipc_client, name, args).await)
             }
             _ => Some(json!({})),
         };
@@ -47,10 +48,14 @@ pub fn run() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn call_tool(name: &str, args: &Value) -> Value {
+async fn call_tool(ipc_client: &mut Option<luna_ipc::Client>, name: &str, args: &Value) -> Value {
     let sub = name.strip_prefix("computer_").unwrap_or(name).replace('_', "-");
-    let cli_args = json_to_cli_args(&sub, args);
-    match exec_command(&sub, &cli_args) {
+    let mut cli_args = json_to_cli_args(&sub, args);
+    if !cli_args.iter().any(|a| a == "--via-skill") {
+        cli_args.push("--via-skill".into());
+    }
+    let res = exec_with_cached_daemon(ipc_client, &sub, &cli_args).await;
+    match res {
         Ok(val) => json!({
             "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }]
         }),
@@ -61,7 +66,43 @@ fn call_tool(name: &str, args: &Value) -> Value {
     }
 }
 
-fn json_to_cli_args(sub: &str, v: &Value) -> Vec<String> {
+async fn exec_with_cached_daemon(
+    ipc_client: &mut Option<luna_ipc::Client>,
+    cmd: &str,
+    args: &[String],
+) -> Result<Value, String> {
+    if !args.iter().any(|a| a == "--via-skill") && !is_computer_use_enabled() {
+        return Err(
+            "Computer Use esta desligado nas Configuracoes. Ative em Configuracoes > Computer Use ou chame via /luna-computer."
+                .into(),
+        );
+    }
+    if ipc_client.is_none()
+        && let Ok(ep) = crate::connect::endpoint()
+        && let Ok((client, _notifs)) = luna_ipc::Client::connect(&ep).await
+    {
+        *ipc_client = Some(client);
+    }
+    if let Some(client) = ipc_client.as_ref() {
+        match client.computer_exec(cmd, args.to_vec()).await {
+            Ok(val) => return Ok(val),
+            Err(luna_ipc::client::CallError::Rpc(e)) => return Err(e.message),
+            Err(_) => {
+                *ipc_client = None;
+                if let Ok(ep) = crate::connect::endpoint()
+                    && let Ok((client, _notifs)) = luna_ipc::Client::connect(&ep).await
+                {
+                    let res = client.computer_exec(cmd, args.to_vec()).await.map_err(|e| e.to_string());
+                    *ipc_client = Some(client);
+                    return res;
+                }
+            }
+        }
+    }
+    exec_command(cmd, args)
+}
+
+pub(crate) fn json_to_cli_args(sub: &str, v: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let Some(obj) = v.as_object() else { return out };
     if sub == "launch-app"

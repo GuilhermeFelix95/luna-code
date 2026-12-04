@@ -35,6 +35,7 @@ pub mod method {
     pub const PERMISSION_RULE_CREATE: &str = "permission_rule.create";
     pub const PERMISSION_RULE_DELETE: &str = "permission_rule.delete";
     pub const STATE_SUBSCRIBE: &str = "state.subscribe";
+    pub const COMPUTER_EXEC: &str = "computer.exec";
 }
 
 /// Nomes das notificacoes (daemon -> cliente, sem `id`).
@@ -44,6 +45,7 @@ pub mod notification {
     pub const EVENTS_LAGGED: &str = "events.lagged";
     pub const WORKSPACE_CHANGED: &str = "workspace.changed";
     pub const SESSION_CHANGED: &str = "session.changed";
+    pub const COMPUTER_CONTROL: &str = "computer.control";
 }
 
 /// Codigos de erro JSON-RPC (padrao e do Luna).
@@ -124,6 +126,23 @@ pub struct SessionTransferParams {
     pub effort: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComputerExecParams {
+    pub cmd: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComputerExecResult {
+    pub result: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerControlNotification {
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

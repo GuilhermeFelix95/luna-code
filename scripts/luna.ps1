@@ -11,6 +11,22 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+
+# Se o primeiro argumento for um subcomando da CLI (`computer`, `mcp`, `status`, etc.),
+# encaminha direto para `luna.exe` sem tentar abrir a janela da GUI.
+$cliSubcommands = @('computer', 'mcp', 'status', 'shutdown', 'daemon', 'run', '--version', '-V', '--help', '-h')
+if ($args.Count -gt 0 -and ($cliSubcommands -contains [string]$args[0])) {
+    $cliDebug = Join-Path $repo 'target\debug\luna.exe'
+    $cliRelease = Join-Path $repo 'target\release\luna.exe'
+    $cliExe = if (Test-Path $cliDebug) { $cliDebug } elseif (Test-Path $cliRelease) { $cliRelease } else { $null }
+    if (-not $cliExe) {
+        Write-Host 'luna.exe nao encontrado. Rode `cargo build -p luna-cli` primeiro.' -ForegroundColor Red
+        exit 1
+    }
+    & $cliExe @args
+    exit $LASTEXITCODE
+}
+
 $profileDir = if ($Release) { 'release' } else { 'debug' }
 $app = Join-Path $repo "target\$profileDir\luna-app.exe"
 

@@ -7,8 +7,35 @@ pub fn write_bgra_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Resu
     let bytes = encode_bgra_png(width, height, bgra)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("criar pasta do screenshot: {e}"))?;
+        prune_old_screenshots(parent, 50);
     }
     fs::write(path, bytes).map_err(|e| format!("gravar screenshot: {e}"))
+}
+
+fn prune_old_screenshots(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("png") {
+                return None;
+            }
+            let name = p.file_name()?.to_str()?;
+            if !name.starts_with("shot-") {
+                return None;
+            }
+            let mtime = e.metadata().ok()?.modified().ok()?;
+            Some((mtime, p))
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, old) in files.into_iter().skip(keep) {
+        let _ = fs::remove_file(old);
+    }
 }
 
 pub fn encode_bgra_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {

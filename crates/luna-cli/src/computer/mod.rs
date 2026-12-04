@@ -34,10 +34,10 @@ mod win32 {
     pub fn set_value(_: &str, _: Option<u64>, _: Option<usize>, _: usize, _: &str) -> Result<(), String> { Err("luna computer suportado apenas no Windows".into()) }
     pub fn press_key(_: Option<&str>, _: Option<u64>, _: Option<usize>, _: &str) -> Result<(), String> { Err("luna computer suportado apenas no Windows".into()) }
     pub fn hotkey(_: Option<&str>, _: Option<u64>, _: Option<usize>, _: &str) -> Result<(), String> { Err("luna computer suportado apenas no Windows".into()) }
-    pub fn wait_for(_: &str, _: Option<u64>, _: Option<usize>, _: Option<&str>, _: Option<&str>, _: Option<&str>, _: u64) -> Result<Snapshot, String> { Err("luna computer suportado apenas no Windows".into()) }
+    pub fn wait_for(_: Option<&str>, _: Option<u64>, _: Option<usize>, _: Option<&str>, _: Option<&str>, _: Option<&str>, _: Option<usize>, _: u64) -> Result<Snapshot, String> { Err("luna computer suportado apenas no Windows".into()) }
 }
 
-pub fn run(args: Vec<String>) -> Result<ExitCode, String> {
+pub async fn run(args: Vec<String>) -> Result<ExitCode, String> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return Ok(ExitCode::SUCCESS);
@@ -45,7 +45,12 @@ pub fn run(args: Vec<String>) -> Result<ExitCode, String> {
     let json_out = args.iter().any(|a| a == "--json");
     let cmd = args[0].as_str();
     let rest = &args[1..];
-    match exec_command(cmd, rest) {
+    let res = if matches!(cmd, "capabilities" | "install-skill") {
+        exec_command(cmd, rest)
+    } else {
+        exec_with_daemon_fallback(cmd, rest).await
+    };
+    match res {
         Ok(val) => {
             if json_out {
                 println!("{}", json!({ "ok": true, "result": val }));
@@ -63,6 +68,23 @@ pub fn run(args: Vec<String>) -> Result<ExitCode, String> {
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+/// Tenta executar no daemon `luna` (sessão interativa fora de sandbox); se o daemon não estiver
+/// rodando, executa localmente no processo atual.
+pub async fn exec_with_daemon_fallback(cmd: &str, args: &[String]) -> Result<Value, String> {
+    if !has_flag(args, "--via-skill") && !is_computer_use_enabled() {
+        return Err(
+            "Computer Use esta desligado nas Configuracoes. Ative em Configuracoes > Computer Use ou chame via /luna-computer."
+                .into(),
+        );
+    }
+    if let Ok(ep) = crate::connect::endpoint()
+        && let Ok((client, _notifs)) = luna_ipc::Client::connect(&ep).await
+    {
+        return client.computer_exec(cmd, args.to_vec()).await.map_err(|e| e.to_string());
+    }
+    exec_command(cmd, args)
 }
 
 pub fn exec_command(cmd: &str, args: &[String]) -> Result<Value, String> {
@@ -186,7 +208,11 @@ pub fn exec_command(cmd: &str, args: &[String]) -> Result<Value, String> {
         "type-text" => {
             let text = read_text_arg(args, "--text", "--text-stdin")?;
             let el_ix = flag_usize(args, "--element-index")?;
-            win32::type_text(app.as_deref(), win_id, win_ix, el_ix, &text)?;
+            if has_flag(args, "--via-paste") {
+                win32::paste_text(app.as_deref(), win_id, win_ix, &text)?;
+            } else {
+                win32::type_text(app.as_deref(), win_id, win_ix, el_ix, &text)?;
+            }
             after_action(app.as_deref(), win_id, win_ix, !no_shot)
         }
         "paste-text" => {
@@ -212,16 +238,62 @@ pub fn exec_command(cmd: &str, args: &[String]) -> Result<Value, String> {
             after_action(app.as_deref(), win_id, win_ix, !no_shot)
         }
         "wait" => {
-            let a = app.ok_or_else(|| "faltou --app".to_string())?;
             let text = flag_str(args, "--text");
             let enabled = flag_str(args, "--enabled");
             let wtitle = flag_str(args, "--window-title");
-            if text.is_none() && enabled.is_none() && wtitle.is_none() {
-                return Err("informe --text, --enabled ou --window-title".into());
+            let min_el = flag_usize(args, "--min-elements")?;
+            if text.is_none() && enabled.is_none() && wtitle.is_none() && min_el.is_none() {
+                return Err("informe --text, --enabled, --window-title ou --min-elements".into());
+            }
+            if app.is_none() && wtitle.is_none() {
+                return Err("faltou --app".into());
             }
             let timeout = flag_u64(args, "--timeout")?.unwrap_or(10_000);
-            let snap = win32::wait_for(&a, win_id, win_ix, text.as_deref(), enabled.as_deref(), wtitle.as_deref(), timeout)?;
+            let snap = win32::wait_for(
+                app.as_deref(),
+                win_id,
+                win_ix,
+                text.as_deref(),
+                enabled.as_deref(),
+                wtitle.as_deref(),
+                min_el,
+                timeout,
+            )?;
             Ok(serde_json::to_value(snap).map_err(|e| e.to_string())?)
+        }
+        "batch" => {
+            let raw = read_text_arg(args, "--steps", "--steps-stdin")?;
+            let steps: Vec<Value> = serde_json::from_str(&raw).map_err(|e| format!("JSON invalido em --steps: {e}"))?;
+            let mut results = Vec::with_capacity(steps.len());
+            let total = steps.len();
+            for (idx, step) in steps.iter().enumerate() {
+                let sub = step["cmd"].as_str().ok_or_else(|| format!("passo {idx} sem campo 'cmd'"))?;
+                if sub == "batch" {
+                    return Err("batch aninhado nao permitido".into());
+                }
+                let mut step_args = Vec::new();
+                if via_skill {
+                    step_args.push("--via-skill".into());
+                }
+                if let Some(arr) = step.get("args").and_then(Value::as_array) {
+                    for a in arr {
+                        if let Some(s) = a.as_str() {
+                            step_args.push(s.to_string());
+                        }
+                    }
+                } else {
+                    step_args.extend(mcp::json_to_cli_args(sub, step));
+                }
+                // Evita gerar screenshots intermediarios em sequencias multi-passo, a menos que solicitado.
+                let is_last = idx + 1 == total;
+                let explicit_shot = step.get("screenshot").and_then(Value::as_bool) == Some(true);
+                if !is_last && !explicit_shot && !step_args.iter().any(|a| a == "--no-screenshot") {
+                    step_args.push("--no-screenshot".into());
+                }
+                let res = exec_command(sub, &step_args)?;
+                results.push(json!({ "step": idx, "cmd": sub, "result": res }));
+            }
+            Ok(json!({ "results": results }))
         }
         other => Err(format!("subcomando desconhecido: {other}")),
     }
@@ -285,7 +357,7 @@ fn first_positional(args: &[String]) -> Option<String> {
             continue;
         }
         if a.starts_with("--") {
-            if !matches!(a.as_str(), "--json" | "--no-screenshot" | "--desktop" | "--double" | "--background" | "--force" | "--text-stdin" | "--value-stdin" | "--via-skill" | "--enabled" | "--disabled") {
+            if !matches!(a.as_str(), "--json" | "--no-screenshot" | "--desktop" | "--double" | "--background" | "--force" | "--text-stdin" | "--value-stdin" | "--steps-stdin" | "--via-skill" | "--via-paste" | "--enabled" | "--disabled") {
                 skip_next = true;
             }
             continue;
@@ -328,6 +400,6 @@ fn print_help() {
         "luna computer <comando> [opcoes] [--json]\n\n\
          Comandos:\n  capabilities | install-skill | list-apps | list-windows | launch-app | close-app\n  \
          get-app-state | screenshot | click | move-mouse | drag | scroll\n  \
-         type-text | paste-text | set-value | press-key | hotkey | wait"
+         type-text | paste-text | set-value | press-key | hotkey | wait | batch"
     );
 }

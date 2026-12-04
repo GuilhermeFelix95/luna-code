@@ -10,7 +10,7 @@ use crate::{
 use luna_adapters::{Adapter, Error as AdapterError};
 use luna_protocol::{
     api::{
-        error_code, HelloParams, HelloResult, HistorySearchParams, HistorySearchResult, ModelInfo, ModelsListParams,
+        error_code, ComputerExecParams, ComputerExecResult, HelloParams, HelloResult, HistorySearchParams, HistorySearchResult, ModelInfo, ModelsListParams,
         ModelsListResult, PermissionRespondParams, PermissionRuleCreateParams, PermissionRuleDeleteParams,
         PermissionRuleInfo, PermissionRuleListParams, PermissionRuleListResult, PermissionRuleResult, QuestionRespondParams,
         SessionCleared, SessionCreateParams, SessionCreated, SessionInfo, SessionListParams, SessionListResult, SessionPromptParams,
@@ -36,6 +36,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 pub(crate) enum StateChange {
     Workspace { kind: &'static str, workspace_id: String },
     Session { kind: &'static str, session_id: String, workspace_id: String },
+    ComputerControl { active: bool },
 }
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -62,6 +63,8 @@ struct WorkspaceStore {
     active_id: Option<String>,
 }
 
+pub type ComputerHandler = Arc<dyn Fn(&str, &[String]) -> Result<serde_json::Value, String> + Send + Sync>;
+
 pub struct Core {
     factory: Arc<dyn AdapterFactory>,
     config: CoreConfig,
@@ -70,6 +73,10 @@ pub struct Core {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     models_cache: Mutex<HashMap<String, (Vec<ModelInfo>, i64)>>,
     models_refreshing: Mutex<HashSet<String>>,
+    computer_handler: Mutex<Option<ComputerHandler>>,
+    computer_active_count: Arc<std::sync::atomic::AtomicUsize>,
+    computer_idle_seq: Arc<AtomicU64>,
+    computer_overlay_on: Arc<std::sync::atomic::AtomicBool>,
     next_ws_id: AtomicU64,
     next_session_id: AtomicU64,
     next_rule_id: AtomicU64,
@@ -230,6 +237,10 @@ impl Core {
             sessions: Mutex::new(sessions_map),
             models_cache: Mutex::new(cached_models),
             models_refreshing: Mutex::default(),
+            computer_handler: Mutex::new(None),
+            computer_active_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            computer_idle_seq: Arc::new(AtomicU64::new(0)),
+            computer_overlay_on: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             next_ws_id: AtomicU64::new(loaded.max_workspace_num + 1),
             next_session_id: AtomicU64::new(loaded.max_session_num + 1),
             next_rule_id: AtomicU64::new(loaded.max_rule_num + 1),
@@ -1174,6 +1185,51 @@ impl Core {
         })
         .await?;
         Ok(resumed(&new_session, Some(old.id.clone())))
+    }
+
+    pub fn set_computer_handler(&self, handler: ComputerHandler) {
+        *self.computer_handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+
+    pub async fn exec_computer(&self, p: ComputerExecParams) -> Result<ComputerExecResult, RpcFailure> {
+        let handler = self
+            .computer_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| RpcFailure::adapter_failed("computer use nao registrado no daemon", vec![]))?;
+        let track_overlay = !matches!(p.cmd.as_str(), "capabilities" | "install-skill");
+        if track_overlay {
+            self.computer_idle_seq.fetch_add(1, Ordering::SeqCst);
+            self.computer_active_count.fetch_add(1, Ordering::SeqCst);
+            if !self.computer_overlay_on.swap(true, Ordering::SeqCst) {
+                let _ = self.state_tx.send(StateChange::ComputerControl { active: true });
+            }
+        }
+        let outcome = tokio::task::spawn_blocking(move || handler(&p.cmd, &p.args)).await;
+        if track_overlay {
+            let prev = self.computer_active_count.fetch_sub(1, Ordering::SeqCst);
+            if prev == 1 {
+                let seq = self.computer_idle_seq.load(Ordering::SeqCst);
+                let active_count = self.computer_active_count.clone();
+                let idle_seq = self.computer_idle_seq.clone();
+                let overlay_on = self.computer_overlay_on.clone();
+                let state_tx = self.state_tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    if active_count.load(Ordering::SeqCst) == 0
+                        && idle_seq.load(Ordering::SeqCst) == seq
+                        && overlay_on.swap(false, Ordering::SeqCst)
+                    {
+                        let _ = state_tx.send(StateChange::ComputerControl { active: false });
+                    }
+                });
+            }
+        }
+        let res = outcome
+            .map_err(|e| RpcFailure::adapter_failed(format!("falha na tarefa computer: {e}"), vec![]))?
+            .map_err(|e| RpcFailure::adapter_failed(e, vec![]))?;
+        Ok(ComputerExecResult { result: res })
     }
 
     pub fn list_permission_rules(&self, p: PermissionRuleListParams) -> Result<PermissionRuleListResult, RpcFailure> {

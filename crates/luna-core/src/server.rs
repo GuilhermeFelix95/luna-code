@@ -10,7 +10,7 @@ use crate::{
 use luna_ipc::{framing, Connection, Listener};
 use luna_protocol::{
     api::{
-        error_code, method, notification, EventNotification, EventsLaggedNotification, HelloParams, HistorySearchParams,
+        error_code, method, notification, ComputerExecParams, EventNotification, EventsLaggedNotification, HelloParams, HistorySearchParams,
         ModelsListParams, OkResult, PermissionRespondParams, PermissionRuleCreateParams, PermissionRuleDeleteParams,
         PermissionRuleListParams, QuestionRespondParams, SessionChangedNotification, SessionClosedNotification,
         SessionCreateParams, SessionIdParams, SessionListParams, SessionPromptParams, SessionRenameParams,
@@ -243,6 +243,7 @@ async fn call(core: &Arc<Core>, writer: &Writer, subscriptions: &Subscriptions, 
         }
         method::SESSION_CLEAR => json_of(core.clear_session(&parse::<SessionIdParams>(params)?.session_id).await?)?,
         method::SESSION_TRANSFER => json_of(core.transfer_session(parse::<SessionTransferParams>(params)?).await?)?,
+        method::COMPUTER_EXEC => json_of(core.exec_computer(parse::<ComputerExecParams>(params)?).await?)?,
         method::PERMISSION_RESPOND => {
             core.respond_permission(parse::<PermissionRespondParams>(params)?).await?;
             json_of(OkResult::yes())?
@@ -315,6 +316,16 @@ fn spawn_state_forwarder(core: Arc<Core>, writer: Writer) -> JoinHandle<()> {
                         "jsonrpc": "2.0",
                         "method": notification::SESSION_CHANGED,
                         "params": SessionChangedNotification { kind: kind.to_string(), session_id, workspace_id }
+                    });
+                    if send(&writer, &note).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(StateChange::ComputerControl { active }) => {
+                    let note = json!({
+                        "jsonrpc": "2.0",
+                        "method": notification::COMPUTER_CONTROL,
+                        "params": luna_protocol::api::ComputerControlNotification { active }
                     });
                     if send(&writer, &note).await.is_err() {
                         break;

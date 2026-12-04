@@ -248,9 +248,9 @@ impl Adapter for CodexAdapter {
     }
 
     async fn set_permission_mode(&mut self, mode: &str) -> Result<()> {
-        self.opts.approval_policy = match mode {
-            "ask" => "on-request".into(),
-            "allow_all" => "never".into(),
+        (self.opts.approval_policy, self.opts.sandbox) = match mode {
+            "ask" => ("on-request".into(), "workspace-write".into()),
+            "allow_all" => ("never".into(), "danger-full-access".into()),
             other => return Err(Error::Unsupported(format!("modo de permissao invalido: {other}"))),
         };
         Ok(())

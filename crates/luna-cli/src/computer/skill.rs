@@ -43,13 +43,15 @@ luna computer paste-text [--app <app>] --text "texto" --via-skill --json
 luna computer set-value --app <app> --element-index <n> --value "texto" --via-skill --json
 luna computer press-key [--app <app>] --key Return --via-skill --json
 luna computer hotkey [--app <app>] --key Ctrl+S --via-skill --json
-luna computer wait --app <app> (--text "Salvo" | --enabled "Continuar" | --window-title "Salvar") [--timeout 10000] --via-skill --json
+luna computer wait [--app <app>] (--text "Salvo" | --enabled "Continuar" | --window-title "Salvar") [--min-elements 15] [--timeout 10000] --via-skill --json
+luna computer batch --steps-stdin --via-skill --json < steps.json
 ```
 
 ## Dicas
 
 - Sempre leia `result.treeText` em `get-app-state` para obter os indices atualizados dos elementos.
 - Para apps sem arvore UIA (ex.: canvas/GPUI/jogos), use `screenshot` para ler as coordenadas e aja com `--x` e `--y`.
+- Prefira `batch --steps-stdin` (via pipe/stdin no PowerShell para evitar erros de aspas em JSON) ao encadear cliques, digitação e leitura final.
 - Prefira `--no-screenshot` quando nao precisar da imagem para acelerar acoes em sequencia.
 "#
     )

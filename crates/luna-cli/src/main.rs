@@ -34,8 +34,8 @@ async fn main() -> ExitCode {
         Some("status") => status().await,
         Some("shutdown") => shutdown().await,
         Some("run") => run::run(args.collect()).await,
-        Some("computer") => computer::run(args.collect()),
-        Some("mcp") => computer::mcp::run(),
+        Some("computer") => computer::run(args.collect()).await,
+        Some("mcp") => computer::mcp::run().await,
         _ => return usage(),
     };
     match result {
@@ -67,6 +67,7 @@ async fn daemon() -> Result<ExitCode, String> {
     let listener = Listener::bind(&endpoint).map_err(|e| format!("nao consegui iniciar o daemon: {e}"))?;
     eprintln!("luna daemon: pid {} ouvindo em {}", std::process::id(), endpoint.as_str());
     let core = Core::with_config(DefaultFactory, CoreConfig { db_path: db_path(), ..CoreConfig::default() });
+    core.set_computer_handler(std::sync::Arc::new(computer::exec_command));
     let on_signal = core.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {

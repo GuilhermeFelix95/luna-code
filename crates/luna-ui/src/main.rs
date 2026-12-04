@@ -9,6 +9,7 @@ mod changes;
 mod chat_scroll;
 mod command_card;
 mod command_card_view;
+mod computer_overlay;
 mod diff_view;
 mod file_editor;
 mod files;
@@ -164,6 +165,7 @@ struct LunaApp {
     expanded_changes: HashSet<String>,
     changes_card_expanded: Option<bool>,
     expanded_tool_groups: HashSet<String>,
+    copied_msg: Rc<RefCell<Option<(String, Instant)>>>,
     quotas: Vec<CliQuota>,
     quotas_loading: bool,
     /// Último momento em que todas as CLIs foram consultadas sem falha (base de "atualizado há").
@@ -183,6 +185,7 @@ struct LunaApp {
     cmd: UnboundedSender<BridgeCmd>,
     focus: FocusHandle,
     beam_epoch: std::time::Instant,
+    computer_overlay: computer_overlay::OverlayController,
 }
 
 impl LunaApp {
@@ -355,6 +358,7 @@ impl LunaApp {
             expanded_changes: HashSet::new(),
             changes_card_expanded: None,
             expanded_tool_groups: HashSet::new(),
+            copied_msg: Rc::new(RefCell::new(None)),
             quotas: Vec::new(),
             quotas_loading: false,
             quotas_updated_at: None,
@@ -371,6 +375,7 @@ impl LunaApp {
             cmd,
             focus: cx.focus_handle(),
             beam_epoch: std::time::Instant::now(),
+            computer_overlay: computer_overlay::OverlayController::new(),
         }
     }
 
@@ -951,6 +956,19 @@ impl LunaApp {
                 cx.notify();
             }
             BridgeMsg::EventsLagged => {}
+            BridgeMsg::ComputerControl { active } => {
+                let rgb = self
+                    .state
+                    .borrow()
+                    .selected()
+                    .map(|s| match s.info.cli.as_str() {
+                        "claude" => 0xD97757,
+                        "codex" => 0x10A37F,
+                        _ => 0xCBD5E1,
+                    })
+                    .unwrap_or(0x10A37F);
+                self.computer_overlay.set_active(active, rgb);
+            }
             BridgeMsg::QuestionRespondFailed { session_id, id, error } => {
                 self.question_states.borrow_mut().destrava_envio(&session_id, &chave_da_pergunta(&id));
                 self.state.borrow_mut().banner_error = Some(error);
@@ -1293,17 +1311,78 @@ fn btn_ghost(id: &'static str, label: &str, danger: bool, p: Palette) -> gpui::S
         .child(label.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn wrap_copyable_message(
+    idx: usize,
+    item: &ChatItem,
+    align_right: bool,
+    lang: Lang,
+    copied_msg: Rc<RefCell<Option<(String, Instant)>>>,
+    body: gpui::Div,
+    p: Palette,
+    cx: &mut Context<LunaApp>,
+) -> gpui::AnyElement {
+    let is_copied = copied_msg
+        .borrow()
+        .as_ref()
+        .is_some_and(|(id, ts)| id == &item.id && ts.elapsed() < Duration::from_secs(2));
+    let label = match (is_copied, lang) {
+        (true, Lang::PtBr) => "Copiado ✓",
+        (true, Lang::En) => "Copied ✓",
+        (false, Lang::PtBr) => "Copiar",
+        (false, Lang::En) => "Copy",
+    };
+    let text_to_copy = item.text.clone();
+    let item_id = item.id.clone();
+    let copy_btn = div()
+        .id(("copy-msg", idx))
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(5.))
+        .text_size(px(11.))
+        .text_color(if is_copied { p.status_idle } else { p.text_subtle })
+        .cursor_pointer()
+        .when(!is_copied, |d| d.opacity(0.).group_hover("msg_hover", |s| s.opacity(1.)))
+        .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
+        .on_click(cx.listener(move |_, _, _, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text_to_copy.clone()));
+            *copied_msg.borrow_mut() = Some((item_id.clone(), Instant::now()));
+            cx.notify();
+        }))
+        .child(label);
+
+    div()
+        .id(("msg-wrap", idx))
+        .group("msg_hover")
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .when(align_right, |d| d.items_end())
+        .when(!align_right, |d| d.items_start())
+        .child(body)
+        .when(!item.text.trim().is_empty(), |d| d.child(copy_btn))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_chat_item(
     idx: usize,
     item: &ChatItem,
     streaming: bool,
     lang: Lang,
     state: Rc<RefCell<AppState>>,
+    copied_msg: Rc<RefCell<Option<(String, Instant)>>>,
     (p, chat_max_w): (Palette, f32),
     cx: &mut Context<LunaApp>,
 ) -> gpui::AnyElement {
     let row = match &item.kind {
-        ItemKind::User => div().flex().justify_end().child(
+        ItemKind::User => wrap_copyable_message(
+            idx,
+            item,
+            true,
+            lang,
+            copied_msg,
             div()
                 .max_w(px(560.))
                 .px_3()
@@ -1313,27 +1392,47 @@ fn render_chat_item(
                 .text_color(p.text_primary)
                 .text_sm()
                 .child(item.text.clone()),
+            p,
+            cx,
         ),
-        ItemKind::Assistant => markdown::render_markdown(&item.text, p, chat_max_w),
-        ItemKind::System => div()
-            .px_3()
-            .py_2()
-            .rounded(px(7.))
-            .bg(p.bg_surface)
-            .border_1()
-            .border_color(p.perm_border)
-            .text_color(p.allow_all_text)
-            .text_xs()
-            .child(item.text.clone()),
+        ItemKind::Assistant => wrap_copyable_message(
+            idx,
+            item,
+            false,
+            lang,
+            copied_msg,
+            markdown::render_markdown(&item.text, p, chat_max_w),
+            p,
+            cx,
+        ),
+        ItemKind::System => wrap_copyable_message(
+            idx,
+            item,
+            false,
+            lang,
+            copied_msg,
+            div()
+                .px_3()
+                .py_2()
+                .rounded(px(7.))
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.perm_border)
+                .text_color(p.allow_all_text)
+                .text_xs()
+                .child(item.text.clone()),
+            p,
+            cx,
+        ),
         ItemKind::Reasoning => {
             if item.text.trim().is_empty() && !streaming {
                 return div().into_any_element();
             }
-            render_reasoning_row(idx, item, streaming, lang, state, p, cx)
+            render_reasoning_row(idx, item, streaming, lang, state, p, cx).into_any_element()
         }
         ItemKind::Tool { name, status } => {
             let body = if item.text.is_empty() { item.detail.clone() } else { item.text.clone() };
-            render_compact_row(idx, name, &item.detail, status, status == "completed", item.expanded, &body, state, p, cx)
+            render_compact_row(idx, name, &item.detail, status, status == "completed", item.expanded, &body, state, p, cx).into_any_element()
         }
     };
 
@@ -2851,7 +2950,16 @@ impl LunaApp {
                         Some(c) => div()
                             .w_full()
                             .py_1p5()
-                            .child(command_card_view::render_bolha_comando(&c, p))
+                            .child(wrap_copyable_message(
+                                idx,
+                                &it,
+                                true,
+                                this.prefs.lang,
+                                this.copied_msg.clone(),
+                                command_card_view::render_bolha_comando(&c, p),
+                                p,
+                                cx,
+                            ))
                             .into_any_element(),
                         None => render_chat_item(
                             idx,
@@ -2859,6 +2967,7 @@ impl LunaApp {
                             streaming,
                             this.prefs.lang,
                             this.state.clone(),
+                            this.copied_msg.clone(),
                             (p, chat_max_w),
                             cx,
                         ),

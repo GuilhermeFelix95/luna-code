@@ -85,6 +85,7 @@ pub enum ServerMessage {
     Event(EventNotification),
     SessionClosed(SessionClosedNotification),
     EventsLagged(EventsLaggedNotification),
+    ComputerControl(ComputerControlNotification),
     /// Notificacao desconhecida (de um daemon mais novo): ignore.
     Unknown(Notification),
 }
@@ -98,6 +99,7 @@ impl Notification {
             notification::EVENT => de(&self.params).map(ServerMessage::Event),
             notification::SESSION_CLOSED => de(&self.params).map(ServerMessage::SessionClosed),
             notification::EVENTS_LAGGED => de(&self.params).map(ServerMessage::EventsLagged),
+            notification::COMPUTER_CONTROL => de(&self.params).map(ServerMessage::ComputerControl),
             _ => None,
         };
         parsed.unwrap_or(ServerMessage::Unknown(self))
@@ -224,6 +226,13 @@ impl Client {
 
     pub async fn session_transfer(&self, params: SessionTransferParams) -> Result<SessionResumed, CallError> {
         self.call(method::SESSION_TRANSFER, &params).await
+    }
+
+    pub async fn computer_exec(&self, cmd: &str, args: Vec<String>) -> Result<serde_json::Value, CallError> {
+        let res: ComputerExecResult = self
+            .call(method::COMPUTER_EXEC, &ComputerExecParams { cmd: cmd.to_string(), args })
+            .await?;
+        Ok(res.result)
     }
 
     pub async fn models_list(&self, cli: &str, cwd: Option<&str>, refresh: bool) -> Result<Vec<ModelInfo>, CallError> {

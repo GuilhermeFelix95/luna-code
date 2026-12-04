@@ -91,6 +91,7 @@ impl AdapterFactory for DefaultFactory {
                 xo.effort = opts.effort.clone();
                 if allow_all {
                     xo.approval_policy = "never".into();
+                    xo.sandbox = "danger-full-access".into();
                 }
                 CodexAdapter::spawn(xo).map(|(a, rx)| (AnyAdapter::from(a), rx)).map_err(FactoryError::Adapter)
             }

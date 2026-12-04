@@ -190,7 +190,7 @@ pub async fn run(args: Vec<String>) -> Result<ExitCode, String> {
                         outcome = Err("o cliente ficou para tras e perdeu eventos".into());
                         break;
                     }
-                    ServerMessage::Unknown(_) => {}
+                    ServerMessage::ComputerControl(_) | ServerMessage::Unknown(_) => {}
                 }
             }
             _ = &mut deadline => {

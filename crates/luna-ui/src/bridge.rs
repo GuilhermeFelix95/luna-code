@@ -112,6 +112,9 @@ pub enum BridgeMsg {
         error: String,
     },
     EventsLagged,
+    ComputerControl {
+        active: bool,
+    },
     /// `question.respond` falhou: destrava o envio da pergunta (respostas mantidas) e mostra o erro no banner.
     QuestionRespondFailed {
         session_id: String,
@@ -220,6 +223,8 @@ async fn run_bridge(mut cmds: mpsc::UnboundedReceiver<BridgeCmd>, ui: async_chan
         }
     };
 
+    let _ = client.state_subscribe().await;
+
     let ws_list = client.workspace_list(false).await.unwrap_or(luna_protocol::api::WorkspaceListResult {
         workspaces: Vec::new(),
         active_workspace_id: None,
@@ -262,6 +267,9 @@ async fn run_bridge(mut cmds: mpsc::UnboundedReceiver<BridgeCmd>, ui: async_chan
                     ServerMessage::EventsLagged(l) => {
                         let _ = client.events_subscribe(&l.session_id, l.last_seq).await;
                         let _ = ui.send(BridgeMsg::EventsLagged).await;
+                    }
+                    ServerMessage::ComputerControl(c) => {
+                        let _ = ui.send(BridgeMsg::ComputerControl { active: c.active }).await;
                     }
                     ServerMessage::Unknown(_) => {}
                 }
