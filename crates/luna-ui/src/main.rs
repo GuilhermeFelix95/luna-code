@@ -34,6 +34,7 @@ mod prefs;
 mod question_card;
 mod quotas;
 mod right_sidebar;
+mod selectable_text;
 mod slash_menu;
 mod slash_menu_view;
 mod state;
@@ -46,6 +47,7 @@ mod text_layout;
 mod text_lines;
 mod tokens;
 mod updater;
+mod visuals;
 
 use anim::SlideAnim;
 use bridge::{spawn_bridge, BridgeCmd, BridgeMsg, CLIS};
@@ -88,7 +90,7 @@ use text_input::{BlankChanged, NavEvent, SubmitEvent, TextChanged, TextInput};
 use tokens::{sombra_card, Palette, ThemeMode};
 use tokio::sync::mpsc::UnboundedSender;
 
-actions!(luna_app, [OpenSearch, CloseModal, ToggleSidebar, SaveFile]);
+actions!(luna_app, [OpenSearch, CloseModal, ToggleSidebar, SaveFile, CopySelection]);
 
 #[derive(Clone, PartialEq, Eq)]
 enum Modal {
@@ -169,6 +171,8 @@ struct LunaApp {
     changes_card_expanded: Option<bool>,
     expanded_tool_groups: HashSet<String>,
     copied_msg: Rc<RefCell<Option<(String, Instant)>>>,
+    text_selection: Rc<RefCell<selectable_text::TextSelection>>,
+    visual_cache: Rc<RefCell<visuals::VisualPreviewCache>>,
     quotas: Vec<CliQuota>,
     quotas_loading: bool,
     /// Último momento em que todas as CLIs foram consultadas sem falha (base de "atualizado há").
@@ -363,6 +367,8 @@ impl LunaApp {
             changes_card_expanded: None,
             expanded_tool_groups: HashSet::new(),
             copied_msg: Rc::new(RefCell::new(None)),
+            text_selection: Rc::new(RefCell::new(selectable_text::TextSelection::default())),
+            visual_cache: Rc::new(RefCell::new(visuals::VisualPreviewCache::default())),
             quotas: Vec::new(),
             quotas_loading: false,
             quotas_updated_at: None,
@@ -1383,7 +1389,7 @@ fn wrap_copyable_message(
     idx: usize,
     item: &ChatItem,
     align_right: bool,
-    lang: Lang,
+    _lang: Lang,
     copied_msg: Rc<RefCell<Option<(String, Instant)>>>,
     body: gpui::Div,
     p: Palette,
@@ -1393,30 +1399,26 @@ fn wrap_copyable_message(
         .borrow()
         .as_ref()
         .is_some_and(|(id, ts)| id == &item.id && ts.elapsed() < Duration::from_secs(2));
-    let label = match (is_copied, lang) {
-        (true, Lang::PtBr) => "Copiado ✓",
-        (true, Lang::En) => "Copied ✓",
-        (false, Lang::PtBr) => "Copiar",
-        (false, Lang::En) => "Copy",
-    };
     let text_to_copy = item.text.clone();
     let item_id = item.id.clone();
+    let copy_icon = if is_copied { "icons/check.svg" } else { "icons/copy.svg" };
+    let copy_color = if is_copied { p.status_idle } else { p.text_muted };
     let copy_btn = div()
         .id(("copy-msg", idx))
-        .px_1p5()
-        .py_0p5()
+        .size(px(24.))
         .rounded(px(5.))
-        .text_size(px(11.))
-        .text_color(if is_copied { p.status_idle } else { p.text_subtle })
+        .flex()
+        .items_center()
+        .justify_center()
         .cursor_pointer()
         .when(!is_copied, |d| d.opacity(0.).group_hover("msg_hover", |s| s.opacity(1.)))
-        .hover(move |s| s.bg(p.bg_surface).text_color(p.text_primary))
+        .hover(move |s| s.bg(p.bg_surface))
         .on_click(cx.listener(move |_, _, _, cx| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text_to_copy.clone()));
             *copied_msg.borrow_mut() = Some((item_id.clone(), Instant::now()));
             cx.notify();
         }))
-        .child(label);
+        .child(icon(copy_icon, px(13.), copy_color));
 
     div()
         .id(("msg-wrap", idx))
@@ -1440,6 +1442,8 @@ fn render_chat_item(
     lang: Lang,
     state: Rc<RefCell<AppState>>,
     copied_msg: Rc<RefCell<Option<(String, Instant)>>>,
+    text_sel: Rc<RefCell<selectable_text::TextSelection>>,
+    visual_cache: Rc<RefCell<visuals::VisualPreviewCache>>,
     (p, chat_max_w): (Palette, f32),
     cx: &mut Context<LunaApp>,
 ) -> gpui::AnyElement {
@@ -1458,20 +1462,44 @@ fn render_chat_item(
                 .bg(p.bg_surface_elevated)
                 .text_color(p.text_primary)
                 .text_sm()
-                .child(item.text.clone()),
+                .child(selectable_text::SelectableText::new(
+                    format!("msg-user-{}-{}", idx, item.id),
+                    item.text.clone(),
+                    vec![],
+                    text_sel,
+                    p.bg_selection,
+                )),
             p,
             cx,
         ),
-        ItemKind::Assistant => wrap_copyable_message(
-            idx,
-            item,
-            false,
-            lang,
-            copied_msg,
-            markdown::render_markdown(&item.text, p, chat_max_w),
-            p,
-            cx,
-        ),
+        ItemKind::Assistant => {
+            let (sid_opt, cwd_opt) = {
+                let st = state.borrow();
+                let sid = st.selected_session_id().map(str::to_string);
+                let cwd = st.active_workspace().map(|w| w.info.path.clone());
+                (sid, cwd)
+            };
+            let clean_md = visuals::strip_visual_directives(&item.text);
+            let mut body = markdown::render_markdown_selectable(
+                &format!("msg-asst-{}-{}", idx, item.id),
+                &clean_md,
+                p,
+                chat_max_w,
+                text_sel,
+            );
+            if let Some(vis_block) = visuals::render_visuals_block(
+                idx,
+                &item.text,
+                sid_opt.as_deref(),
+                cwd_opt.as_deref(),
+                &mut visual_cache.borrow_mut(),
+                p,
+                cx,
+            ) {
+                body = div().w_full().flex().flex_col().gap_2().child(body).child(vis_block);
+            }
+            wrap_copyable_message(idx, item, false, lang, copied_msg, body, p, cx)
+        }
         ItemKind::System => wrap_copyable_message(
             idx,
             item,
@@ -1487,7 +1515,13 @@ fn render_chat_item(
                 .border_color(p.perm_border)
                 .text_color(p.allow_all_text)
                 .text_xs()
-                .child(item.text.clone()),
+                .child(selectable_text::SelectableText::new(
+                    format!("msg-sys-{}-{}", idx, item.id),
+                    item.text.clone(),
+                    vec![],
+                    text_sel,
+                    p.bg_selection,
+                )),
             p,
             cx,
         ),
@@ -1732,6 +1766,12 @@ impl Render for LunaApp {
             .on_action(cx.listener(Self::close_overlays))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::on_save_file))
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
+                let txt = this.text_selection.borrow().selected_text.clone();
+                if !txt.is_empty() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(txt));
+                }
+            }))
             // Enter confirma o modal de descarte do Git (G2.25); o foco fica no root ao armar.
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "enter" && this.git_state.confirmacao.alvo().is_some() {
@@ -3059,6 +3099,8 @@ impl LunaApp {
                             this.prefs.lang,
                             this.state.clone(),
                             this.copied_msg.clone(),
+                            this.text_selection.clone(),
+                            this.visual_cache.clone(),
                             (p, chat_max_w),
                             cx,
                         ),
@@ -5203,6 +5245,7 @@ fn is_dev_mode() -> bool {
 fn main() {
     // AUMID e atalho do Menu Iniciar (P13): no Windows, em thread de fundo; fora dele não faz nada.
     notify::inicia_registro();
+    visuals::install_skill_async();
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let cmd_tx = spawn_bridge(ui_tx);
 
@@ -5212,6 +5255,7 @@ fn main() {
             KeyBinding::new("ctrl-k", OpenSearch, Some("LunaApp")),
             KeyBinding::new("ctrl-b", ToggleSidebar, Some("LunaApp")),
             KeyBinding::new("ctrl-s", SaveFile, None),
+            KeyBinding::new("ctrl-c", CopySelection, Some("LunaApp")),
             KeyBinding::new("escape", CloseModal, Some("LunaApp")),
         ]);
 

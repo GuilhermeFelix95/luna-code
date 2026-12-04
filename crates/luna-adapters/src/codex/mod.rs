@@ -42,6 +42,8 @@ pub struct CodexOptions {
     pub effort: Option<String>,
     /// Grava as linhas trocadas com a CLI neste arquivo (para criar fixtures; ver `Recorder`).
     pub record_to: Option<PathBuf>,
+    /// Variaveis de ambiente extras injetadas no processo da CLI.
+    pub env: Vec<(String, String)>,
 }
 
 impl CodexOptions {
@@ -54,6 +56,7 @@ impl CodexOptions {
             model: None,
             effort: None,
             record_to: None,
+            env: Vec::new(),
         }
     }
 }
@@ -82,14 +85,15 @@ impl CodexAdapter {
     /// Lanca `codex app-server`. Deve ser chamado dentro de um runtime tokio.
     pub fn spawn(opts: CodexOptions) -> Result<(Self, mpsc::Receiver<Event>)> {
         let program = resolve_command(&opts.command);
-        let mut child = command(&program)
-            .arg("app-server")
+        let mut cmd = command(&program);
+        cmd.arg("app-server")
             .current_dir(&opts.cwd)
+            .envs(opts.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let mut child = cmd.spawn()
             .map_err(|source| Error::Spawn { command: program.display().to_string(), source })?;
         let stdin = child.stdin.take().ok_or_else(|| Error::Protocol("sem stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| Error::Protocol("sem stdout".into()))?;

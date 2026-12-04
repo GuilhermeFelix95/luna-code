@@ -1,8 +1,9 @@
 //! Renderizador Markdown para mensagens do chat (`specs/ui/design.md`).
 //! Separa o parsing (`parse_blocks`, testavel sem GPUI) da renderizacao GPUI.
 
+use crate::selectable_text::{SelectableText, TextSelection};
 use crate::tokens::Palette;
-use gpui::{div, prelude::*, px, FontStyle, FontWeight, HighlightStyle, SharedString, StyledText};
+use gpui::{div, prelude::*, px, FontStyle, FontWeight, HighlightStyle, SharedString};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -360,34 +361,51 @@ pub fn parse_blocks(input: &str) -> Vec<MdBlock> {
     root
 }
 
-fn to_styled_text(data: &StyledTextData, p: Palette) -> StyledText {
-    let highlights = data.spans.iter().map(|(range, st)| {
-        let mut hs = HighlightStyle::default();
-        if st.bold {
-            hs.font_weight = Some(FontWeight::SEMIBOLD);
-            hs.color = Some(p.text_bold_accent);
-        }
-        if st.italic {
-            hs.font_style = Some(FontStyle::Italic);
-            if !st.bold {
-                hs.color = Some(p.text_muted);
+fn to_highlights(data: &StyledTextData, p: Palette) -> Vec<(Range<usize>, HighlightStyle)> {
+    data.spans
+        .iter()
+        .map(|(range, st)| {
+            let mut hs = HighlightStyle::default();
+            if st.bold {
+                hs.font_weight = Some(FontWeight::SEMIBOLD);
+                hs.color = Some(p.text_bold_accent);
             }
-        }
-        if st.code {
-            hs.background_color = Some(p.bg_surface_elevated);
-            if !st.bold {
-                hs.color = Some(p.text_primary);
+            if st.italic {
+                hs.font_style = Some(FontStyle::Italic);
+                if !st.bold {
+                    hs.color = Some(p.text_muted);
+                }
             }
-        }
-        if st.link && !st.bold {
-            hs.color = Some(p.text_bold_accent);
-        }
-        (range.clone(), hs)
-    });
-    StyledText::new(data.text.clone()).with_highlights(highlights)
+            if st.code {
+                hs.background_color = Some(p.bg_surface_elevated);
+                if !st.bold {
+                    hs.color = Some(p.text_primary);
+                }
+            }
+            if st.link && !st.bold {
+                hs.color = Some(p.text_bold_accent);
+            }
+            (range.clone(), hs)
+        })
+        .collect()
 }
 
-fn render_block(block: &MdBlock, p: Palette, max_width: f32) -> gpui::Div {
+fn sel_styled(
+    id: String,
+    data: &StyledTextData,
+    p: Palette,
+    sel: &Rc<RefCell<TextSelection>>,
+) -> SelectableText {
+    SelectableText::new(id, data.text.clone(), to_highlights(data, p), Rc::clone(sel), p.bg_selection)
+}
+
+fn render_block(
+    id_prefix: &str,
+    block: &MdBlock,
+    p: Palette,
+    max_width: f32,
+    sel: &Rc<RefCell<TextSelection>>,
+) -> gpui::Div {
     match block {
         MdBlock::Heading { level, content } => {
             let d = div()
@@ -395,7 +413,7 @@ fn render_block(block: &MdBlock, p: Palette, max_width: f32) -> gpui::Div {
                 .pt_1()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_primary)
-                .child(to_styled_text(content, p));
+                .child(sel_styled(format!("{id_prefix}-h"), content, p, sel));
             match level {
                 1 => d.text_base(),
                 2 => d.text_sm(),
@@ -406,7 +424,7 @@ fn render_block(block: &MdBlock, p: Palette, max_width: f32) -> gpui::Div {
             .w_full()
             .text_sm()
             .text_color(p.text_primary)
-            .child(to_styled_text(content, p)),
+            .child(sel_styled(format!("{id_prefix}-p"), content, p, sel)),
         MdBlock::CodeBlock { lang, code } => {
             let mut box_div = div()
                 .w_full()
@@ -422,7 +440,15 @@ fn render_block(block: &MdBlock, p: Palette, max_width: f32) -> gpui::Div {
             if !lang.is_empty() {
                 box_div = box_div.child(div().text_xs().text_color(p.text_subtle).child(lang.clone()));
             }
-            box_div.child(div().text_xs().text_color(p.text_muted).child(code.clone()))
+            box_div.child(
+                div().text_xs().text_color(p.text_muted).child(SelectableText::new(
+                    format!("{id_prefix}-code"),
+                    code.clone(),
+                    vec![],
+                    Rc::clone(sel),
+                    p.bg_selection,
+                )),
+            )
         }
         MdBlock::ListItem {
             ordered_index,
@@ -441,7 +467,13 @@ fn render_block(block: &MdBlock, p: Palette, max_width: f32) -> gpui::Div {
                 .gap_2()
                 .text_sm()
                 .child(div().flex_none().text_color(p.text_subtle).child(bullet))
-                .child(div().flex_1().min_w_0().text_color(p.text_primary).child(to_styled_text(content, p)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(p.text_primary)
+                        .child(sel_styled(format!("{id_prefix}-li"), content, p, sel)),
+                )
         }
         MdBlock::BlockQuote(children) => {
             let mut q = div()
@@ -452,12 +484,12 @@ fn render_block(block: &MdBlock, p: Palette, max_width: f32) -> gpui::Div {
                 .flex()
                 .flex_col()
                 .gap_1();
-            for c in children {
-                q = q.child(render_block(c, p, max_width));
+            for (ci, c) in children.iter().enumerate() {
+                q = q.child(render_block(&format!("{id_prefix}-q{ci}"), c, p, max_width, sel));
             }
             q
         }
-        MdBlock::Table { aligns, header, rows } => render_tabela(aligns, header, rows, p, max_width),
+        MdBlock::Table { aligns, header, rows } => render_tabela(id_prefix, aligns, header, rows, p, max_width, sel),
         MdBlock::Rule => div().w_full().h(px(1.)).my_1().bg(p.border_subtle),
     }
 }
@@ -495,7 +527,14 @@ pub fn tabela_usa_cards_verticais(larguras: &[f32], max_width: f32) -> bool {
     !larguras.is_empty() && largura_total(larguras) > max_width
 }
 
-fn render_tabela_vertical(header: &[StyledTextData], rows: &[Vec<StyledTextData>], ncols: usize, p: Palette) -> gpui::Div {
+fn render_tabela_vertical(
+    id_prefix: &str,
+    header: &[StyledTextData],
+    rows: &[Vec<StyledTextData>],
+    ncols: usize,
+    p: Palette,
+    sel: &Rc<RefCell<TextSelection>>,
+) -> gpui::Div {
     let mut box_div = div()
         .w_full()
         .min_w_0()
@@ -518,7 +557,7 @@ fn render_tabela_vertical(header: &[StyledTextData], rows: &[Vec<StyledTextData>
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_primary)
-                .child(to_styled_text(d, p)),
+                .child(sel_styled(format!("{id_prefix}-tv{i}-0"), d, p, sel)),
             _ => div().w_full().min_w_0().text_size(px(13.)).text_color(p.text_subtle).child("—"),
         };
         card = card.child(titulo);
@@ -535,7 +574,7 @@ fn render_tabela_vertical(header: &[StyledTextData], rows: &[Vec<StyledTextData>
                     .min_w_0()
                     .text_size(px(12.5))
                     .text_color(p.text_primary)
-                    .child(to_styled_text(d, p)),
+                    .child(sel_styled(format!("{id_prefix}-tv{i}-{c}"), d, p, sel)),
                 _ => div().w_full().min_w_0().text_size(px(12.5)).text_color(p.text_subtle).child("—"),
             };
             card = card.child(field.child(val));
@@ -545,12 +584,20 @@ fn render_tabela_vertical(header: &[StyledTextData], rows: &[Vec<StyledTextData>
     box_div
 }
 
-fn render_tabela(aligns: &[ColAlign], header: &[StyledTextData], rows: &[Vec<StyledTextData>], p: Palette, max_width: f32) -> gpui::Div {
+fn render_tabela(
+    id_prefix: &str,
+    aligns: &[ColAlign],
+    header: &[StyledTextData],
+    rows: &[Vec<StyledTextData>],
+    p: Palette,
+    max_width: f32,
+    sel: &Rc<RefCell<TextSelection>>,
+) -> gpui::Div {
     let larguras = larguras_colunas(header, rows);
     if tabela_usa_cards_verticais(&larguras, max_width) && !rows.is_empty() {
-        return render_tabela_vertical(header, rows, larguras.len(), p);
+        return render_tabela_vertical(id_prefix, header, rows, larguras.len(), p, sel);
     }
-    let celula = |d: Option<&StyledTextData>, c: usize, cabecalho: bool, ultima_linha: bool| {
+    let celula = |cell_id: String, d: Option<&StyledTextData>, c: usize, cabecalho: bool, ultima_linha: bool| {
         let mut el = div()
             .w(px(larguras[c]))
             .flex_none()
@@ -574,22 +621,27 @@ fn render_tabela(aligns: &[ColAlign], header: &[StyledTextData], rows: &[Vec<Sty
             el = el.font_weight(FontWeight::SEMIBOLD).bg(p.bg_surface_elevated).whitespace_nowrap();
         }
         match d {
-            Some(d) if !d.text.is_empty() => el.child(to_styled_text(d, p)),
+            Some(d) if !d.text.is_empty() => el.child(sel_styled(cell_id, d, p, sel)),
             _ => el,
         }
     };
-    let linha = |cells: &[StyledTextData], cabecalho: bool, ultima: bool| {
+    let linha = |row_tag: &str, cells: &[StyledTextData], cabecalho: bool, ultima: bool| {
         let mut l = div().flex().flex_none();
         for c in 0..larguras.len() {
-            l = l.child(celula(cells.get(c), c, cabecalho, ultima));
+            l = l.child(celula(format!("{id_prefix}-{row_tag}-{c}"), cells.get(c), c, cabecalho, ultima));
         }
         l
     };
     // Largura explícita: o gpui calcula a área rolável pelos filhos diretos da caixa; sem isso o corpo
     // encolhe junto com a caixa e só as células transbordam (nada para rolar).
-    let mut corpo = div().w(px(largura_total(&larguras))).flex().flex_col().flex_none().child(linha(header, true, rows.is_empty()));
+    let mut corpo = div()
+        .w(px(largura_total(&larguras)))
+        .flex()
+        .flex_col()
+        .flex_none()
+        .child(linha("th", header, true, rows.is_empty()));
     for (i, r) in rows.iter().enumerate() {
-        corpo = corpo.child(linha(r, false, i + 1 == rows.len()));
+        corpo = corpo.child(linha(&format!("td{i}"), r, false, i + 1 == rows.len()));
     }
     // O id vem do conteúdo: o gpui guarda o estado de rolagem por id.
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -612,14 +664,31 @@ fn render_tabela(aligns: &[ColAlign], header: &[StyledTextData], rows: &[Vec<Sty
     )
 }
 
+#[allow(dead_code)]
 pub fn render_markdown(text: &str, p: Palette, max_width: f32) -> gpui::Div {
+    render_markdown_selectable("md", text, p, max_width, Rc::new(RefCell::new(TextSelection::default())))
+}
+
+pub fn render_markdown_selectable(
+    id_prefix: &str,
+    text: &str,
+    p: Palette,
+    max_width: f32,
+    sel: Rc<RefCell<TextSelection>>,
+) -> gpui::Div {
     let blocks = parse_cached(text);
     if blocks.is_empty() {
-        return div().text_sm().text_color(p.text_primary).child(text.to_string());
+        return div().text_sm().text_color(p.text_primary).child(SelectableText::new(
+            format!("{id_prefix}-raw"),
+            text.to_string(),
+            vec![],
+            sel,
+            p.bg_selection,
+        ));
     }
     let mut col = div().w_full().flex().flex_col().gap_2();
-    for b in blocks.iter() {
-        col = col.child(render_block(b, p, max_width));
+    for (bi, b) in blocks.iter().enumerate() {
+        col = col.child(render_block(&format!("{id_prefix}-b{bi}"), b, p, max_width, &sel));
     }
     col
 }

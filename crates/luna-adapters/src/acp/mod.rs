@@ -50,6 +50,8 @@ pub struct AcpOptions {
     pub effort: Option<String>,
     /// Modo de permissao (`"ask"` ou `"allow_all"`).
     pub permission_mode: Option<String>,
+    /// Variaveis de ambiente extras injetadas no processo da CLI.
+    pub env: Vec<(String, String)>,
 }
 
 impl AcpOptions {
@@ -63,6 +65,7 @@ impl AcpOptions {
             model: None,
             effort: None,
             permission_mode: None,
+            env: Vec::new(),
         }
     }
 
@@ -77,6 +80,7 @@ impl AcpOptions {
             model: None,
             effort: None,
             permission_mode: None,
+            env: Vec::new(),
         }
     }
 }
@@ -108,14 +112,15 @@ impl AcpAdapter {
     /// Lanca a CLI. Deve ser chamado dentro de um runtime tokio. Devolve o adaptador e o canal de eventos.
     pub fn spawn(opts: AcpOptions) -> Result<(Self, mpsc::Receiver<Event>)> {
         let program = resolve_command(&opts.command);
-        let mut child = command(&program)
-            .args(&opts.args)
+        let mut cmd = command(&program);
+        cmd.args(&opts.args)
             .current_dir(&opts.cwd)
+            .envs(opts.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let mut child = cmd.spawn()
             .map_err(|source| Error::Spawn { command: program.display().to_string(), source })?;
         let stdin = child.stdin.take().ok_or_else(|| Error::Protocol("sem stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| Error::Protocol("sem stdout".into()))?;

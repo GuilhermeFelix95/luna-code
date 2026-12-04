@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [0.1.4] - 2026-12-04
+
+### Novos recursos e melhorias
+- **Seleção de texto no chat**: seleção livre por arrasto de mouse, duplo-clique, triplo-clique e `Ctrl+C` em mensagens de usuário, assistente, código, tabelas e sistema.
+- **Botão copiar com ícone**: substituído o rótulo de texto por ícone de copiar/check no hover das mensagens.
+- **Luna Visuals**: exporta `LUNA_CHAT_SCRATCH_DIR` por sessão, instala a skill `luna-visuals` para as CLIs e renderiza imagens e mockups HTML (`::luna-visual{...}`) inline no chat com botão **Abrir**.
+
 ## [0.1.3] - 2026-12-04
 
 ### Correções
