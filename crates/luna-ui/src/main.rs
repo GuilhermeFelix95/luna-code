@@ -78,7 +78,7 @@ use right_sidebar::RightTab;
 use state::{AberturaPasta, AppState, CacheBusca, ChatItem, ItemKind, SessionView};
 use terminal::TerminalState;
 use text_clip::{uma_linha, UmaLinha};
-use updater::UpdateStatus;
+use updater::{CliUpdateInfo, UpdateStatus};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -194,6 +194,8 @@ struct LunaApp {
     beam_epoch: std::time::Instant,
     computer_overlay: computer_overlay::OverlayController,
     update_status: UpdateStatus,
+    cli_updates: Vec<CliUpdateInfo>,
+    cli_checking: bool,
 }
 
 impl LunaApp {
@@ -387,8 +389,11 @@ impl LunaApp {
             beam_epoch: std::time::Instant::now(),
             computer_overlay: computer_overlay::OverlayController::new(),
             update_status: UpdateStatus::Idle,
+            cli_updates: Vec::new(),
+            cli_checking: false,
         };
         app.check_for_updates(cx);
+        app.check_cli_updates(cx);
         app
     }
 
@@ -447,6 +452,57 @@ impl LunaApp {
                         cx.notify();
                     }
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn check_cli_updates(&mut self, cx: &mut Context<Self>) {
+        if self.cli_checking {
+            return;
+        }
+        self.cli_checking = true;
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| {
+            let list = cx.background_executor().spawn(async { updater::check_all_clis() }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.cli_updates = list;
+                app.cli_checking = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_single_cli(&mut self, cli: &'static str, cx: &mut Context<Self>) {
+        if let Some(entry) = self.cli_updates.iter_mut().find(|c| c.cli == cli) {
+            if entry.updating {
+                return;
+            }
+            entry.updating = true;
+            entry.message = None;
+            cx.notify();
+        }
+        cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| {
+            let res = cx.background_executor().spawn(async move { updater::update_cli(cli) }).await;
+            let _ = this.update(cx, |app, cx| {
+                let ok_msg = app.tr("Atualizada com sucesso", "Updated successfully").to_string();
+                if let Some(entry) = app.cli_updates.iter_mut().find(|c| c.cli == cli) {
+                    entry.updating = false;
+                    match res {
+                        Ok(new_ver) => {
+                            if let Some(v) = new_ver {
+                                entry.installed_version = Some(v);
+                            }
+                            entry.update_available = false;
+                            entry.message = Some(ok_msg);
+                        }
+                        Err(e) => {
+                            entry.message = Some(e);
+                        }
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -2340,15 +2396,19 @@ impl LunaApp {
                                     }))
                                     .child(icon("icons/settings.svg", px(13.), p.text_muted))
                                     .child(self.tr("Configurações", "Settings"))
-                                    .when(matches!(self.update_status, UpdateStatus::Available(_)), |d| {
-                                        d.child(
-                                            div()
-                                                .ml_auto()
-                                                .size(px(7.))
-                                                .rounded_full()
-                                                .bg(p.status_idle),
-                                        )
-                                    }),
+                                    .when(
+                                        matches!(self.update_status, UpdateStatus::Available(_))
+                                            || self.cli_updates.iter().any(|c| c.update_available),
+                                        |d| {
+                                            d.child(
+                                                div()
+                                                    .ml_auto()
+                                                    .size(px(7.))
+                                                    .rounded_full()
+                                                    .bg(p.status_idle),
+                                            )
+                                        },
+                                    ),
                             )
                             .child(
                                 div()
@@ -4787,7 +4847,8 @@ impl LunaApp {
                 let is_notify = self.settings_section == SettingsSection::Notifications;
                 let is_comp = self.settings_section == SettingsSection::ComputerUse;
                 let is_updates = self.settings_section == SettingsSection::Updates;
-                let has_update = matches!(self.update_status, UpdateStatus::Available(_));
+                let has_update = matches!(self.update_status, UpdateStatus::Available(_))
+                    || self.cli_updates.iter().any(|c| c.update_available);
                 let is_dark = self.prefs.theme == ThemeMode::Dark;
                 let is_pt = self.prefs.lang == Lang::PtBr;
 

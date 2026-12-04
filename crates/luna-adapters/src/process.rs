@@ -22,13 +22,49 @@ fn resolve_in(name: &str, dirs: &[PathBuf], exts: &[&str]) -> Option<PathBuf> {
     None
 }
 
+fn extra_cli_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            dirs.push(local.join("Programs").join("OpenAI").join("Codex").join("bin"));
+            dirs.push(local.join("agy").join("bin"));
+            dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+            dirs.push(local.join("Programs").join("nodejs"));
+        }
+        if let Some(roaming) = env::var_os("APPDATA").map(PathBuf::from) {
+            dirs.push(roaming.join("npm"));
+        }
+        if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(".cargo").join("bin"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(".npm-global").join("bin"));
+            dirs.push(home.join(".cargo").join("bin"));
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    dirs
+}
+
 /// Caminho do executavel de `name`. Nome com separador de caminho e usado como esta; se nao for
-/// encontrado no PATH, devolve o proprio nome (o erro de "nao encontrado" vem ao lancar).
+/// encontrado no PATH, procura em pastas conhecidas de CLIs e, por fim, devolve o proprio nome.
 pub fn resolve_command(name: &str) -> PathBuf {
     if Path::new(name).components().count() > 1 {
         return unwrap_npm_cmd_exe(PathBuf::from(name));
     }
-    let dirs: Vec<PathBuf> = env::var_os("PATH").map(|p| env::split_paths(&p).collect()).unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = env::var_os("PATH").map(|p| env::split_paths(&p).collect()).unwrap_or_default();
+    for extra in extra_cli_dirs() {
+        if !dirs.iter().any(|d| d == &extra) {
+            dirs.push(extra);
+        }
+    }
     let exts: &[&str] = if cfg!(windows) { &["exe", "cmd", "bat"] } else { &[""] };
     resolve_in(name, &dirs, exts)
         .map(unwrap_npm_cmd_exe)
@@ -71,6 +107,20 @@ fn unwrap_npm_cmd_exe(path: PathBuf) -> PathBuf {
 /// sem console via `spawn_detached`, filhos criados sem `CREATE_NO_WINDOW` abrem uma janela preta).
 pub(crate) fn command(program: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
+    let mut dirs: Vec<PathBuf> = env::var_os("PATH").map(|p| env::split_paths(&p).collect()).unwrap_or_default();
+    if let Some(parent) = program.parent().filter(|p| !p.as_os_str().is_empty())
+        && !dirs.iter().any(|d| d == parent)
+    {
+        dirs.insert(0, parent.to_path_buf());
+    }
+    for extra in extra_cli_dirs() {
+        if extra.is_dir() && !dirs.iter().any(|d| d == &extra) {
+            dirs.push(extra);
+        }
+    }
+    if let Ok(joined) = env::join_paths(dirs) {
+        cmd.env("PATH", joined);
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
