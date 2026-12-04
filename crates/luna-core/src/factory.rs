@@ -21,6 +21,7 @@ pub struct SessionOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
+    pub env: Vec<(String, String)>,
 }
 
 pub trait AdapterFactory: Send + Sync + 'static {
@@ -52,7 +53,7 @@ fn acp_options(cli: &str, cwd: &Path, opts: &SessionOptions) -> Option<AcpOption
         _ => return None,
     };
     let mode = opts.permission_mode.clone().unwrap_or_else(|| "allow_all".into());
-    Some(AcpOptions { model: opts.model.clone(), effort, permission_mode: Some(mode), ..base })
+    Some(AcpOptions { model: opts.model.clone(), effort, permission_mode: Some(mode), env: opts.env.clone(), ..base })
 }
 
 /// CLIs suportadas: `opencode`, `antigravity` (ACP), `claude` e `codex`.
@@ -79,6 +80,7 @@ impl AdapterFactory for DefaultFactory {
                 let mut co = ClaudeOptions::new(cwd);
                 co.model = opts.model.clone();
                 co.effort = opts.effort.clone();
+                co.env = opts.env.clone();
                 if allow_all {
                     co.permission_mode = "bypassPermissions".into();
                 }
@@ -89,6 +91,7 @@ impl AdapterFactory for DefaultFactory {
                 let mut xo = CodexOptions::new(cwd);
                 xo.model = opts.model.clone();
                 xo.effort = opts.effort.clone();
+                xo.env = opts.env.clone();
                 if allow_all {
                     xo.approval_policy = "never".into();
                     xo.sandbox = "danger-full-access".into();
@@ -122,7 +125,7 @@ mod tests {
 
     #[test]
     fn antigravity_vira_agy_acp_com_modelo_e_effort() {
-        let opts = SessionOptions { model: Some("claude-sonnet-5-5".into()), effort: Some("low".into()), permission_mode: None };
+        let opts = SessionOptions { model: Some("claude-sonnet-5-5".into()), effort: Some("low".into()), ..SessionOptions::default() };
         let o = acp_options("antigravity", Path::new("/p"), &opts).expect("antigravity e ACP");
         assert_eq!((o.cli.as_str(), o.command.as_str(), o.args.as_slice()), ("antigravity", "agy", ["acp".to_string()].as_slice()));
         assert_eq!((o.model.as_deref(), o.effort.as_deref()), (Some("claude-sonnet-5-5"), Some("low")));
@@ -130,7 +133,7 @@ mod tests {
 
     #[test]
     fn effort_nao_vai_para_clis_acp_sem_thought_level() {
-        let opts = SessionOptions { model: None, effort: Some("low".into()), permission_mode: None };
+        let opts = SessionOptions { effort: Some("low".into()), ..SessionOptions::default() };
         assert_eq!(acp_options("opencode", Path::new("/p"), &opts).unwrap().effort, None);
         assert!(acp_options("claude", Path::new("/p"), &opts).is_none(), "claude nao e ACP");
     }

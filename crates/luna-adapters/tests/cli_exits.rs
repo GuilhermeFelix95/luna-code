@@ -23,6 +23,7 @@ fn options_que_sai_na_hora() -> AcpOptions {
         model: None,
         effort: None,
         permission_mode: None,
+        env: Vec::new(),
     }
 }
 

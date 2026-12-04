@@ -84,6 +84,22 @@ pub struct Core {
     shutdown: Notify,
 }
 
+fn session_scratch_env(session_id: &str) -> Vec<(String, String)> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .unwrap_or_else(std::env::temp_dir)
+    };
+    let dir = base.join("luna").join("visuals").join(session_id);
+    let _ = std::fs::create_dir_all(&dir);
+    vec![("LUNA_CHAT_SCRATCH_DIR".into(), dir.to_string_lossy().into_owned())]
+}
+
 /// Erro de `question.respond` mapeado ao codigo do protocolo (specs/api/ipc-methods.md).
 fn erro_de_pergunta(e: AdapterError) -> RpcFailure {
     match e {
@@ -709,6 +725,7 @@ impl Core {
             model: p.model.clone(),
             effort: p.effort.clone(),
             permission_mode: Some(permission_mode.clone()),
+            env: session_scratch_env(&id),
         };
         let (adapter, rx, session_ref) = match self.spawn_and_start(&p.cli, effective_cwd, &opts).await {
             Ok(v) => v,
@@ -773,6 +790,7 @@ impl Core {
                 model: s.model(),
                 effort: s.effort(),
                 permission_mode: Some(s.permission_mode()),
+                env: session_scratch_env(&s.id),
             };
             let effective_cwd = s.worktree_path.as_deref().filter(|wt| Path::new(wt).is_dir()).unwrap_or(&cwd);
             let path = Path::new(effective_cwd);
@@ -807,7 +825,12 @@ impl Core {
 
         // Sem sessao previa conhecida no banco (chamada direta com session_ref externo).
         let workspace_id = self.resolve_workspace_for_session(&cwd, None)?;
-        let opts = SessionOptions { model: None, effort: None, permission_mode: Some("allow_all".into()) };
+        let opts = SessionOptions {
+            model: None,
+            effort: None,
+            permission_mode: Some("allow_all".into()),
+            env: session_scratch_env(&p.session_ref),
+        };
         let path = Path::new(&cwd);
         let (mut adapter, mut rx) = self.factory.create_with_options(&p.cli, path, &opts).map_err(|e| match e {
             FactoryError::Unsupported(m) => RpcFailure::new(error_code::CLI_UNSUPPORTED, m),
@@ -867,6 +890,7 @@ impl Core {
             model: wanted_model.clone(),
             effort: wanted_effort.clone(),
             permission_mode: Some(perm.clone()),
+            env: session_scratch_env(&old.id),
         };
 
         let effective_cwd = old.worktree_path.as_deref().filter(|wt| Path::new(wt).is_dir()).unwrap_or(cwd);
@@ -878,7 +902,12 @@ impl Core {
                     && err.code == error_code::ADAPTER_FAILED =>
             {
                 // CLI recusou modelo/effort anterior: nasce no padrao da CLI sem falhar o plano B.
-                let fallback = SessionOptions { model: None, effort: None, permission_mode: Some(perm.clone()) };
+                let fallback = SessionOptions {
+                    model: None,
+                    effort: None,
+                    permission_mode: Some(perm.clone()),
+                    env: session_scratch_env(&old.id),
+                };
                 let (a, rx, r) = self.spawn_and_start(cli, effective_cwd, &fallback).await?;
                 (a, rx, r, None, None)
             }
@@ -1092,6 +1121,7 @@ impl Core {
             model: s.model(),
             effort: s.effort(),
             permission_mode: Some(s.permission_mode()),
+            env: session_scratch_env(&s.id),
         };
         let effective_cwd = s
             .worktree_path
@@ -1134,13 +1164,14 @@ impl Core {
             &snap.replay,
             p.note.as_deref(),
         );
+        let new_id = format!("s{}", self.next_session_id.fetch_add(1, Ordering::SeqCst));
         let opts = SessionOptions {
             model: p.model.clone(),
             effort: p.effort.clone(),
             permission_mode: Some(old.permission_mode()),
+            env: session_scratch_env(&new_id),
         };
         let (adapter, rx, session_ref) = self.spawn_and_start(&p.cli, &effective_cwd, &opts).await?;
-        let new_id = format!("s{}", self.next_session_id.fetch_add(1, Ordering::SeqCst));
         let ws_id = old.workspace_id();
         let position = self.next_position_in_workspace(&ws_id);
         let row = SessionRow {

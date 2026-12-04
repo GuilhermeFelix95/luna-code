@@ -49,6 +49,8 @@ pub struct ClaudeOptions {
     pub effort: Option<String>,
     /// Grava as linhas trocadas com a CLI neste arquivo (para criar fixtures; ver `Recorder`).
     pub record_to: Option<PathBuf>,
+    /// Variaveis de ambiente extras injetadas no processo da CLI.
+    pub env: Vec<(String, String)>,
 }
 
 impl ClaudeOptions {
@@ -60,6 +62,7 @@ impl ClaudeOptions {
             model: None,
             effort: None,
             record_to: None,
+            env: Vec::new(),
         }
     }
 }
@@ -124,14 +127,15 @@ impl ClaudeAdapter {
     /// Consulta a lista real de modelos do Claude Code via `control_request` (`initialize`).
     pub async fn probe_models(opts: &ClaudeOptions) -> Result<Vec<ModelInfo>> {
         let program = resolve_command(&opts.command);
-        let mut child = command(&program)
-            .args(["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json"])
+        let mut cmd = command(&program);
+        cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json"])
             .current_dir(&opts.cwd)
+            .envs(opts.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let mut child = cmd.spawn()
             .map_err(|source| Error::Spawn { command: program.display().to_string(), source })?;
 
         let mut stdin = child.stdin.take().ok_or_else(|| Error::Protocol("sem stdin".into()))?;
@@ -192,6 +196,7 @@ impl ClaudeAdapter {
         let mut cmd = command(&program);
         cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json"])
             .args(["--include-partial-messages", "--permission-prompt-tool", "stdio"])
+            .envs(self.opts.env.iter().map(|(k, v)| (k, v)))
             .args(["--permission-mode", cli_perm_mode])
             .args(session_args);
         if let Some(m) = &self.opts.model {
