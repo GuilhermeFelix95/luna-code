@@ -269,17 +269,8 @@ fn map_item(item: &Value, started: bool, method: &str, p: &Value) -> Vec<Event> 
                 vec![Event::MessageFinal { id, role: Role::Assistant, text: s(&item["text"]) }]
             }
         }
-        "userMessage" => {
-            if started {
-                vec![]
-            } else {
-                let text = item["content"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"))
-                    .unwrap_or_default();
-                vec![Event::MessageFinal { id, role: Role::User, text }]
-            }
-        }
+        // `core.rs` ja emite `Role::User` para todo prompt; ecoar `userMessage` aqui duplicaria a bolha no chat.
+        "userMessage" => vec![],
         "commandExecution" => {
             if started {
                 vec![Event::ToolStarted {
