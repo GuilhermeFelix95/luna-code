@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [0.1.5] - 2026-12-04
+
+### Correções e melhorias
+- **Detecção do Codex e CLIs no Windows**: busca automática em diretórios padrão (`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`, `%USERPROFILE%\.local\bin`, `%APPDATA%\npm`, `%LOCALAPPDATA%\agy\bin`) mesmo quando o `PATH` do processo está desatualizado.
+- **Atualizador de CLIs**: verificação automática/manual de novas versões e botão **Atualizar** por CLI em **Configurações → Atualizações**.
+
 ## [0.1.4] - 2026-12-04
 
 ### Novos recursos e melhorias

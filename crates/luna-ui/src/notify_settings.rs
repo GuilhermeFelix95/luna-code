@@ -245,7 +245,106 @@ impl LunaApp {
                     .child(notes),
             );
         }
-        body
+
+        let mut cli_list = div()
+            .mt_1()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(self.tr("CLIs dos Agentes", "Agent CLIs")),
+                    )
+                    .child(
+                        btn_ghost(
+                            "btn-check-clis",
+                            if self.cli_checking {
+                                self.tr("Verificando...", "Checking...")
+                            } else {
+                                self.tr("Verificar CLIs", "Check CLIs")
+                            },
+                            false,
+                            p,
+                        )
+                        .when(!self.cli_checking, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                this.check_cli_updates(cx);
+                            }))
+                        }),
+                    ),
+            );
+
+        for info in &self.cli_updates {
+            let cli_key = info.cli;
+            let ver_text = match (&info.installed_version, &info.latest_version) {
+                (Some(cur), Some(lat)) if info.update_available => {
+                    format!("v{cur} -> v{lat} {}", self.tr("disponível", "available"))
+                }
+                (Some(cur), _) => format!("v{cur}"),
+                (None, _) => self.tr("Não encontrada", "Not found").to_string(),
+            };
+            let sub = info.message.clone().unwrap_or(ver_text);
+
+            let mut row = div()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .bg(p.bg_base)
+                .border_1()
+                .border_color(if info.update_available { p.perm_border } else { p.border_subtle })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(div().text_xs().text_color(p.text_primary).child(info.name))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if info.update_available { p.status_idle } else { p.text_muted })
+                                .child(sub),
+                        ),
+                );
+
+            if info.update_available {
+                let btn_id = match cli_key {
+                    "claude" => "btn-upd-claude",
+                    "codex" => "btn-upd-codex",
+                    "opencode" => "btn-upd-opencode",
+                    _ => "btn-upd-agy",
+                };
+                row = row.child(
+                    crate::btn_primary(
+                        btn_id,
+                        if info.updating {
+                            self.tr("Atualizando...", "Updating...")
+                        } else {
+                            self.tr("Atualizar", "Update")
+                        },
+                        p,
+                    )
+                    .when(!info.updating, |d| {
+                        d.on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_single_cli(cli_key, cx);
+                        }))
+                    }),
+                );
+            }
+            cli_list = cli_list.child(row);
+        }
+
+        body.child(cli_list)
     }
 }
 
