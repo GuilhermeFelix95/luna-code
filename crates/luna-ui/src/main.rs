@@ -45,6 +45,7 @@ mod text_input;
 mod text_layout;
 mod text_lines;
 mod tokens;
+mod updater;
 
 use anim::SlideAnim;
 use bridge::{spawn_bridge, BridgeCmd, BridgeMsg, CLIS};
@@ -75,6 +76,7 @@ use right_sidebar::RightTab;
 use state::{AberturaPasta, AppState, CacheBusca, ChatItem, ItemKind, SessionView};
 use terminal::TerminalState;
 use text_clip::{uma_linha, UmaLinha};
+use updater::UpdateStatus;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -104,6 +106,7 @@ enum SettingsSection {
     Languages,
     Notifications,
     ComputerUse,
+    Updates,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,6 +189,7 @@ struct LunaApp {
     focus: FocusHandle,
     beam_epoch: std::time::Instant,
     computer_overlay: computer_overlay::OverlayController,
+    update_status: UpdateStatus,
 }
 
 impl LunaApp {
@@ -318,7 +322,7 @@ impl LunaApp {
         .detach();
 
         let left_init = if prefs.sidebar_rail { 44.0 } else { 204.0 };
-        Self {
+        let mut app = Self {
             state,
             prefs,
             models,
@@ -376,7 +380,70 @@ impl LunaApp {
             focus: cx.focus_handle(),
             beam_epoch: std::time::Instant::now(),
             computer_overlay: computer_overlay::OverlayController::new(),
+            update_status: UpdateStatus::Idle,
+        };
+        app.check_for_updates(cx);
+        app
+    }
+
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_status, UpdateStatus::Checking | UpdateStatus::Downloading { .. }) {
+            return;
         }
+        self.update_status = UpdateStatus::Checking;
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async { updater::check_latest_release() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.update_status = match res {
+                    Ok(info) => {
+                        if updater::is_newer_version(updater::current_version(), &info.version) {
+                            UpdateStatus::Available(info)
+                        } else {
+                            UpdateStatus::UpToDate { latest: info.version }
+                        }
+                    }
+                    Err(e) => UpdateStatus::Error(e),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_available_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateStatus::Available(info) = self.update_status.clone() else {
+            return;
+        };
+        self.update_status = UpdateStatus::Downloading { version: info.version.clone() };
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| {
+            let info_dl = info.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { updater::download_and_launch_update(&info_dl) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => {
+                        if info.installer_url.is_some() {
+                            cx.quit();
+                        } else {
+                            app.update_status = UpdateStatus::Available(info);
+                            cx.notify();
+                        }
+                    }
+                    Err(e) => {
+                        app.update_status = UpdateStatus::Error(e);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn palette(&self) -> Palette {
@@ -2232,7 +2299,16 @@ impl LunaApp {
                                         cx.notify();
                                     }))
                                     .child(icon("icons/settings.svg", px(13.), p.text_muted))
-                                    .child(self.tr("Configurações", "Settings")),
+                                    .child(self.tr("Configurações", "Settings"))
+                                    .when(matches!(self.update_status, UpdateStatus::Available(_)), |d| {
+                                        d.child(
+                                            div()
+                                                .ml_auto()
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .bg(p.status_idle),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -4668,12 +4744,14 @@ impl LunaApp {
                 let is_langs = self.settings_section == SettingsSection::Languages;
                 let is_notify = self.settings_section == SettingsSection::Notifications;
                 let is_comp = self.settings_section == SettingsSection::ComputerUse;
+                let is_updates = self.settings_section == SettingsSection::Updates;
+                let has_update = matches!(self.update_status, UpdateStatus::Available(_));
                 let is_dark = self.prefs.theme == ThemeMode::Dark;
                 let is_pt = self.prefs.lang == Lang::PtBr;
 
-                // Largura do menu lateral: 150 px (tokens.md §4.2, "Notificações | Menu lateral").
+                // Largura fixa do menu lateral no modal ampliado.
                 let nav = div()
-                    .w(px(150.))
+                    .w(px(180.))
                     .flex_none()
                     .h_full()
                     .bg(p.bg_base)
@@ -4759,6 +4837,26 @@ impl LunaApp {
                                 cx.notify();
                             }))
                             .child("Computer Use"),
+                    )
+                    .child(
+                        div()
+                            .id("nav-updates")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(is_updates, |d| d.bg(p.bg_surface_elevated).text_color(p.text_primary))
+                            .when(!is_updates, |d| d.text_color(p.text_muted).hover(move |s| s.bg(p.bg_surface)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_section = SettingsSection::Updates;
+                                cx.notify();
+                            }))
+                            .child(self.tr("Atualizações", "Updates"))
+                            .when(has_update, |d| d.child(div().size(px(7.)).rounded_full().bg(p.status_idle))),
                     );
 
                 let section_title = if is_themes {
@@ -4767,8 +4865,10 @@ impl LunaApp {
                     self.tr("Idiomas", "Languages")
                 } else if is_notify {
                     self.tr("Notificações", "Notifications")
-                } else {
+                } else if is_comp {
                     "Computer Use"
+                } else {
+                    self.tr("Atualizações", "Updates")
                 };
                 let panel_body = if is_themes {
                     div()
@@ -4915,16 +5015,17 @@ impl LunaApp {
                         )
                 } else if is_notify {
                     self.painel_notificacoes(p, cx)
-                } else {
+                } else if is_comp {
                     self.painel_computer_use(p, cx)
+                } else {
+                    self.painel_atualizacoes(p, cx)
                 };
 
-                // Notificações tem mais conteúdo (2 chaves + teste): altura maior, limitada a 90% da janela,
-                // e o corpo rola quando ainda assim não couber (o botão Testar não pode ficar cortado).
-                let card_h = if is_notify { 470. } else { 340. };
+                // Modal de configurações amplo e sempre com tamanho fixo independente da seção ou sessão.
                 let card = div()
-                    .w(px(560.))
-                    .h(px(card_h))
+                    .w(px(720.))
+                    .max_w(gpui::relative(0.92))
+                    .h(px(540.))
                     .max_h(gpui::relative(0.9))
                     .bg(p.bg_surface)
                     .border_1()

@@ -2,6 +2,12 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [0.1.2] - 2026-12-04
+
+### Melhorias
+- **Modal de Configurações**: tamanho ampliado e sempre fixo (`720×540` px) independente da seção ou sessão.
+- **Atualizador integrado**: verificação automática de novas versões na abertura, botão **Verificar atualizações** e botão **Atualizar Luna** em **Configurações → Atualizações**.
+
 ## [0.1.1] - 2026-12-04
 
 ### Melhorias e correções
