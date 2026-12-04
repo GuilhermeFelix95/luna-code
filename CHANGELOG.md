@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [0.1.7] - 2026-12-04
+
+### Correções e documentação
+- **Seletor de perguntas (`Outro...`)**: pressionar **Enter** no campo de texto livre agora preserva a resposta e avança para a próxima pergunta (ou envia na última), corrigindo o bug em que o texto desaparecia.
+- **Detecção do Codex**: adicionados fallbacks via `USERPROFILE` e `.codex/packages/standalone/current/bin` em `resolve_command`.
+- **Documentação**: adicionado `CONTRIBUTING.md` com fluxo de PR, checks do CI e regras de arquitetura.
+
 ## [0.1.6] - 2026-12-04
 
 ### Novos recursos

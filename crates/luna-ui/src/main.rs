@@ -299,6 +299,16 @@ impl LunaApp {
         })
         .detach();
 
+        // Enter no campo "Outro..." da pergunta avança/envia sem perder o texto digitado.
+        cx.subscribe(&question_other_input, |this: &mut LunaApp, _, ev: &SubmitEvent, cx| {
+            this.submit_question_other(ev.0.clone(), cx);
+        })
+        .detach();
+        cx.subscribe(&question_other_input, |_: &mut LunaApp, _, _: &BlankChanged, cx| {
+            cx.notify();
+        })
+        .detach();
+
         cx.spawn(async move |this: WeakEntity<LunaApp>, cx: &mut AsyncApp| {
             while let Ok(msg) = ui_rx.recv().await {
                 if this.update(cx, |app, cx| app.on_bridge(msg, cx)).is_err() {
@@ -4954,6 +4964,38 @@ impl LunaApp {
             card.child(footer)
         } else {
             card
+        }
+    }
+
+    fn submit_question_other(&mut self, text: String, cx: &mut Context<Self>) {
+        let pending = {
+            let st = self.state.borrow();
+            let Some(s) = st.selected() else { return };
+            let Some(ref pq) = s.info.pending_question else { return };
+            (s.info.session_id.clone(), pq.id.clone(), pq.questions.clone())
+        };
+        let (sid, qid, qs_all) = pending;
+        if qs_all.is_empty() {
+            return;
+        }
+        let q_key = chave_da_pergunta(&qid);
+        let total = qs_all.len();
+        let (is_last, can_submit) = {
+            let mut states = self.question_states.borrow_mut();
+            let qs = states.para(&sid, &q_key);
+            if qs.step >= total {
+                qs.step = 0;
+            }
+            let step = qs.step;
+            let is_last = step + 1 >= total;
+            let can_submit = qs.answer_for_step(&qs_all[step], step, &text).is_some();
+            (is_last, can_submit)
+        };
+        self.question_other_input.update(cx, |t, cx| t.set_text(&text, cx));
+        if can_submit {
+            self.advance_or_submit_question(&sid, &qid, &q_key, &qs_all, is_last, cx);
+        } else {
+            cx.notify();
         }
     }
 
