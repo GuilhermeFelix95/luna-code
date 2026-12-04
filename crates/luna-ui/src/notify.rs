@@ -6,7 +6,7 @@ mod aumid;
 mod decisao;
 mod evento;
 mod sound;
-mod toast;
+pub(crate) mod toast;
 
 use std::{
     collections::HashMap,

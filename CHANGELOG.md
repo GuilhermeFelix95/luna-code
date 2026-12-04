@@ -2,6 +2,13 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [0.1.6] - 2026-12-04
+
+### Novos recursos
+- **Sistema de Plugins (`luna-plugin.toml`)**: suporte completo a plugins externos em qualquer linguagem no modelo Herdr, com hooks `[[startup]]`, `[[events]]`, `[[actions]]`, `[[panes]]` (no Terminal PTY da Luna) e `[[commands]]` (slash commands `/comando` no chat).
+- **API de controle via CLI**: novos comandos `luna plugin ...`, `luna notify`, `luna visual`, `luna terminal open` e `luna workspace list/open` para plugins e scripts controlarem a Luna.
+- **Interface**: aba **Configurações → Plugins** para instalar via `owner/repo` do GitHub, URL git ou pasta local, e menu rápido **Plugins** no topo da janela.
+
 ## [0.1.5] - 2026-12-04
 
 ### Correções e melhorias

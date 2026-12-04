@@ -125,7 +125,28 @@ impl LunaApp {
         let Some(s) = st.selected() else {
             return div();
         };
-        let visiveis = slash_menu::comandos_visiveis(&s.commands);
+        let mut all_commands = s.commands.clone();
+        for plugin in &self.plugins {
+            if !plugin.enabled || !plugin.compatible {
+                continue;
+            }
+            for cmd in &plugin.commands {
+                let clean = cmd.name.trim_start_matches('/').to_string();
+                if !all_commands.iter().any(|c| c.name == clean) {
+                    all_commands.push(luna_protocol::CommandInfo {
+                        name: clean,
+                        description: if cmd.description.is_empty() {
+                            format!("Plugin {}", plugin.name)
+                        } else {
+                            cmd.description.clone()
+                        },
+                        hint: None,
+                        source: luna_protocol::CommandSource::Global,
+                    });
+                }
+            }
+        }
+        let visiveis = slash_menu::comandos_visiveis(&all_commands);
         let secoes = slash_menu::secoes(&visiveis, filtro(texto));
         let total = slash_menu::total_de_itens(&secoes);
         let ativo = self.slash.ativo_em(total);

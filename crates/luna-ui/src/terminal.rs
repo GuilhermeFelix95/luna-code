@@ -53,6 +53,38 @@ impl TerminalState {
     }
 
     pub fn start(&mut self, cwd: &Path) -> Option<async_channel::Receiver<TerminalEvent>> {
+        let cmd = if cfg!(windows) {
+            let mut c = CommandBuilder::new("powershell.exe");
+            c.args(["-NoLogo", "-NoProfile"]);
+            c
+        } else {
+            let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+            CommandBuilder::new(sh)
+        };
+        self.spawn_pty(cwd, cmd)
+    }
+
+    /// Inicia um comando especifico (ex: `[[panes]]` de plugin) no PTY interativo.
+    pub fn start_command(
+        &mut self,
+        cwd: &Path,
+        program: &str,
+        args: &[String],
+        envs: &[(String, String)],
+    ) -> Option<async_channel::Receiver<TerminalEvent>> {
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        self.spawn_pty(cwd, cmd)
+    }
+
+    fn spawn_pty(
+        &mut self,
+        cwd: &Path,
+        mut cmd: CommandBuilder,
+    ) -> Option<async_channel::Receiver<TerminalEvent>> {
         self.stop();
         self.cwd = Some(cwd.to_path_buf());
         self.error = None;
@@ -72,14 +104,6 @@ impl TerminalState {
             }
         };
 
-        let mut cmd = if cfg!(windows) {
-            let mut c = CommandBuilder::new("powershell.exe");
-            c.args(["-NoLogo", "-NoProfile"]);
-            c
-        } else {
-            let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-            CommandBuilder::new(sh)
-        };
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
 

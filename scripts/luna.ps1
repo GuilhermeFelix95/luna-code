@@ -18,9 +18,9 @@ if (-not $env:LUNA_ENDPOINT_SUFFIX) {
     $env:LUNA_ENDPOINT_SUFFIX = 'dev'
 }
 
-# Se o primeiro argumento for um subcomando da CLI (`computer`, `mcp`, `status`, etc.),
-# encaminha direto para `luna.exe` sem tentar abrir a janela da GUI.
-$cliSubcommands = @('computer', 'mcp', 'status', 'shutdown', 'daemon', 'run', '--version', '-V', '--help', '-h')
+# Se o primeiro argumento for um subcomando da CLI (`computer`, `plugin`, `notify`, etc.),
+# encaminha direto para `luna.exe` sem tentar abrir/reiniciar a janela da GUI (mesmo se `-Force` for passado).
+$cliSubcommands = @('computer', 'mcp', 'plugin', 'notify', 'visual', 'terminal', 'workspace', 'status', 'shutdown', 'daemon', 'run', '--version', '-V', '--help', '-h')
 if ($args.Count -gt 0 -and ($cliSubcommands -contains [string]$args[0])) {
     $cliDebug = Join-Path $repo 'target\debug\luna.exe'
     $cliRelease = Join-Path $repo 'target\release\luna.exe'

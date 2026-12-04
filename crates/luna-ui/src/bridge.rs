@@ -7,8 +7,13 @@ use luna_ipc::{
 };
 use luna_protocol::{
     api::{
-        error_code, ModelInfo, QuestionAnswer, QuestionRespondOutcome, SessionCreateParams, SessionInfo, WorkspaceInfo,
+        error_code, method, ModelInfo, QuestionAnswer, QuestionRespondOutcome, SessionCreateParams, SessionInfo, WorkspaceInfo,
         WorkspaceUpdateParams,
+    },
+    plugins::{
+        PluginIdParams, PluginInfo, PluginInstallParams, PluginLogEntry, PluginLogsParams,
+        PluginOpenPaneParams, PluginOutputNotification, PluginPaneLaunch, PluginRunActionParams,
+        PluginRunActionResult, PluginRunCommandParams, PluginSetEnabledParams,
     },
     Decision, Event,
 };
@@ -51,6 +56,29 @@ pub enum BridgeCmd {
         effort: Option<String>,
         note: Option<String>,
     },
+    ListPlugins,
+    ReloadPlugins,
+    InstallPlugin { source: String },
+    RemovePlugin { id: String },
+    SetPluginEnabled { id: String, enabled: bool },
+    RunPluginAction {
+        id: String,
+        action_id: String,
+        workspace_path: Option<String>,
+    },
+    OpenPluginPane {
+        id: String,
+        pane_id: String,
+        workspace_path: Option<String>,
+        args: Option<String>,
+    },
+    RunPluginCommand {
+        id: String,
+        command_name: String,
+        workspace_path: Option<String>,
+        args: Option<String>,
+    },
+    LoadPluginLogs { id: Option<String> },
 }
 
 pub enum BridgeMsg {
@@ -115,6 +143,13 @@ pub enum BridgeMsg {
     ComputerControl {
         active: bool,
     },
+    PluginsLoaded(Vec<PluginInfo>),
+    PluginInstalled(Result<PluginInfo, String>),
+    PluginRemoved { id: String, result: Result<(), String> },
+    PluginActionFinished(Result<PluginRunActionResult, String>),
+    PluginPaneReady(Result<PluginPaneLaunch, String>),
+    PluginLogsLoaded(Vec<PluginLogEntry>),
+    PluginOutput(PluginOutputNotification),
     /// `question.respond` falhou: destrava o envio da pergunta (respostas mantidas) e mostra o erro no banner.
     QuestionRespondFailed {
         session_id: String,
@@ -273,6 +308,9 @@ async fn run_bridge(mut cmds: mpsc::UnboundedReceiver<BridgeCmd>, ui: async_chan
                     }
                     ServerMessage::ComputerControl(c) => {
                         let _ = ui.send(BridgeMsg::ComputerControl { active: c.active }).await;
+                    }
+                    ServerMessage::PluginOutput(p) => {
+                        let _ = ui.send(BridgeMsg::PluginOutput(p)).await;
                     }
                     ServerMessage::Unknown(_) => {}
                 }
@@ -559,6 +597,91 @@ async fn handle_cmd(client: Arc<Client>, cmd: BridgeCmd, ui: async_channel::Send
                 Err(e) => {
                     let _ = ui.send(BridgeMsg::TransferFailed { error: e.to_string() }).await;
                 }
+            }
+        }
+        BridgeCmd::ListPlugins => {
+            if let Ok(list) = client.call::<_, Vec<PluginInfo>>(method::PLUGIN_LIST, &serde_json::json!({})).await {
+                let _ = ui.send(BridgeMsg::PluginsLoaded(list)).await;
+            }
+        }
+        BridgeCmd::ReloadPlugins => {
+            if let Ok(list) = client.call::<_, Vec<PluginInfo>>(method::PLUGIN_RELOAD, &serde_json::json!({})).await {
+                let _ = ui.send(BridgeMsg::PluginsLoaded(list)).await;
+            }
+        }
+        BridgeCmd::InstallPlugin { source } => {
+            let res = client
+                .call::<_, PluginInfo>(method::PLUGIN_INSTALL, &PluginInstallParams { source })
+                .await
+                .map_err(|e| e.to_string());
+            let ok = res.is_ok();
+            let _ = ui.send(BridgeMsg::PluginInstalled(res)).await;
+            if ok
+                && let Ok(list) = client.call::<_, Vec<PluginInfo>>(method::PLUGIN_LIST, &serde_json::json!({})).await
+            {
+                let _ = ui.send(BridgeMsg::PluginsLoaded(list)).await;
+            }
+        }
+        BridgeCmd::RemovePlugin { id } => {
+            let res = client
+                .call::<_, serde_json::Value>(method::PLUGIN_REMOVE, &PluginIdParams { id: id.clone() })
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let ok = res.is_ok();
+            let _ = ui.send(BridgeMsg::PluginRemoved { id, result: res }).await;
+            if ok
+                && let Ok(list) = client.call::<_, Vec<PluginInfo>>(method::PLUGIN_LIST, &serde_json::json!({})).await
+            {
+                let _ = ui.send(BridgeMsg::PluginsLoaded(list)).await;
+            }
+        }
+        BridgeCmd::SetPluginEnabled { id, enabled } => {
+            if client
+                .call::<_, PluginInfo>(method::PLUGIN_SET_ENABLED, &PluginSetEnabledParams { id, enabled })
+                .await
+                .is_ok()
+                && let Ok(list) = client.call::<_, Vec<PluginInfo>>(method::PLUGIN_LIST, &serde_json::json!({})).await
+            {
+                let _ = ui.send(BridgeMsg::PluginsLoaded(list)).await;
+            }
+        }
+        BridgeCmd::RunPluginAction { id, action_id, workspace_path } => {
+            let res = client
+                .call::<_, PluginRunActionResult>(
+                    method::PLUGIN_RUN_ACTION,
+                    &PluginRunActionParams { id, action_id, workspace_path, args: None },
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = ui.send(BridgeMsg::PluginActionFinished(res)).await;
+        }
+        BridgeCmd::OpenPluginPane { id, pane_id, workspace_path, args } => {
+            let res = client
+                .call::<_, PluginPaneLaunch>(
+                    method::PLUGIN_OPEN_PANE,
+                    &PluginOpenPaneParams { id, pane_id, workspace_path, args },
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = ui.send(BridgeMsg::PluginPaneReady(res)).await;
+        }
+        BridgeCmd::RunPluginCommand { id, command_name, workspace_path, args } => {
+            let res = client
+                .call::<_, PluginRunActionResult>(
+                    method::PLUGIN_RUN_COMMAND,
+                    &PluginRunCommandParams { id, command_name, workspace_path, args },
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = ui.send(BridgeMsg::PluginActionFinished(res)).await;
+        }
+        BridgeCmd::LoadPluginLogs { id } => {
+            if let Ok(logs) = client
+                .call::<_, Vec<PluginLogEntry>>(method::PLUGIN_LOGS, &PluginLogsParams { id })
+                .await
+            {
+                let _ = ui.send(BridgeMsg::PluginLogsLoaded(logs)).await;
             }
         }
     }

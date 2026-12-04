@@ -1,6 +1,7 @@
 //! Sidebar direita: rail de icones (44 px) + painel expansivel (Arquivos, Git, Terminal).
 
 use crate::text_clip::UmaLinha;
+use std::path::Path;
 use crate::{
     icons::icon,
     layout_responsivo::{badge_label, clamp_right_width, largura_janela},
@@ -136,7 +137,7 @@ impl LunaApp {
         cx.notify();
     }
 
-    fn terminal_cwd(&self) -> std::path::PathBuf {
+    pub(crate) fn terminal_cwd(&self) -> std::path::PathBuf {
         self.state
             .borrow()
             .active_workspace()
@@ -178,6 +179,24 @@ impl LunaApp {
         if let Some(rx) = self.term_state.start(&cwd) {
             self.spawn_terminal_reader(rx, cx);
         }
+    }
+
+    pub(crate) fn open_plugin_in_terminal(
+        &mut self,
+        cwd: &Path,
+        program: &str,
+        args: &[String],
+        envs: &[(String, String)],
+        cx: &mut Context<Self>,
+    ) {
+        self.right_tab = Some(crate::RightTab::Terminal);
+        self.right_last_tab = Some(crate::RightTab::Terminal);
+        self.right_anim.set_target(1.0);
+        self.term_state.clear();
+        if let Some(rx) = self.term_state.start_command(cwd, program, args, envs) {
+            self.spawn_terminal_reader(rx, cx);
+        }
+        cx.notify();
     }
 
     /// `overlay`: painel sobreposto (janela estreita), com sombra; senão empurra o chat.

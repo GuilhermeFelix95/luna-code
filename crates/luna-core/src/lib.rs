@@ -12,6 +12,7 @@ mod db;
 mod error;
 mod factory;
 mod mask;
+pub mod plugins;
 mod server;
 mod session;
 mod worktree;
