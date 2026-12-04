@@ -2,6 +2,11 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [0.1.3] - 2026-12-04
+
+### Correções
+- **Mensagens duplicadas no Codex**: removido o eco duplicado de `userMessage` no adaptador do Codex e adicionada deduplicação no replay do chat.
+
 ## [0.1.2] - 2026-12-04
 
 ### Melhorias
