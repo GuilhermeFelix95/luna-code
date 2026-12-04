@@ -133,6 +133,120 @@ impl LunaApp {
                     }),
             )
     }
+
+    pub(crate) fn painel_atualizacoes(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let cur = crate::updater::current_version();
+        let busy = matches!(
+            self.update_status,
+            crate::updater::UpdateStatus::Checking | crate::updater::UpdateStatus::Downloading { .. }
+        );
+
+        let (status_title, status_detail, notes_opt, available) = match &self.update_status {
+            crate::updater::UpdateStatus::Idle => (
+                self.tr("Pronto para verificar", "Ready to check").to_string(),
+                format!("{} v{cur}", self.tr("Versão instalada:", "Installed version:")),
+                None,
+                false,
+            ),
+            crate::updater::UpdateStatus::Checking => (
+                self.tr("Verificando atualizações...", "Checking for updates...").to_string(),
+                format!("{} v{cur}", self.tr("Versão instalada:", "Installed version:")),
+                None,
+                false,
+            ),
+            crate::updater::UpdateStatus::UpToDate { latest } => (
+                self.tr("Você está na versão mais recente", "You are up to date").to_string(),
+                format!("{} v{cur} ({}: v{latest})", self.tr("Versão instalada:", "Installed version:"), self.tr("última", "latest")),
+                None,
+                false,
+            ),
+            crate::updater::UpdateStatus::Available(info) => (
+                format!("{} v{}", self.tr("Nova versão disponível:", "New version available:"), info.version),
+                format!("{} v{cur} -> v{}", self.tr("Atualização:", "Update:"), info.version),
+                (!info.notes.is_empty()).then(|| info.notes.clone()),
+                true,
+            ),
+            crate::updater::UpdateStatus::Downloading { version } => (
+                format!("{} v{version}...", self.tr("Baixando atualização", "Downloading update")),
+                self.tr("O instalador será iniciado automaticamente após o download.", "The installer will launch automatically after downloading.").to_string(),
+                None,
+                false,
+            ),
+            crate::updater::UpdateStatus::Error(err) => (
+                self.tr("Falha ao verificar atualizações", "Update check failed").to_string(),
+                err.clone(),
+                None,
+                false,
+            ),
+        };
+
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                btn_ghost(
+                    "btn-check-updates",
+                    if busy {
+                        self.tr("Verificando...", "Checking...")
+                    } else {
+                        self.tr("Verificar atualizações", "Check for updates")
+                    },
+                    false,
+                    p,
+                )
+                .when(!busy, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| {
+                        this.check_for_updates(cx);
+                    }))
+                }),
+            );
+
+        if available {
+            actions = actions.child(
+                crate::btn_primary("btn-install-update", self.tr("Atualizar Luna", "Update Luna"), p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.install_available_update(cx);
+                    },
+                )),
+            );
+        }
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(p.bg_base)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().text_color(p.text_primary).child(status_title))
+                    .child(div().text_xs().text_color(p.text_muted).child(status_detail)),
+            )
+            .child(actions);
+
+        if let Some(notes) = notes_opt {
+            body = body.child(
+                div()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(p.bg_base)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(notes),
+            );
+        }
+        body
+    }
 }
 
 fn sync_computer_use_skill(enabled: bool) {
